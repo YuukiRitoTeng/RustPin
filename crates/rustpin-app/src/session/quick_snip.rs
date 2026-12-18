@@ -2,9 +2,10 @@
 
 use rustpin_core::{PhysicalPoint, PhysicalRect};
 
+use crate::canvas::ToolKind;
 use crate::theme::ToolbarTheme;
 
-use super::{CaptureOutcome, CaptureSession, DragMode};
+use super::{CaptureOutcome, CaptureSession, DragMode, ToolbarAction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemSnipAction {
@@ -30,16 +31,24 @@ impl SystemSnipAction {
         Self::Cancel,
     ];
 
-    pub const fn label(self) -> &'static str {
+    /// 复用原截图工具栏的图标，不增加新的图标资源。
+    pub const fn icon_action(self) -> ToolbarAction {
         match self {
-            Self::Copy => "复制",
-            Self::Save => "保存",
-            Self::Pin => "贴图",
-            Self::Translate => "翻译",
-            Self::LongScreenshot => "长截图",
-            Self::RecordScreen => "录屏",
-            Self::Edit => "编辑",
-            Self::Cancel => "取消",
+            Self::Copy => ToolbarAction::Copy,
+            Self::Save => ToolbarAction::Save,
+            Self::Pin => ToolbarAction::Pin,
+            Self::Translate => ToolbarAction::Translate,
+            Self::LongScreenshot => ToolbarAction::LongScreenshot,
+            Self::RecordScreen => ToolbarAction::RecordScreen,
+            Self::Edit => ToolbarAction::Tool(ToolKind::Pen),
+            Self::Cancel => ToolbarAction::Cancel,
+        }
+    }
+
+    pub const fn tooltip_parts(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::Edit => ("编辑", &[]),
+            _ => self.icon_action().tooltip_parts(),
         }
     }
 }
@@ -90,18 +99,19 @@ impl CaptureSession {
         let count = SystemSnipAction::ALL.len() as i32;
         let gap = theme.gap;
         let pad = theme.pad_x;
-        let available = mb.width as i32 - 2 * theme.margin - 2 * pad - gap * (count - 1);
+        let available =
+            mb.width as i32 - 2 * theme.margin - 2 * pad - theme.grip_w - gap * (count - 1);
         let max_button = available / count;
-        let button_w = ((66.0 * theme.scale).round() as i32).min(max_button).max(1);
-        let bar_w = 2 * pad + button_w * count + gap * (count - 1);
-        let bar_x = mb.x + (mb.width as i32 - bar_w) / 2;
+        let button_w = theme.btn_size.min(max_button).max(1);
+        let bar_w = 2 * pad + theme.grip_w + button_w * count + gap * (count - 1);
+        let bar_x = mb.x + mb.width as i32 / 2 - bar_w / 2;
         let bar_y = mb.y + theme.margin;
         let rect = PhysicalRect::new(bar_x, bar_y, bar_w as u32, theme.bar_h as u32);
         let buttons = std::array::from_fn(|i| {
             (
                 SystemSnipAction::ALL[i],
                 PhysicalRect::new(
-                    bar_x + pad + i as i32 * (button_w + gap),
+                    bar_x + pad + theme.grip_w + i as i32 * (button_w + gap),
                     bar_y + theme.pad_y,
                     button_w as u32,
                     theme.btn_size as u32,
