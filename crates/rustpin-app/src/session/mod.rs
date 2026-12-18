@@ -7,6 +7,8 @@
 //!   悬浮滑块/下拉弹层的动态布局、命中检测及点击触发。
 
 mod layout;
+mod quick_snip;
+pub use quick_snip::SystemSnipAction;
 use rustpin_core::{CapturedFrame, MonitorInfo, PhysicalPoint, PhysicalRect, Rgba};
 use rustpin_platform::SnapWindow;
 
@@ -410,6 +412,7 @@ pub struct CaptureSession {
     pub show_ruler: bool,
     /// 一键框选直拷模式（默认 F4 触发）：框选/点选完区域立即复制到剪贴板并关闭，不弹出任何工具栏。
     pub quick_copy_mode: bool,
+    system_snip: Option<quick_snip::SystemSnipState>,
     pub last_selection: Option<PhysicalRect>,
     pub snap_level: usize,
     pub hovered_snap: Option<PhysicalRect>,
@@ -462,6 +465,7 @@ impl CaptureSession {
             show_guide_enabled: true,
             show_ruler: false,
             quick_copy_mode: false,
+            system_snip: None,
             last_selection: None,
             snap_level: 0,
             hovered_snap: None,
@@ -795,6 +799,7 @@ impl CaptureSession {
 
     pub fn show_shortcut_guide(&self) -> bool {
         self.show_guide_enabled
+            && self.system_snip.is_none()
             && self.color_picker.is_none()
             && self.size_editor.is_none()
             && self.canvas.active_tool.is_none()
@@ -1110,7 +1115,8 @@ impl CaptureSession {
         if self.is_color_picker_eyedropper() {
             return true;
         }
-        if self.color_picker.is_some()
+        if self.system_snip.is_some()
+            || self.color_picker.is_some()
             || self.size_editor.is_some()
             || self.pin_image_bounds.is_some()
         {
@@ -1551,6 +1557,13 @@ impl CaptureSession {
 
     pub fn on_mouse_move(&mut self, pt: PhysicalPoint) {
         self.cursor = pt;
+        if self
+            .system_snip_layout()
+            .is_some_and(|bar| bar.rect.contains(pt))
+        {
+            self.hovered_snap = None;
+            return;
+        }
         let bounds = self.desktop_bounds();
 
         match self.drag {
@@ -2847,6 +2860,104 @@ mod tests {
     }
 
     #[test]
+    fn system_snip_defaults_to_copy_and_dispatches_selected_action() {
+        let rect = PhysicalRect::new(100, 120, 320, 240);
+        for (action, expected) in [
+            (SystemSnipAction::Copy, CaptureOutcome::CopyImage(rect)),
+            (SystemSnipAction::Save, CaptureOutcome::SaveImage(rect)),
+            (SystemSnipAction::Pin, CaptureOutcome::PinImage(rect)),
+            (
+                SystemSnipAction::Translate,
+                CaptureOutcome::TranslateImage(rect),
+            ),
+            (
+                SystemSnipAction::LongScreenshot,
+                CaptureOutcome::LongScreenshot(rect),
+            ),
+            (
+                SystemSnipAction::RecordScreen,
+                CaptureOutcome::RecordScreen(rect),
+            ),
+        ] {
+            let mut s = test_session();
+            s.begin_system_snip();
+            assert_eq!(
+                s.system_snip_layout().unwrap().selected,
+                SystemSnipAction::Copy
+            );
+            s.choose_system_snip_action(action);
+            assert_eq!(s.system_snip_layout().unwrap().selected, action);
+            assert_eq!(s.finish_selected_action_if_ready(), None);
+            s.on_left_down(PhysicalPoint::new(100, 120));
+            s.on_mouse_move(PhysicalPoint::new(420, 360));
+            assert!(s.system_snip_layout().is_none());
+            s.on_left_up(PhysicalPoint::new(420, 360));
+            assert_eq!(s.finish_selected_action_if_ready(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn system_snip_toolbar_click_does_not_capture_and_edit_keeps_original_toolbar() {
+        let mut s = test_session();
+        s.begin_system_snip();
+        let bar = s.system_snip_layout().unwrap();
+        let edit = bar.buttons[6].1;
+        let point = PhysicalPoint::new(edit.x + 2, edit.y + 2);
+        assert_eq!(bar.action_at(point), Some(SystemSnipAction::Edit));
+        s.on_mouse_move(point);
+        s.choose_system_snip_action(SystemSnipAction::Edit);
+        s.on_left_up(point);
+        assert!(s.selection.is_none());
+        assert_eq!(s.finish_selected_action_if_ready(), None);
+
+        s.on_left_down(PhysicalPoint::new(100, 120));
+        s.on_mouse_move(PhysicalPoint::new(420, 360));
+        s.on_left_up(PhysicalPoint::new(420, 360));
+        assert_eq!(s.finish_selected_action_if_ready(), None);
+        assert!(s.system_snip_layout().is_none());
+        assert!(s.toolbar_layout().is_some());
+        assert!(s.selection.is_some());
+    }
+
+    #[test]
+    fn system_snip_toolbar_stays_on_start_monitor_with_mixed_dpi() {
+        let mut s = test_session();
+        let bounds = PhysicalRect::new(-1920, -200, 1920, 1080);
+        s.monitors.push(MonitorInfo {
+            id: 1,
+            name: "DISPLAY2".into(),
+            bounds,
+            dpi: 144,
+            is_primary: false,
+        });
+        s.cursor = PhysicalPoint::new(-900, 100);
+        s.begin_system_snip();
+        let bar = s.system_snip_layout().unwrap();
+        assert_eq!(bar.rect.intersect(&bounds), Some(bar.rect));
+        assert_eq!(bar.rect.x + bar.rect.width as i32 / 2, -960);
+        for (_, button) in bar.buttons {
+            assert_eq!(button.intersect(&bar.rect), Some(button));
+        }
+        s.on_mouse_move(PhysicalPoint::new(500, 300));
+        assert_eq!(s.system_snip_layout().unwrap().rect, bar.rect);
+    }
+
+    #[test]
+    fn system_snip_click_on_window_uses_selected_action() {
+        let mut s = test_session();
+        s.begin_system_snip();
+        s.choose_system_snip_action(SystemSnipAction::Pin);
+        let point = PhysicalPoint::new(250, 300);
+        s.on_mouse_move(point);
+        s.on_left_down(point);
+        s.on_left_up(point);
+        assert_eq!(
+            s.finish_selected_action_if_ready(),
+            Some(CaptureOutcome::PinImage(PhysicalRect::new(200, 200, 180, 400)))
+        );
+    }
+
+    #[test]
     fn quick_copy_mode_hides_toolbar_and_finishes_on_region_selection() {
         let mut s = test_session();
         s.quick_copy_mode = true;
@@ -2861,7 +2972,7 @@ mod tests {
         assert!(s.style_bar_layout().is_none());
         assert!(s.hit_size_badge(PhysicalPoint::new(110, 96)).is_none());
         assert_eq!(
-            s.finish_quick_copy_if_ready(),
+            s.finish_selected_action_if_ready(),
             Some(CaptureOutcome::CopyImage(PhysicalRect::new(
                 100, 120, 320, 240
             )))
