@@ -786,6 +786,15 @@ fn run_app() -> Result<(), PlatformError> {
             warn!("failed to send RustPin startup notification");
         }
     }
+    // 仅接管 Win+Shift+S；安装失败时保留系统原行为及其他已有热键。
+    let system_snip = match rustpin_platform::system_snip::SystemSnipHotkey::install(hwnd) {
+        Ok(hook) => Some(hook),
+        Err(err) => {
+            warn!("system snip hotkey unavailable: {err}");
+            None
+        }
+    };
+
     // 启动完成后立即修剪初始工作集，压低常驻内存基线。
     rustpin_platform::trim_working_set();
 
@@ -796,6 +805,8 @@ fn run_app() -> Result<(), PlatformError> {
             DispatchMessageW(&msg);
         }
 
+        // 先卸载截图钩子，防止退出期间继续向控制窗口投递消息。
+        drop(system_snip);
         let _ = KillTimer(hwnd, TIMER_IDLE_MAINTENANCE);
         let _ = KillTimer(hwnd, TIMER_BG_UPDATE_CHECK);
         let _ = KillTimer(hwnd, TIMER_DELAYED_CAPTURE);
