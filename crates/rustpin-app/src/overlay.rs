@@ -44,8 +44,8 @@ use crate::config::AnnotationPrefs;
 use crate::render::{render_monitor_incremental, MonitorCache, MonitorRenderState};
 use crate::session::{
     ArrowHit, CaptureOutcome, CaptureSession, DragMode, HitTarget, PolylineHit, ResizeHandle,
-    ShapeHit, SizeEditorClickResult, StyleAction, StylePopover, StyleWidget, ToolbarAction,
-    ToolbarMenu,
+    ShapeHit, SizeEditorClickResult, StyleAction, StylePopover, StyleWidget, SystemSnipAction,
+    ToolbarAction, ToolbarMenu,
 };
 use crate::size_editor::SizeEditorHit;
 use crate::text::FontSet;
@@ -333,6 +333,7 @@ pub struct OverlayOptions {
     pub show_shortcut_guide: bool,
     pub default_window_snap: bool,
     pub quick_copy_mode: bool,
+    pub system_snip_mode: bool,
     pub last_selection: Option<PhysicalRect>,
     pub initial_selection: Option<PhysicalRect>,
     pub annotation_prefs: AnnotationPrefs,
@@ -376,6 +377,9 @@ impl ActiveOverlay {
             options.last_selection,
         );
         session.quick_copy_mode = options.quick_copy_mode;
+        if options.system_snip_mode {
+            session.begin_system_snip();
+        }
         session.apply_annotation_prefs(&options.annotation_prefs);
         if let Some(sel) = options.initial_selection {
             session.selection = Some(sel);
@@ -732,7 +736,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                     Some(SizeEditorHit::ConfirmBtn) => IDC_HAND,
                     _ => IDC_ARROW,
                 }
-            } else if shared.session.hit_toolbar(gp).is_some()
+            } else if shared
+                .session
+                .system_snip_layout()
+                .is_some_and(|bar| bar.action_at(gp).is_some())
+                || shared.session.hit_toolbar(gp).is_some()
                 || shared.session.hit_style_bar(gp).is_some()
                 || shared.session.hit_size_badge(gp).is_some()
             {
@@ -783,6 +791,22 @@ unsafe extern "system" fn overlay_wnd_proc(
             let pt = lparam_to_global(ctx, lparam);
             let mut shared = ctx.shared.borrow_mut();
             shared.session.shift_down = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            if let Some(bar) = shared
+                .session
+                .system_snip_layout()
+                .filter(|bar| bar.rect.contains(pt))
+            {
+                if let Some(action) = bar.action_at(pt) {
+                    if action == SystemSnipAction::Cancel {
+                        shared.finish(CaptureOutcome::Cancelled);
+                        return LRESULT(0);
+                    }
+                    shared.session.choose_system_snip_action(action);
+                }
+                shared.session.on_mouse_move(pt);
+                shared.invalidate_all();
+                return LRESULT(0);
+            }
             if shared.session.color_picker.is_some() {
                 if shared.session.color_picker_left_down(pt) {
                     SetCapture(hwnd);
@@ -866,7 +890,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             let prev_drag = shared.session.drag;
             shared.session.shift_down = GetKeyState(VK_SHIFT.0 as i32) < 0;
             shared.session.on_left_up(pt);
-            if let Some(outcome) = shared.session.finish_quick_copy_if_ready() {
+            if let Some(outcome) = shared.session.finish_selected_action_if_ready() {
                 shared.finish(outcome);
                 return LRESULT(0);
             }
@@ -1419,7 +1443,7 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
         }
         x if x == b'A' as u16 && ctrl_down => {
             shared.session.select_all();
-            if let Some(outcome) = shared.session.finish_quick_copy_if_ready() {
+            if let Some(outcome) = shared.session.finish_selected_action_if_ready() {
                 shared.finish(outcome);
                 return;
             }
@@ -1432,7 +1456,7 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
                     shared.finish(outcome);
                 }
             } else if shared.session.restore_last_selection().is_some() {
-                if let Some(outcome) = shared.session.finish_quick_copy_if_ready() {
+                if let Some(outcome) = shared.session.finish_selected_action_if_ready() {
                     shared.finish(outcome);
                     return;
                 }
