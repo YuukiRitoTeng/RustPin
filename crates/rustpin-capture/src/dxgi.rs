@@ -121,7 +121,10 @@ pub fn capture_dxgi(virtual_bounds: PhysicalRect) -> Result<CapturedFrame, Captu
                 mapper
             } else {
                 if hdr {
-                    warn!(format = format.0, "HDR output did not provide an FP16 frame");
+                    warn!(
+                        format = format.0,
+                        "HDR output did not provide an FP16 frame"
+                    );
                 }
                 None
             };
