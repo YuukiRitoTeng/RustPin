@@ -24,13 +24,16 @@ use crate::canvas::{
     ArrowStyle, LineStyle, MosaicEffect, ShapeKind, StepFormat, StrokeMode, ToolKind,
 };
 use crate::color_picker::{PickerColorFormat, PickerFocus, PickerHit};
+use crate::floating_ui::{
+    draw_toolbar_button_bg, draw_tooltip_card, measure_tooltip, toolbar_icon_color,
+};
 use crate::session::{
     ArrowHit, CaptureSession, ColorFormat, DragMode, PolylineHit, PopupLayout, ShapeHit,
     StylePopover, StyleWidget, SystemSnipAction, ToolbarAction, ToolbarMenu,
 };
 use crate::size_editor::{SizeEditorHit, SizeField};
-use crate::text::{TextAlign, TextRun, TextStyle};
-use crate::theme::{ToolbarTheme, ACCENT, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_ICON};
+use crate::text::TextRun;
+use crate::theme::{ToolbarTheme, TOOLBAR_BG, TOOLBAR_BORDER};
 
 use self::color_picker::{collect_color_picker_bounds, draw_color_picker};
 
@@ -340,6 +343,35 @@ pub fn render_monitor(
     texts
 }
 
+/// 复用原工具栏的悬浮提示气泡布局，绘制与脏区收集共用坐标。
+fn system_snip_tooltip(
+    session: &CaptureSession,
+    mb: PhysicalRect,
+    scale: f32,
+) -> Option<(PhysicalRect, SystemSnipAction)> {
+    let bar = session.system_snip_layout()?;
+    bar.rect.intersect(&mb)?;
+    let (action, button) = bar
+        .buttons
+        .into_iter()
+        .find(|(_, rect)| rect.contains(session.cursor))?;
+    let (label, keys) = action.tooltip_parts();
+    let (tip_w, tip_h, _, _) = measure_tooltip(label, keys, scale);
+    let tip_x = (button.x - mb.x + button.width as i32 / 2 - tip_w / 2)
+        .clamp(8, (mb.width as i32 - tip_w - 8).max(8));
+    let gap = ToolbarTheme::for_scale(scale).tooltip_gap;
+    let y = bar.rect.y - mb.y;
+    let tip_y = if y - gap - tip_h >= 4 {
+        y - gap - tip_h
+    } else {
+        (bar.rect.bottom() - mb.y + gap).min((mb.height as i32 - tip_h - 4).max(4))
+    };
+    Some((
+        PhysicalRect::new(tip_x, tip_y, tip_w as u32, tip_h as u32),
+        action,
+    ))
+}
+
 fn draw_system_snip_toolbar(
     surface: &mut Surface<'_>,
     session: &CaptureSession,
@@ -358,30 +390,33 @@ fn draw_system_snip_toolbar(
         PhysicalRect::new(rect.x - mb.x, rect.y - mb.y, rect.width, rect.height)
     };
     let rect = local(bar.rect);
+    surface.draw_soft_shadow(rect, theme.bar_radius, (3.0 * scale).round() as i32);
     surface.fill_rounded_rect(rect, theme.bar_radius, TOOLBAR_BG);
     surface.stroke_rounded_rect(rect, theme.bar_radius, theme.border_width, TOOLBAR_BORDER);
+    draw_toolbar_grip(
+        surface,
+        rect.x as f32 + 12.0 * scale,
+        rect.y as f32 + rect.height as f32 * 0.5,
+        scale,
+    );
     let hovered = bar.action_at(session.cursor);
     for (action, rect) in bar.buttons {
         let rect = local(rect);
         let active = action == bar.selected;
-        crate::floating_ui::draw_toolbar_button_bg(
+        draw_toolbar_button_bg(surface, rect, active, hovered == Some(action), false, theme);
+        let icon_scale = theme.icon_scale * (rect.width as f32 / theme.btn_size as f32).min(1.0);
+        draw_toolbar_icon(
             surface,
-            rect,
-            active,
-            hovered == Some(action),
-            false,
-            theme,
+            action.icon_action(),
+            rect.x as f32 + rect.width as f32 * 0.5,
+            rect.y as f32 + rect.height as f32 * 0.5,
+            icon_scale,
+            toolbar_icon_color(active, false),
         );
-        texts.push(TextRun {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width as i32,
-            height: rect.height as i32,
-            text: action.label().into(),
-            style: TextStyle::UiSemibold,
-            align: TextAlign::Center,
-            color: if active { ACCENT } else { TOOLBAR_ICON },
-        });
+    }
+    if let Some((tip_rect, action)) = system_snip_tooltip(session, mb, scale) {
+        let (label, keys) = action.tooltip_parts();
+        draw_tooltip_card(surface, tip_rect, label, keys, scale, true, texts);
     }
 }
 
@@ -568,14 +603,24 @@ pub fn render_monitor_incremental(
         };
         push_clamped(
             &mut curr_rects[LAYER_TOOLBAR],
-            PhysicalRect::new(
-                bar.rect.x - mb.x,
-                bar.rect.y - mb.y,
-                bar.rect.width,
-                bar.rect.height,
+            shadow_bounds(
+                PhysicalRect::new(
+                    bar.rect.x - mb.x,
+                    bar.rect.y - mb.y,
+                    bar.rect.width,
+                    bar.rect.height,
+                ),
+                (3.0 * scale).round() as i32,
             ),
             mon_local,
         );
+        if let Some((tip_rect, _)) = system_snip_tooltip(session, mb, scale) {
+            push_clamped(
+                &mut curr_rects[LAYER_TOOLBAR],
+                shadow_bounds(tip_rect, (2.5 * scale).round() as i32),
+                mon_local,
+            );
+        }
     } else if session.selection.is_some() {
         if let Some(layout) = session.toolbar_layout() {
             if layout.bar_rect.intersect(&mb).is_some() {
@@ -1213,9 +1258,14 @@ mod tests {
         };
 
         session.begin_system_snip();
+        assert!(system_snip_tooltip(&session, bounds, 1.25).is_none());
         check("initial", &session);
         let button = session.system_snip_layout().unwrap().buttons[6].1;
         session.on_mouse_move(PhysicalPoint::new(button.x + 2, button.y + 2));
+        assert_eq!(
+            system_snip_tooltip(&session, bounds, 1.25).map(|(_, action)| action),
+            Some(SystemSnipAction::Edit)
+        );
         check("hover", &session);
         session.choose_system_snip_action(SystemSnipAction::Edit);
         check("select-edit", &session);
