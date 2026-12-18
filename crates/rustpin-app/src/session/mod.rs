@@ -2953,7 +2953,9 @@ mod tests {
         s.on_left_up(point);
         assert_eq!(
             s.finish_selected_action_if_ready(),
-            Some(CaptureOutcome::PinImage(PhysicalRect::new(200, 200, 180, 400)))
+            Some(CaptureOutcome::PinImage(PhysicalRect::new(
+                200, 200, 180, 400
+            )))
         );
     }
 
