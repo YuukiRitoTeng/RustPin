@@ -1194,26 +1194,36 @@ mod tests {
         let mut inc = vec![0u8; 1280 * 800 * 4];
         let mut full = vec![0u8; 1280 * 800 * 4];
         let mut state = MonitorRenderState::default();
-        let mut check = |session: &CaptureSession| {
+        let mut check = |step: &str, session: &CaptureSession| {
             let _ = render_monitor_incremental(session, &monitor, &cache, &mut inc, &mut state);
             let _ = render_monitor(session, &monitor, &cache, &mut full);
-            assert_eq!(inc, full);
+            if let Some(index) = inc.iter().zip(&full).position(|(a, b)| a != b) {
+                panic!(
+                    "{step}: mismatch at pixel ({}, {}), channel {}: {} != {}",
+                    index / 4 % 1280,
+                    index / 4 / 1280,
+                    index % 4,
+                    inc[index],
+                    full[index]
+                );
+            }
         };
 
         session.begin_system_snip();
-        check(&session);
+        check("initial", &session);
         let button = session.system_snip_layout().unwrap().buttons[6].1;
         session.on_mouse_move(PhysicalPoint::new(button.x + 2, button.y + 2));
-        check(&session);
+        check("hover", &session);
         session.choose_system_snip_action(SystemSnipAction::Edit);
-        check(&session);
+        check("select-edit", &session);
         session.on_mouse_move(PhysicalPoint::new(300, 300));
         session.on_left_down(PhysicalPoint::new(300, 300));
+        check("drag-start", &session);
         session.on_mouse_move(PhysicalPoint::new(700, 500));
-        check(&session);
+        check("drag", &session);
         session.on_left_up(PhysicalPoint::new(700, 500));
         assert_eq!(session.finish_selected_action_if_ready(), None);
-        check(&session);
+        check("enter-editor", &session);
     }
 
     #[test]
