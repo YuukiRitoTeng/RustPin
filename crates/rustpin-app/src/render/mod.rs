@@ -275,7 +275,10 @@ pub fn render_monitor(
     blit_cached_background(session, mb, cache, dst_bgra);
 
     if let Some(sel) = session.selection {
-        session.render_annotations(dst_bgra, mb, sel);
+        // 与增量绘制一致：空标注画布不经过 Direct2D 的像素拷贝。
+        if session.canvas.has_renderables() {
+            session.render_annotations(dst_bgra, mb, sel);
+        }
     }
 
     let mut surface = Surface {
