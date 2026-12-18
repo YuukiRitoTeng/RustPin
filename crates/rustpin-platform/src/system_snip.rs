@@ -130,9 +130,9 @@ impl SystemSnipHotkey {
                         },
                     ));
                 });
-                let hook = match unsafe {
-                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(capture_hook), None, 0)
-                } {
+                let hook =
+                    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(capture_hook), None, 0) };
+                let _hook = match hook {
                     Ok(hook) => HookGuard(hook),
                     Err(err) => {
                         warn!("failed to install system snip hook: {err}");
@@ -149,7 +149,6 @@ impl SystemSnipHotkey {
                         }
                     }
                 }
-                drop(hook);
             })?;
 
         match ready_rx.recv() {
@@ -164,10 +163,13 @@ impl SystemSnipHotkey {
 
 impl Drop for SystemSnipHotkey {
     fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            if unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok() {
-                let _ = worker.join();
-            }
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        if unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok() {
+            let _ = worker.join();
+        } else if !worker.is_finished() {
+            warn!("failed to stop system snip hook thread");
         }
     }
 }
