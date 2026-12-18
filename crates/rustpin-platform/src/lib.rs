@@ -6,6 +6,7 @@ pub mod instance;
 pub mod memory;
 pub mod monitor;
 pub mod save;
+pub mod system_snip;
 pub mod tray;
 pub mod window;
 
