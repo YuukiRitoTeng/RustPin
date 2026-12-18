@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 
 use rustpin_capture::capture_desktop;
 use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect};
+use rustpin_platform::system_snip::HOTKEY_SYSTEM_SNIP_ID;
 use rustpin_platform::{
     enable_per_monitor_v2, enumerate_monitors, enumerate_visible_windows, is_capture_hotkey_id,
     save_png_with_dialog, write_image_to_clipboard, write_text_to_clipboard, HotKeyRegistration,
@@ -370,11 +371,11 @@ impl AppController {
             }
             return;
         }
-        self.start_capture_with_mode(true);
+        self.start_capture_with_mode(true, false);
     }
 
     fn start_capture(&mut self) {
-        self.start_capture_with_mode(false);
+        self.start_capture_with_mode(false, false);
     }
 
     /// 延时结束后再采集桌面，给用户留出打开目标菜单或弹窗的时间。
@@ -393,7 +394,7 @@ impl AppController {
         toast::show_capture_delay(deadline, duration);
     }
 
-    fn start_capture_with_mode(&mut self, quick_copy_mode: bool) {
+    fn start_capture_with_mode(&mut self, quick_copy_mode: bool, system_snip_mode: bool) {
         if self.delayed_capture_at.take().is_some() {
             let _ = unsafe { KillTimer(self.hwnd, TIMER_DELAYED_CAPTURE) };
         }
@@ -437,6 +438,7 @@ impl AppController {
                 show_shortcut_guide: self.config.show_shortcut_guide,
                 default_window_snap: self.config.default_window_snap,
                 quick_copy_mode,
+                system_snip_mode,
                 last_selection: self.config.last_selection,
                 initial_selection: None,
                 annotation_prefs: self.config.annotation.clone(),
@@ -445,11 +447,11 @@ impl AppController {
         ) {
             Ok(overlay) => {
                 self.editing_pin = None;
-                self.overlay_quick_copy = quick_copy_mode;
+                self.overlay_quick_copy = quick_copy_mode || system_snip_mode;
                 self.overlay = Some(overlay);
                 info!(
                     elapsed_ms = started.elapsed().as_millis(),
-                    quick_copy_mode, "capture overlay ready"
+                    quick_copy_mode, system_snip_mode, "capture overlay ready"
                 );
             }
             Err(err) => error!("failed to open capture overlays: {err}"),
@@ -504,6 +506,7 @@ impl AppController {
                 show_shortcut_guide: false,
                 default_window_snap: true,
                 quick_copy_mode: false,
+                system_snip_mode: false,
                 last_selection: self.config.last_selection,
                 initial_selection,
                 annotation_prefs: self.config.annotation.clone(),
@@ -839,6 +842,9 @@ unsafe extern "system" fn controller_wnd_proc(
             match wparam.0 as i32 {
                 id if is_capture_hotkey_id(id) => controller.borrow_mut().start_capture(),
                 HOTKEY_QUICK_COPY_ID => controller.borrow_mut().trigger_quick_copy_capture(),
+                HOTKEY_SYSTEM_SNIP_ID => {
+                    controller.borrow_mut().start_capture_with_mode(false, true)
+                }
                 HOTKEY_DELAYED_CAPTURE_ID => controller
                     .borrow_mut()
                     .schedule_delayed_capture(CAPTURE_DELAY_SECONDS[0]),
