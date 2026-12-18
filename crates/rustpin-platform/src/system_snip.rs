@@ -18,7 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::error::PlatformError;
-use crate::hotkey::HOTKEY_CAPTURE_ID;
+/// 独立入口 ID，避免改变原有截图及 F4 直拷快捷键。
+pub const HOTKEY_SYSTEM_SNIP_ID: i32 = 6;
 
 const KEY_S: u32 = b'S' as u32;
 
@@ -78,7 +79,7 @@ unsafe extern "system" fn capture_hook(code: i32, wparam: WPARAM, lparam: LPARAM
                     PostMessageW(
                         HWND(target as *mut _),
                         WM_HOTKEY,
-                        WPARAM(HOTKEY_CAPTURE_ID as usize),
+                        WPARAM(HOTKEY_SYSTEM_SNIP_ID as usize),
                         LPARAM(0),
                     )
                     .is_ok()
