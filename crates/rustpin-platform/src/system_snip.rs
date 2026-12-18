@@ -152,7 +152,10 @@ impl SystemSnipHotkey {
             })?;
 
         match ready_rx.recv() {
-            Ok(Some(thread_id)) => Ok(Self { thread_id, worker: Some(worker) }),
+            Ok(Some(thread_id)) => Ok(Self {
+                thread_id,
+                worker: Some(worker),
+            }),
             _ => {
                 let _ = worker.join();
                 Err(PlatformError::HotkeyRegistrationFailed)
