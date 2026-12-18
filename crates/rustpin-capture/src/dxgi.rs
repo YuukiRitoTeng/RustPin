@@ -1,6 +1,14 @@
-use rustpin_core::color::f16_hdr_to_srgb_u8;
+use rustpin_core::color::{f16_hdr_to_srgb_u8, SdrWhiteMapper};
 use rustpin_core::{CapturedFrame, PhysicalRect};
+use tracing::{debug, warn};
 use windows::core::Interface;
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
@@ -26,8 +34,8 @@ use crate::error::CaptureError;
 /// SDR 输出只申请 8 位帧并原样直出，不做任何色调映射。
 const SDR_FORMATS: &[DXGI_FORMAT] = &[DXGI_FORMAT_B8G8R8A8_UNORM];
 
-/// HDR 输出额外申请 FP16 帧，交付后再走 ACES 色调映射。
-const HDR_FORMATS: &[DXGI_FORMAT] = &[DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT];
+/// HDR 输出优先列出 FP16，同时保留 DXGI 要求支持的 BGRA8 格式。
+const HDR_FORMATS: &[DXGI_FORMAT] = &[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
 
 /// 属于 HDR 传递函数（scRGB 线性 / PQ / HLG）的输出色彩空间。
 /// SDR（BT.709/BT.2020 的 G22/G24）即使是 10 位输出也不在此列：
@@ -102,7 +110,21 @@ pub fn capture_dxgi(virtual_bounds: PhysicalRect) -> Result<CapturedFrame, Captu
                 }
             };
 
-            let duplication = create_duplication(&output, device)?;
+            let hdr = output_supports_hdr(&output);
+            let duplication = create_duplication(&output, device, hdr)?;
+            let format = unsafe { duplication.GetDesc() }.ModeDesc.Format;
+            let mapper = if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                let mapper = query_sdr_white_scale(&desc.DeviceName).and_then(SdrWhiteMapper::new);
+                if mapper.is_none() {
+                    warn!("HDR SDR white level unavailable; using legacy tone mapping");
+                }
+                mapper
+            } else {
+                if hdr {
+                    warn!(format = format.0, "HDR output did not provide an FP16 frame");
+                }
+                None
+            };
             let r = desc.DesktopCoordinates;
             let output_rect = PhysicalRect::from_ltrb(r.left, r.top, r.right, r.bottom);
             capture_output_into(
@@ -112,6 +134,7 @@ pub fn capture_dxgi(virtual_bounds: PhysicalRect) -> Result<CapturedFrame, Captu
                 output_rect,
                 virtual_bounds,
                 &mut canvas,
+                mapper.as_ref(),
             )?;
             captured_outputs += 1;
         }
@@ -156,17 +179,14 @@ fn create_d3d11_device(
 fn create_duplication(
     output: &IDXGIOutput,
     device: &ID3D11Device,
+    hdr: bool,
 ) -> Result<IDXGIOutputDuplication, CaptureError> {
     // 优先使用 DuplicateOutput1 按输出色彩空间申请帧格式。
     // 向 DuplicateOutput1 声明支持 FP16 时，即便是 SDR 显示器，DWM 也会把画面
     // 转成线性 FP16 帧交付；若再对其做 ACES，就会把 SDR 白（线性 1.0）当作
     // HDR 亮度压缩，出现白被压灰、颜色过饱和的偏色。因此只有 HDR 输出才
     // 申请 FP16，SDR 输出只申请 8 位帧原样直出。
-    let formats: &[DXGI_FORMAT] = if output_supports_hdr(output) {
-        HDR_FORMATS
-    } else {
-        SDR_FORMATS
-    };
+    let formats = if hdr { HDR_FORMATS } else { SDR_FORMATS };
     if let Ok(output5) = output.cast::<IDXGIOutput5>() {
         if let Ok(dupl) = unsafe { output5.DuplicateOutput1(device, 0, formats) } {
             return Ok(dupl);
@@ -197,6 +217,77 @@ fn is_hdr_color_space(color_space: DXGI_COLOR_SPACE_TYPE) -> bool {
     HDR_COLOR_SPACES.contains(&color_space)
 }
 
+/// 通过 GDI 设备名关联当前 DXGI 输出与 DisplayConfig 活动路径。
+/// SDRWhiteLevel 是 80 nit 的千分比，必须逐屏查询，不能直接使用主屏的亮度。
+fn query_sdr_white_scale(device_name: &[u16]) -> Option<f32> {
+    fn without_nul(name: &[u16]) -> &[u16] {
+        &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())]
+    }
+
+    // 显示器拓扑可能在两次 API 调用之间变化，因此允许重新取缓冲区大小。
+    for _ in 0..3 {
+        let (mut path_count, mut mode_count) = (0, 0);
+        let status = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        };
+        if status != ERROR_SUCCESS || path_count == 0 {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let status = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if status == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        for path in paths.iter().take(path_count as usize) {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0
+                || without_nul(&source.viewGdiDeviceName) != without_nul(device_name)
+            {
+                continue;
+            }
+            let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                    adapterId: path.targetInfo.adapterId,
+                    id: path.targetInfo.id,
+                },
+                ..Default::default()
+            };
+            if unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } == 0
+                && white.SDRWhiteLevel > 0
+            {
+                let scale = white.SDRWhiteLevel as f32 / 1000.0;
+                debug!(sdr_white_nits = scale * 80.0, "HDR display SDR white level");
+                return Some(scale);
+            }
+        }
+        return None;
+    }
+    None
+}
+
 fn capture_output_into(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
@@ -204,6 +295,7 @@ fn capture_output_into(
     output_rect: PhysicalRect,
     virtual_bounds: PhysicalRect,
     dst_bgra: &mut [u8],
+    mapper: Option<&SdrWhiteMapper>,
 ) -> Result<(), CaptureError> {
     // 新建的桌面复制对象在 DWM 未提交实际桌面画面前，可能返回 AccumulatedFrames == 0（仅光标更新）
     // 或 LastPresentTime == 0（未初始化全黑纹理），必须跳过并在超时后回退到 GDI。
@@ -228,6 +320,7 @@ fn capture_output_into(
                     output_rect,
                     virtual_bounds,
                     dst_bgra,
+                    mapper,
                 )?;
                 return Ok(());
             }
@@ -248,6 +341,7 @@ fn copy_texture_into(
     output_rect: PhysicalRect,
     virtual_bounds: PhysicalRect,
     dst_bgra: &mut [u8],
+    mapper: Option<&SdrWhiteMapper>,
 ) -> Result<(), CaptureError> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { gpu_tex.GetDesc(&mut desc) };
@@ -284,12 +378,11 @@ fn copy_texture_into(
 
     let copy_result = blit_mapped_to_virtual(
         &mapped,
-        desc.Format,
-        desc.Width,
-        desc.Height,
+        &desc,
         output_rect,
         virtual_bounds,
         dst_bgra,
+        mapper,
     );
 
     unsafe {
@@ -300,12 +393,11 @@ fn copy_texture_into(
 
 fn blit_mapped_to_virtual(
     mapped: &D3D11_MAPPED_SUBRESOURCE,
-    format: DXGI_FORMAT,
-    tex_w: u32,
-    tex_h: u32,
+    desc: &D3D11_TEXTURE2D_DESC,
     output_rect: PhysicalRect,
     virtual_bounds: PhysicalRect,
     dst_bgra: &mut [u8],
+    mapper: Option<&SdrWhiteMapper>,
 ) -> Result<(), CaptureError> {
     let Some(clipped) = output_rect.intersect(&virtual_bounds) else {
         return Ok(());
@@ -315,12 +407,12 @@ fn blit_mapped_to_virtual(
     let src_y0 = (clipped.y - output_rect.y) as usize;
     let dst_x0 = (clipped.x - virtual_bounds.x) as usize;
     let dst_y0 = (clipped.y - virtual_bounds.y) as usize;
-    let copy_w = (clipped.width as usize).min(tex_w.saturating_sub(src_x0 as u32) as usize);
-    let copy_h = (clipped.height as usize).min(tex_h.saturating_sub(src_y0 as u32) as usize);
+    let copy_w = (clipped.width as usize).min(desc.Width.saturating_sub(src_x0 as u32) as usize);
+    let copy_h = (clipped.height as usize).min(desc.Height.saturating_sub(src_y0 as u32) as usize);
     let dst_stride = virtual_bounds.width as usize * 4;
     let src_pitch = mapped.RowPitch as usize;
 
-    match format {
+    match desc.Format {
         DXGI_FORMAT_B8G8R8A8_UNORM => {
             for row in 0..copy_h {
                 let src_row = unsafe {
@@ -353,12 +445,16 @@ fn blit_mapped_to_virtual(
                     let r = u16::from_le_bytes([src_px[0], src_px[1]]);
                     let g = u16::from_le_bytes([src_px[2], src_px[3]]);
                     let b = u16::from_le_bytes([src_px[4], src_px[5]]);
-                    *dst_px = [
-                        f16_hdr_to_srgb_u8(b),
-                        f16_hdr_to_srgb_u8(g),
-                        f16_hdr_to_srgb_u8(r),
-                        255,
-                    ];
+                    *dst_px = if let Some(mapper) = mapper {
+                        mapper.map_fp16_to_bgra(r, g, b)
+                    } else {
+                        [
+                            f16_hdr_to_srgb_u8(b),
+                            f16_hdr_to_srgb_u8(g),
+                            f16_hdr_to_srgb_u8(r),
+                            255,
+                        ]
+                    };
                 }
             }
             Ok(())
@@ -382,7 +478,7 @@ mod tests {
 
     #[test]
     fn hdr_transfer_functions_are_hdr() {
-        // scRGB（Windows HDR 桌面）与 PQ（HDR10）都必须走 FP16+ACES 路径。
+        // scRGB（Windows HDR 桌面）与 PQ（HDR10）都需要申请 FP16 抓屏。
         assert!(is_hdr_color_space(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709));
         assert!(is_hdr_color_space(
             DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
