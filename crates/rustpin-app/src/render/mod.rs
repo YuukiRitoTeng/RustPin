@@ -26,10 +26,11 @@ use crate::canvas::{
 use crate::color_picker::{PickerColorFormat, PickerFocus, PickerHit};
 use crate::session::{
     ArrowHit, CaptureSession, ColorFormat, DragMode, PolylineHit, PopupLayout, ShapeHit,
-    StylePopover, StyleWidget, ToolbarAction, ToolbarMenu,
+    StylePopover, StyleWidget, SystemSnipAction, ToolbarAction, ToolbarMenu,
 };
 use crate::size_editor::{SizeEditorHit, SizeField};
-use crate::text::TextRun;
+use crate::text::{TextAlign, TextRun, TextStyle};
+use crate::theme::{ToolbarTheme, ACCENT, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_ICON};
 
 use self::color_picker::{collect_color_picker_bounds, draw_color_picker};
 
@@ -144,6 +145,11 @@ enum LayerKey {
         controls: Vec<Option<PhysicalPoint>>,
         is_draft: bool,
         hovering_curve: Option<usize>,
+    },
+    SystemSnip {
+        rect: PhysicalRect,
+        selected: SystemSnipAction,
+        hovered: Option<SystemSnipAction>,
     },
     Toolbar {
         bar_rect: PhysicalRect,
@@ -300,6 +306,8 @@ pub fn render_monitor(
         draw_style_bar(&mut surface, session, mb, scale, &mut texts);
     }
 
+    draw_system_snip_toolbar(&mut surface, session, mb, scale, &mut texts);
+
     if session.show_ruler {
         draw_pixel_ruler(&mut surface, session, mb, scale, &mut texts);
     }
@@ -327,6 +335,51 @@ pub fn render_monitor(
     }
 
     texts
+}
+
+fn draw_system_snip_toolbar(
+    surface: &mut Surface<'_>,
+    session: &CaptureSession,
+    mb: PhysicalRect,
+    scale: f32,
+    texts: &mut Vec<TextRun>,
+) {
+    let Some(bar) = session
+        .system_snip_layout()
+        .filter(|bar| bar.rect.intersect(&mb).is_some())
+    else {
+        return;
+    };
+    let theme = ToolbarTheme::for_scale(scale);
+    let local = |rect: PhysicalRect| {
+        PhysicalRect::new(rect.x - mb.x, rect.y - mb.y, rect.width, rect.height)
+    };
+    let rect = local(bar.rect);
+    surface.fill_rounded_rect(rect, theme.bar_radius, TOOLBAR_BG);
+    surface.stroke_rounded_rect(rect, theme.bar_radius, theme.border_width, TOOLBAR_BORDER);
+    let hovered = bar.action_at(session.cursor);
+    for (action, rect) in bar.buttons {
+        let rect = local(rect);
+        let active = action == bar.selected;
+        crate::floating_ui::draw_toolbar_button_bg(
+            surface,
+            rect,
+            active,
+            hovered == Some(action),
+            false,
+            theme,
+        );
+        texts.push(TextRun {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width as i32,
+            height: rect.height as i32,
+            text: action.label().into(),
+            style: TextStyle::UiSemibold,
+            align: TextAlign::Center,
+            color: if active { ACCENT } else { TOOLBAR_ICON },
+        });
+    }
 }
 
 /// 增量脏区渲染入口：首帧执行全屏绘制并建立图层状态，后续帧仅更新高光差集与发生变更/被波及的叠加层，
@@ -501,7 +554,26 @@ pub fn render_monitor_incremental(
     }
 
     // 3: 主工具栏 + 悬浮气泡 / 下拉切换菜单层
-    if session.selection.is_some() {
+    if let Some(bar) = session
+        .system_snip_layout()
+        .filter(|bar| bar.rect.intersect(&mb).is_some())
+    {
+        curr_keys[LAYER_TOOLBAR] = LayerKey::SystemSnip {
+            rect: bar.rect,
+            selected: bar.selected,
+            hovered: bar.action_at(session.cursor),
+        };
+        push_clamped(
+            &mut curr_rects[LAYER_TOOLBAR],
+            PhysicalRect::new(
+                bar.rect.x - mb.x,
+                bar.rect.y - mb.y,
+                bar.rect.width,
+                bar.rect.height,
+            ),
+            mon_local,
+        );
+    } else if session.selection.is_some() {
         if let Some(layout) = session.toolbar_layout() {
             if layout.bar_rect.intersect(&mb).is_some() {
                 let (qr_text, qr_is_url, qr_index, qr_total, qr_copied) =
@@ -848,8 +920,11 @@ pub fn render_monitor_incremental(
     if redraw[LAYER_SHAPE_HANDLES] && session.selection.is_some() {
         draw_active_shape_handles(&mut surface, session, mb, scale, &mut texts);
     }
-    if redraw[LAYER_TOOLBAR] && session.selection.is_some() {
-        draw_toolbar(&mut surface, session, mb, scale, &mut texts);
+    if redraw[LAYER_TOOLBAR] {
+        if session.selection.is_some() {
+            draw_toolbar(&mut surface, session, mb, scale, &mut texts);
+        }
+        draw_system_snip_toolbar(&mut surface, session, mb, scale, &mut texts);
     }
     if redraw[LAYER_STYLE_BAR] && session.selection.is_some() {
         draw_style_bar(&mut surface, session, mb, scale, &mut texts);
@@ -1097,6 +1172,49 @@ fn blit_cached_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_snip_toolbar_incremental_render_matches_full_render() {
+        let bounds = PhysicalRect::new(0, 0, 1280, 800);
+        let frame = CapturedFrame::new(bounds, vec![0x80; 1280 * 800 * 4]).unwrap();
+        let monitor = MonitorInfo {
+            id: 0,
+            name: "Test".into(),
+            bounds,
+            dpi: 120,
+            is_primary: true,
+        };
+        let mut session = CaptureSession::new(
+            frame,
+            vec![monitor.clone()],
+            Vec::new(),
+            PhysicalPoint::new(300, 300),
+        );
+        let cache = MonitorCache::build(&session.snapshot, &monitor);
+        let mut inc = vec![0u8; 1280 * 800 * 4];
+        let mut full = vec![0u8; 1280 * 800 * 4];
+        let mut state = MonitorRenderState::default();
+        let mut check = |session: &CaptureSession| {
+            let _ = render_monitor_incremental(session, &monitor, &cache, &mut inc, &mut state);
+            let _ = render_monitor(session, &monitor, &cache, &mut full);
+            assert_eq!(inc, full);
+        };
+
+        session.begin_system_snip();
+        check(&session);
+        let button = session.system_snip_layout().unwrap().buttons[6].1;
+        session.on_mouse_move(PhysicalPoint::new(button.x + 2, button.y + 2));
+        check(&session);
+        session.choose_system_snip_action(SystemSnipAction::Edit);
+        check(&session);
+        session.on_mouse_move(PhysicalPoint::new(300, 300));
+        session.on_left_down(PhysicalPoint::new(300, 300));
+        session.on_mouse_move(PhysicalPoint::new(700, 500));
+        check(&session);
+        session.on_left_up(PhysicalPoint::new(700, 500));
+        assert_eq!(session.finish_selected_action_if_ready(), None);
+        check(&session);
+    }
 
     #[test]
     fn incremental_render_matches_full_render_pixel_for_pixel() {
