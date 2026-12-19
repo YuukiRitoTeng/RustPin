@@ -58,8 +58,8 @@ pub fn should_suppress_version(skipped: &str, latest: &str) -> bool {
         return false;
     }
     match (
-        crate::updater::parse_semver(skipped),
-        crate::updater::parse_semver(latest),
+        crate::updater::version_key(skipped),
+        crate::updater::version_key(latest),
     ) {
         (Some(old), Some(new)) => new <= old,
         _ => skipped == latest,
@@ -97,5 +97,7 @@ mod tests {
         assert!(should_suppress_version("1.2.3", "1.2.2"));
         assert!(!should_suppress_version("v1.2.3", "v1.2.4"));
         assert!(!should_suppress_version("", "v1.2.3"));
+        assert!(!should_suppress_version("v0.4.1+fork.1", "v0.4.1+fork.2"));
+        assert!(should_suppress_version("v0.4.1+fork.2", "v0.4.1+fork.1"));
     }
 }

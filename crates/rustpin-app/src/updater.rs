@@ -1,4 +1,4 @@
-//! 在线更新：多源版本检测（CNB / GitHub）+ 应用内一键热更新（下载 → SHA-256 校验 → 原子替换 → 自动重启）。
+//! Fork 独立更新：GitHub Release + 下载、SHA-256 校验、原子替换和重启。
 
 use std::ffi::c_void;
 use std::fs::{self, File};
@@ -21,17 +21,16 @@ use windows::Win32::Networking::WinHttp::{
 
 use crate::sha256::{parse_sha256_text, Sha256};
 
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_VERSION: &str = match option_env!("RUSTPIN_FORK_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 /// 热更新后新进程的启动参数：等待旧进程释放单实例锁后再接管。
 pub const AFTER_UPDATE_ARG: &str = "--after-update";
 
-const CNB_HOST: &str = "cnb.cool";
-const CNB_API_HOST: &str = "api.cnb.cool";
-const CNB_REPO: &str = "rustpin.cnb/RustPin";
-
 const GITHUB_HOST: &str = "github.com";
 const GITHUB_API_HOST: &str = "api.github.com";
-const GITHUB_REPO: &str = "just4pepsi/RustPin";
+const GITHUB_REPO: &str = "YuukiRitoTeng/RustPin";
 
 const ASSET_NAME: &str = "rustpin.exe";
 const CHECKSUM_ASSET_NAME: &str = "rustpin.exe.sha256";
@@ -82,28 +81,24 @@ pub fn sync_cached_from_check_result(res: &UpdateCheckResult) {
 /// 单个更新源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateSource {
-    Cnb,
     GitHub,
 }
 
 impl UpdateSource {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Cnb => "CNB 国内源",
-            Self::GitHub => "GitHub",
+            Self::GitHub => "GitHub（Fork）",
         }
     }
 
     fn release_page_url(self, tag: &str) -> String {
         match self {
-            Self::Cnb => format!("https://{CNB_HOST}/{CNB_REPO}/-/releases/tag/{tag}"),
             Self::GitHub => format!("https://{GITHUB_HOST}/{GITHUB_REPO}/releases/tag/{tag}"),
         }
     }
 
     fn asset_url(self, tag: &str, name: &str) -> String {
         match self {
-            Self::Cnb => format!("https://{CNB_HOST}/{CNB_REPO}/-/releases/download/{tag}/{name}"),
             Self::GitHub => {
                 format!("https://{GITHUB_HOST}/{GITHUB_REPO}/releases/download/{tag}/{name}")
             }
@@ -114,22 +109,16 @@ impl UpdateSource {
 /// 用户在设置中选择的更新源策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateSourcePref {
-    Cnb,
     GitHub,
 }
 
 impl UpdateSourcePref {
-    pub fn from_key(key: &str) -> Self {
-        match key {
-            "cnb" => Self::Cnb,
-            "github" => Self::GitHub,
-            _ => Self::Cnb,
-        }
+    pub fn from_key(_key: &str) -> Self {
+        Self::GitHub
     }
 
     fn sources(self) -> &'static [UpdateSource] {
         match self {
-            Self::Cnb => &[UpdateSource::Cnb],
             Self::GitHub => &[UpdateSource::GitHub],
         }
     }
@@ -189,8 +178,28 @@ pub fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
+/// Fork 发布号使用 +fork.N，N 为独立发布序号；同一上游版本也能正常升级。
+pub fn version_key(tag: &str) -> Option<((u32, u32, u32), u64)> {
+    let revision = match tag.split_once("+fork.") {
+        Some((base, revision)) => {
+            if base.contains(['-', '+'])
+                || base.trim_start_matches(['v', 'V']).split('.').count() != 3
+            {
+                return None;
+            }
+            revision.parse().ok()?
+        }
+        None => 0,
+    };
+    Some((parse_semver(tag)?, revision))
+}
+
+fn is_fork_release_tag(tag: &str) -> bool {
+    is_safe_tag(tag) && version_key(tag).is_some_and(|(_, revision)| revision > 0)
+}
+
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    match (parse_semver(current), parse_semver(latest)) {
+    match (version_key(current), version_key(latest)) {
         (Some(c), Some(l)) => l > c,
         _ => false,
     }
@@ -370,11 +379,6 @@ pub fn check_latest_release(pref: UpdateSourcePref) -> ReleaseCheck {
 pub fn check_latest_release_cached(pref: UpdateSourcePref, etag: &str) -> ReleaseCheck {
     let source = pref.sources()[0];
     let (host, path, accept) = match source {
-        UpdateSource::Cnb => (
-            CNB_API_HOST,
-            format!("/{CNB_REPO}/-/releases/latest"),
-            "application/vnd.cnb.api+json",
-        ),
         UpdateSource::GitHub => (
             GITHUB_API_HOST,
             format!("/repos/{GITHUB_REPO}/releases/latest"),
@@ -391,7 +395,7 @@ pub fn check_latest_release_cached(pref: UpdateSourcePref, etag: &str) -> Releas
             let result = match status {
                 304 if valid_etag(etag) => UpdateCheckResult::NotModified,
                 200 => match extract_json_string(&body, "tag_name") {
-                    Some(tag) if is_safe_tag(&tag) && parse_semver(&tag).is_some() => {
+                    Some(tag) if is_fork_release_tag(&tag) => {
                         if is_newer_version(CURRENT_VERSION, &tag) {
                             UpdateCheckResult::UpdateAvailable {
                                 current: CURRENT_VERSION.into(),
@@ -507,8 +511,8 @@ pub fn download_and_install(
     primary: UpdateSource,
     progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<(), String> {
-    if !is_safe_tag(tag) {
-        return Err("版本标签格式非法".into());
+    if !is_fork_release_tag(tag) {
+        return Err("仅允许安装 Fork 正式发布版本".into());
     }
     if INSTALL_IN_PROGRESS.swap(true, Ordering::SeqCst) {
         return Err("已有更新任务正在进行".into());
@@ -1039,6 +1043,18 @@ mod tests {
     }
 
     #[test]
+    fn fork_release_versions_are_monotonic_and_reject_upstream_tags() {
+        assert!(is_fork_release_tag("v0.4.1+fork.1"));
+        assert!(!is_fork_release_tag("v0.4.1"));
+        assert!(!is_fork_release_tag("v0.4.1+fork.0"));
+        assert!(!is_fork_release_tag("v0.4.1+fork.bad"));
+        assert!(is_newer_version("0.4.1", "v0.4.1+fork.1"));
+        assert!(is_newer_version("0.4.1+fork.2", "v0.4.1+fork.10"));
+        assert!(is_newer_version("0.4.1+fork.10", "v0.4.2+fork.11"));
+        assert!(!is_newer_version("0.4.1+fork.10", "v0.4.1+fork.2"));
+    }
+
+    #[test]
     fn extracts_top_level_json_fields_ignoring_nested_objects() {
         let json = r#"{
             "author": {"html_url": "https://github.com/someone", "tag_name": "wrong"},
@@ -1102,12 +1118,8 @@ mod tests {
     #[test]
     fn builds_asset_urls_and_parses_them() {
         assert_eq!(
-            UpdateSource::Cnb.asset_url("v0.3.0", ASSET_NAME),
-            "https://cnb.cool/rustpin.cnb/RustPin/-/releases/download/v0.3.0/rustpin.exe"
-        );
-        assert_eq!(
-            UpdateSource::GitHub.asset_url("v0.3.0", CHECKSUM_ASSET_NAME),
-            "https://github.com/just4pepsi/RustPin/releases/download/v0.3.0/rustpin.exe.sha256"
+            UpdateSource::GitHub.asset_url("v0.4.1+fork.1", CHECKSUM_ASSET_NAME),
+            "https://github.com/YuukiRitoTeng/RustPin/releases/download/v0.4.1+fork.1/rustpin.exe.sha256"
         );
         assert_eq!(
             parse_https_url("https://cnb.cool/a/b/-/releases/download/v1/rustpin.exe"),
@@ -1126,16 +1138,10 @@ mod tests {
 
     #[test]
     fn source_pref_ordering() {
-        assert_eq!(UpdateSourcePref::from_key("auto"), UpdateSourcePref::Cnb);
-        assert_eq!(
-            UpdateSourcePref::from_key("github").sources(),
-            &[UpdateSource::GitHub]
-        );
-        assert_eq!(
-            UpdateSourcePref::from_key("cnb").sources(),
-            &[UpdateSource::Cnb]
-        );
-        assert_eq!(UpdateSourcePref::from_key("bogus"), UpdateSourcePref::Cnb);
+        for key in ["auto", "cnb", "github", "fork", "bogus"] {
+            let pref = UpdateSourcePref::from_key(key);
+            assert_eq!(pref.sources(), &[UpdateSource::GitHub]);
+        }
     }
 
     #[test]
@@ -1157,8 +1163,8 @@ mod tests {
         sync_cached_from_check_result(&UpdateCheckResult::UpdateAvailable {
             current: "0.3.0".into(),
             latest: "v0.4.0".into(),
-            url: "https://cnb.cool/rustpin.cnb/RustPin/-/releases/tag/v0.4.0".into(),
-            source: UpdateSource::Cnb,
+            url: "https://github.com/YuukiRitoTeng/RustPin/releases/tag/v0.4.0+fork.1".into(),
+            source: UpdateSource::GitHub,
         });
         assert_eq!(
             cached_available_update().map(|u| u.latest),
@@ -1174,7 +1180,7 @@ mod tests {
 
         sync_cached_from_check_result(&UpdateCheckResult::UpToDate {
             current: "0.4.0".into(),
-            source: UpdateSource::Cnb,
+            source: UpdateSource::GitHub,
         });
         assert_eq!(cached_available_update(), None);
     }

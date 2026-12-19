@@ -84,8 +84,7 @@ const UPDATE_BADGE_RED: Rgba = Rgba::new(0xEF, 0x44, 0x44, 0xFF);
 pub(super) const UPDATE_INTERVAL_OPTIONS: [(&str, &str); 3] =
     [("daily", "每天"), ("weekly", "每周"), ("manual", "仅手动")];
 
-pub(super) const UPDATE_SOURCE_OPTIONS: [(&str, &str); 2] =
-    [("cnb", "CNB 国内源"), ("github", "GitHub")];
+pub(super) const UPDATE_SOURCE_OPTIONS: [(&str, &str); 1] = [("fork", "GitHub（Fork）")];
 
 enum UpdateEvent {
     Checked(ReleaseCheck),
@@ -755,10 +754,7 @@ fn start_check_or_install_update(hwnd: HWND, st: &mut SettingsState) {
         return;
     }
     let pref = UpdateSourcePref::from_key(&st.config.update_source);
-    let desired_source = match pref {
-        UpdateSourcePref::Cnb => UpdateSource::Cnb,
-        UpdateSourcePref::GitHub => UpdateSource::GitHub,
-    };
+    let desired_source = UpdateSource::GitHub;
 
     if let Some((tag, source)) = st.update_available.clone() {
         if source == desired_source {

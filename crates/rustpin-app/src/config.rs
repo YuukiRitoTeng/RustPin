@@ -133,7 +133,7 @@ pub struct AppConfig {
     pub theme_border_color: String,
     /// 输入框、次级按钮和复选框边界色。
     pub theme_control_border_color: String,
-    /// 检查更新源：`cnb` / `github`。
+    /// Fork 独立更新源；旧版 CNB / GitHub 配置自动迁移。
     pub update_source: String,
     /// 启动时自动检查新版本并展示托盘/红点/桌面提醒（关闭后仍可手动检查更新）。
     pub auto_check_update: bool,
@@ -198,7 +198,7 @@ impl Default for AppConfig {
             theme_button_hover_color: "#1976EB".into(),
             theme_border_color: "#E2E6ED".into(),
             theme_control_border_color: "#D8DEE8".into(),
-            update_source: "cnb".into(),
+            update_source: "fork".into(),
             auto_check_update: true,
             ignored_update_version: String::new(),
             update_check_interval: "daily".into(),
@@ -740,6 +740,7 @@ impl AppConfig {
     pub fn from_toml_str(src: &str) -> Self {
         let mut cfg = Self::default();
         let mut has_interval = false;
+        let mut fork_update_source = false;
         for raw in src.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -859,10 +860,7 @@ impl AppConfig {
                     cfg.theme_control_border_color = normalize_theme_color(val, "#D8DEE8")
                 }
                 "update_source" => {
-                    let s = unescape_toml(val);
-                    if matches!(s.as_str(), "auto" | "cnb" | "github") {
-                        cfg.update_source = if s == "auto" { "cnb".into() } else { s };
-                    }
+                    fork_update_source = unescape_toml(val) == "fork";
                 }
                 "auto_check_update" => {
                     if let Ok(b) = val.parse::<bool>() {
@@ -1063,6 +1061,15 @@ impl AppConfig {
         }
         if !has_interval && !cfg.auto_check_update {
             cfg.update_check_interval = "manual".into();
+        }
+        // 旧缓存属于上游发布渠道，不能用于 Fork 的版本检查或忽略记录。
+        if !fork_update_source {
+            cfg.last_check_time = 0;
+            cfg.update_retry_at = 0;
+            cfg.update_failures = 0;
+            cfg.update_etag.clear();
+            cfg.skipped_version.clear();
+            cfg.ignored_update_version.clear();
         }
         if cfg.skipped_version.is_empty() {
             cfg.skipped_version.clone_from(&cfg.ignored_update_version);
@@ -1531,7 +1538,7 @@ mod tests {
             ai_ocr_api_key: "sk-test-123".into(),
             auto_start: true,
             notify_on_startup: false,
-            update_source: "github".into(),
+            update_source: "fork".into(),
             auto_check_update: false,
             ignored_update_version: "v0.4.0".into(),
             update_check_interval: "manual".into(),
@@ -1615,13 +1622,33 @@ mod tests {
             "auto_check_update = false\nignored_update_version = \"v1.2.3\"\n",
         );
         assert_eq!(old.update_check_interval, "manual");
-        assert_eq!(old.skipped_version, "v1.2.3");
+        assert_eq!(old.update_source, "fork");
+        assert!(old.skipped_version.is_empty());
         let weekly = AppConfig::from_toml_str(
             "auto_check_update = false\nupdate_check_interval = \"weekly\"\n",
         );
         assert!(weekly.auto_check_update);
         assert_eq!(weekly.update_check_interval, "weekly");
         assert_eq!(AppConfig::from_toml_str(&weekly.to_toml_string()), weekly);
+    }
+
+    #[test]
+    fn legacy_update_channels_migrate_without_changing_user_settings() {
+        for source in ["cnb", "github", "auto"] {
+            let cfg = AppConfig::from_toml_str(&format!(
+                "update_source = \"{source}\"\n\
+                 update_check_interval = \"weekly\"\n\
+                 last_check_time = 123\nupdate_retry_at = 456\nupdate_failures = 2\n\
+                 skipped_version = \"v0.4.2\"\nupdate_etag = \"old\"\n"
+            ));
+            assert_eq!(cfg.update_source, "fork");
+            assert_eq!(cfg.update_check_interval, "weekly");
+            assert_eq!(cfg.last_check_time, 0);
+            assert_eq!(cfg.update_retry_at, 0);
+            assert_eq!(cfg.update_failures, 0);
+            assert!(cfg.skipped_version.is_empty());
+            assert!(cfg.update_etag.is_empty());
+        }
     }
 
     #[test]

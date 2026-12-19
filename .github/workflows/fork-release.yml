@@ -1,0 +1,227 @@
+name: Fork Upstream Sync & Release
+
+on:
+  push:
+    branches: [dev]
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+
+# 串行同步，避免两个任务同时推进 dev / Release。
+concurrency:
+  group: rustpin-fork-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'YuukiRitoTeng/RustPin' && github.ref == 'refs/heads/dev'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      needed: ${{ steps.prepare.outputs.needed }}
+      base_sha: ${{ steps.prepare.outputs.base_sha }}
+      candidate_sha: ${{ steps.prepare.outputs.candidate_sha }}
+      upstream_sha: ${{ steps.prepare.outputs.upstream_sha }}
+      upstream_tag: ${{ steps.prepare.outputs.upstream_tag }}
+      release_tag: ${{ steps.prepare.outputs.release_tag }}
+    steps:
+      - name: Checkout current fork integration branch
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Merge latest upstream stable release without overwriting fork changes
+        id: prepare
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base_sha=$(git rev-parse HEAD)
+          upstream_tag=$(gh api repos/just4pepsi/RustPin/releases/latest --jq '.tag_name')
+          if [[ ! "$upstream_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected upstream release tag: $upstream_tag"
+            exit 1
+          fi
+
+          # Use a private ref namespace: never replace fork tags with upstream tags.
+          git fetch --no-tags https://github.com/just4pepsi/RustPin.git \
+            "refs/tags/${upstream_tag}:refs/upstream/releases/${upstream_tag}"
+          upstream_sha=$(git rev-parse "refs/upstream/releases/${upstream_tag}^{commit}")
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          if ! git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            if ! git merge --no-ff --no-edit "$upstream_sha"; then
+              echo "::error::Upstream merge conflict. dev and the current Release are unchanged."
+              {
+                echo "### Upstream merge requires manual review"
+                echo "Upstream: $upstream_tag ($upstream_sha)"
+                echo 'Conflicting files:'
+                git diff --name-only --diff-filter=U
+              } >> "$GITHUB_STEP_SUMMARY"
+              git merge --abort || true
+              exit 1
+            fi
+          fi
+
+          # Never automatically adopt changes to workflows that can execute with write permissions.
+          if ! git diff --quiet "$base_sha" HEAD -- .github/workflows; then
+            echo "::error::Upstream changed workflow files; review and merge them manually before publishing."
+            git diff --name-only "$base_sha" HEAD -- .github/workflows
+            exit 1
+          fi
+
+          candidate_sha=$(git rev-parse HEAD)
+          base_version=$(tr -d '\r' < Cargo.toml | awk '/^\[workspace\.package\]$/ { p=1; next } /^\[/ { p=0 } p && /^version = "/ { split($0,a,"\""); print a[2]; exit }')
+          if [[ "$base_version" != "${upstream_tag#v}" ]]; then
+            echo "::error::Workspace version does not match upstream stable release."
+            exit 1
+          fi
+
+          latest_tag=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 \
+            --exclude-drafts --exclude-pre-releases --json tagName --jq '.[0].tagName // ""')
+          if [[ -n "$latest_tag" ]]; then
+            if [[ ! "$latest_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\+fork\.[1-9][0-9]*$ ]]; then
+              echo "::error::Latest fork release has an unexpected tag; review manually."
+              exit 1
+            fi
+            latest_sha=$(git rev-parse "refs/tags/${latest_tag}^{commit}")
+            if [[ "$latest_sha" == "$candidate_sha" ]]; then
+              echo "needed=false" >> "$GITHUB_OUTPUT"
+              echo "Already published $latest_tag at $candidate_sha." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            latest_version=${latest_tag#v}
+            latest_version=${latest_version%%+*}
+            if [[ $(printf '%s\n%s\n' "$latest_version" "$base_version" | sort -V | tail -1) != "$base_version" ]]; then
+              echo "::error::Refusing to publish a lower upstream version."
+              exit 1
+            fi
+            if [[ "$latest_version" == "$base_version" ]] && (( ${latest_tag##*.} >= GITHUB_RUN_NUMBER )); then
+              echo "::error::Refusing to publish a non-increasing fork revision."
+              exit 1
+            fi
+          fi
+
+          version="${base_version}+fork.${GITHUB_RUN_NUMBER}"
+          {
+            echo "needed=true"
+            echo "base_sha=$base_sha"
+            echo "candidate_sha=$candidate_sha"
+            echo "upstream_sha=$upstream_sha"
+            echo "upstream_tag=$upstream_tag"
+            echo "release_tag=v$version"
+          } >> "$GITHUB_OUTPUT"
+          echo "RUSTPIN_FORK_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain
+        if: steps.prepare.outputs.needed == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        if: steps.prepare.outputs.needed == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        if: steps.prepare.outputs.needed == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        if: steps.prepare.outputs.needed == 'true'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run unit tests
+        if: steps.prepare.outputs.needed == 'true'
+        run: cargo test --locked --workspace
+
+      - name: Build Release binary
+        if: steps.prepare.outputs.needed == 'true'
+        run: cargo build --release --locked
+
+      - name: Package validated commit and executable
+        if: steps.prepare.outputs.needed == 'true'
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ steps.prepare.outputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          git diff --exit-code
+          mkdir -p dist
+          cp target/release/rustpin.exe dist/rustpin.exe
+          (cd dist && sha256sum rustpin.exe > rustpin.exe.sha256)
+          # Transfer the exact tested commit, including an unpushed merge commit, to the publisher.
+          git bundle create dist/candidate.bundle HEAD
+
+      - name: Upload validated candidate
+        if: steps.prepare.outputs.needed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fork-release-candidate
+          path: |
+            dist/rustpin.exe
+            dist/rustpin.exe.sha256
+            dist/candidate.bundle
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: needs.build.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # No source code from the candidate is executed in this write-enabled job.
+      - name: Checkout fork branch
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Download tested candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: fork-release-candidate
+          path: dist
+
+      - name: Verify, fast-forward and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ needs.build.outputs.base_sha }}
+          CANDIDATE_SHA: ${{ needs.build.outputs.candidate_sha }}
+          UPSTREAM_SHA: ${{ needs.build.outputs.upstream_sha }}
+          UPSTREAM_TAG: ${{ needs.build.outputs.upstream_tag }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check rustpin.exe.sha256)
+          git bundle verify dist/candidate.bundle
+          git fetch dist/candidate.bundle HEAD:refs/remotes/candidate/validated
+          test "$(git rev-parse refs/remotes/candidate/validated)" = "$CANDIDATE_SHA"
+          git merge-base --is-ancestor "$BASE_SHA" "$CANDIDATE_SHA"
+          git merge-base --is-ancestor "$UPSTREAM_SHA" "$CANDIDATE_SHA"
+          remote_sha=$(git ls-remote origin refs/heads/dev | cut -f1)
+          if [[ "$remote_sha" != "$BASE_SHA" ]]; then
+            echo "::error::dev changed since validation. Run the workflow again; no update was published."
+            exit 1
+          fi
+
+          # A normal, atomic push: no force update, no replacement of an existing tag.
+          git push --atomic origin "$CANDIDATE_SHA:refs/heads/dev" \
+            "$CANDIDATE_SHA:refs/tags/$RELEASE_TAG"
+          gh release create "$RELEASE_TAG" dist/rustpin.exe dist/rustpin.exe.sha256 \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "RustPin $RELEASE_TAG" \
+            --notes "Upstream: $UPSTREAM_TAG ($UPSTREAM_SHA). Fork commit: $CANDIDATE_SHA. Windows fmt, Clippy, tests and release build passed."
+          echo "Published $RELEASE_TAG from $CANDIDATE_SHA." >> "$GITHUB_STEP_SUMMARY"

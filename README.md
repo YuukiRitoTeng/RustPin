@@ -7,7 +7,7 @@
 **一款轻量、顺手的 Windows 截图与屏幕工作流工具**
 
 [![Windows](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6.svg?logo=windows)](https://github.com/just4pepsi/RustPin)
-[![Download](https://img.shields.io/badge/Download-GitHub%20Releases-2589FF.svg)](https://github.com/just4pepsi/RustPin/releases)
+[![Download](https://img.shields.io/badge/Download-GitHub%20Releases-2589FF.svg)](https://github.com/YuukiRitoTeng/RustPin/releases/latest)
 [![Portable](https://img.shields.io/badge/Release-单文件绿色版-2EA043.svg)](https://github.com/just4pepsi/RustPin/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
 
@@ -34,9 +34,15 @@ RustPin 是一款面向 Windows 的桌面截图工具。按下快捷键即可截
 - **长网页与长表格**：将纵向网页或横向表格合成为一张长图。
 - **操作演示**：录制指定屏幕区域，导出 MP4 或 GIF，并可在录屏中显示鼠标和键盘按键。
 
+## Fork 独立更新
+
+本 Fork 保留 Win+Shift+S 接管、原工具栏样式和 HDR 色彩修复。默认分支 `dev` 每天检查上游正式 Release，在无合并冲突、工作流变更风险且 Windows 检查全部通过时发布 `v<上游版本>+fork.<发布序号>`；否则保持现有 Release。应用内更新仅从本 Fork 获取，不再从上游 GitHub 或 CNB 下载。
+
+首次迁移须手动下载本 Fork 的新版，之后可沿用应用内更新。同步失败时查看 [Actions](https://github.com/YuukiRitoTeng/RustPin/actions/workflows/fork-release.yml)，处理冲突后重新运行，不使用强制同步。
+
 ## 下载与安装
 
-1. 打开 [GitHub Releases](https://github.com/just4pepsi/RustPin/releases)，或使用 [CNB 国内下载源](https://cnb.cool/rustpin.cnb/RustPin/-/releases)。
+1. 打开 [本 Fork 的 GitHub Releases](https://github.com/YuukiRitoTeng/RustPin/releases/latest)。请勿用原作者的安装包覆盖定制版。
 2. 选择最新版本，下载 `rustpin.exe` 即可；同一页面还提供 `rustpin.exe.sha256` 校验文件。
 3. 将 `rustpin.exe` 放到任意文件夹，双击运行，无需安装。
 4. 首次启动后，RustPin 会驻留在系统托盘中。托盘图标上双击可唤起截图，右键可打开截图、历史、设置和退出等菜单。
