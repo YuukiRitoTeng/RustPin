@@ -351,11 +351,21 @@ mod tests {
     fn empty_global_hotkeys_do_not_register_or_report_conflicts() {
         let hwnd = HWND::default();
         for spec in ["", "   "] {
-            assert!(HotKeyRegistration::register_capture(hwnd, spec).unwrap().is_none());
-            assert!(HotKeyRegistration::register_quick_copy(hwnd, spec).unwrap().is_none());
-            assert!(HotKeyRegistration::register_delayed_capture(hwnd, spec).unwrap().is_none());
-            assert!(HotKeyRegistration::register_pin(hwnd, spec).unwrap().is_none());
-            assert!(HotKeyRegistration::register_toggle_pins(hwnd, spec).unwrap().is_none());
+            assert!(HotKeyRegistration::register_capture(hwnd, spec)
+                .unwrap()
+                .is_none());
+            assert!(HotKeyRegistration::register_quick_copy(hwnd, spec)
+                .unwrap()
+                .is_none());
+            assert!(HotKeyRegistration::register_delayed_capture(hwnd, spec)
+                .unwrap()
+                .is_none());
+            assert!(HotKeyRegistration::register_pin(hwnd, spec)
+                .unwrap()
+                .is_none());
+            assert!(HotKeyRegistration::register_toggle_pins(hwnd, spec)
+                .unwrap()
+                .is_none());
         }
     }
 

@@ -737,9 +737,10 @@ fn run_app() -> Result<(), PlatformError> {
         .flatten();
     let (capture_extra_hotkeys, _) =
         register_extra_capture_hotkeys(hwnd, &config.hotkey_capture_extra);
-    let quick_copy_hotkey = HotKeyRegistration::register_quick_copy(hwnd, &config.hotkey_quick_copy)
-        .ok()
-        .flatten();
+    let quick_copy_hotkey =
+        HotKeyRegistration::register_quick_copy(hwnd, &config.hotkey_quick_copy)
+            .ok()
+            .flatten();
     let delayed_capture_hotkey =
         HotKeyRegistration::register_delayed_capture(hwnd, &config.hotkey_delayed_capture)
             .ok()

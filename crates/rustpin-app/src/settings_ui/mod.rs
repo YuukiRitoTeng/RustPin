@@ -2287,22 +2287,6 @@ fn is_hotkey_taken(cfg: &AppConfig, candidate: &str, exclude: HotkeyTarget) -> b
     false
 }
 
-#[cfg(test)]
-mod hotkey_tests {
-    use super::*;
-
-    #[test]
-    fn unbound_shortcuts_do_not_reserve_former_defaults() {
-        let mut cfg = AppConfig::default();
-        for key in ["F1", "F3", "F4", "Shift+F3"] {
-            assert!(!is_hotkey_taken(&cfg, key, HotkeyTarget::NewCaptureExtra));
-        }
-        cfg.hotkey_pin = "F3".into();
-        assert!(is_hotkey_taken(&cfg, "F3", HotkeyTarget::NewCaptureExtra));
-        assert!(!is_hotkey_taken(&cfg, "F3", HotkeyTarget::Pin));
-    }
-}
-
 fn switch_data_dir(hwnd: HWND, target: Option<&std::path::Path>) {
     let current = SETTINGS_WIN.with(|slot| slot.borrow().as_ref().map(|st| st.config.clone()));
     let Some(current) = current else {
@@ -2418,4 +2402,20 @@ unsafe extern "system" fn inline_edit_proc(
     let orig_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     let orig_proc: WNDPROC = std::mem::transmute::<isize, WNDPROC>(orig_ptr);
     CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn unbound_shortcuts_do_not_reserve_former_defaults() {
+        let mut cfg = AppConfig::default();
+        for key in ["F1", "F3", "F4", "Shift+F3"] {
+            assert!(!is_hotkey_taken(&cfg, key, HotkeyTarget::NewCaptureExtra));
+        }
+        cfg.hotkey_pin = "F3".into();
+        assert!(is_hotkey_taken(&cfg, "F3", HotkeyTarget::NewCaptureExtra));
+        assert!(!is_hotkey_taken(&cfg, "F3", HotkeyTarget::Pin));
+    }
 }
