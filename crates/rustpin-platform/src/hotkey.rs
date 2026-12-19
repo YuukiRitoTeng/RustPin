@@ -15,11 +15,6 @@ pub const HOTKEY_DELAYED_CAPTURE_ID: i32 = 5;
 pub const HOTKEY_CAPTURE_EXTRA_BASE_ID: i32 = 100;
 pub const MAX_EXTRA_CAPTURE_HOTKEYS: usize = 5;
 
-pub const DEFAULT_CAPTURE_HOTKEY: &str = "F1";
-pub const DEFAULT_QUICK_COPY_HOTKEY: &str = "F4";
-pub const DEFAULT_PIN_HOTKEY: &str = "F3";
-pub const DEFAULT_TOGGLE_PINS_HOTKEY: &str = "Shift+F3";
-
 /// 判断给定 `WM_HOTKEY` ID 是否属于截图快捷键（主快捷键或附加自定义快捷键）。
 pub const fn is_capture_hotkey_id(id: i32) -> bool {
     id == HOTKEY_CAPTURE_ID
@@ -227,9 +222,9 @@ pub struct HotKeyRegistration {
 }
 
 impl HotKeyRegistration {
-    /// 注册全局截图快捷键（仅注册默认 `F1` 或用户自定义的单快捷键，不做备用回退）。
-    pub fn register_capture(hwnd: HWND, preferred: &str) -> Result<Self, PlatformError> {
-        Self::register_single(hwnd, HOTKEY_CAPTURE_ID, preferred, DEFAULT_CAPTURE_HOTKEY)
+    /// 注册用户指定的全局截图快捷键，空值表示未绑定。
+    pub fn register_capture(hwnd: HWND, spec: &str) -> Result<Option<Self>, PlatformError> {
+        Self::register_optional(hwnd, HOTKEY_CAPTURE_ID, spec)
     }
 
     /// 注册第 `index` 个附加全局截图快捷键（不回退默认值）。
@@ -244,49 +239,31 @@ impl HotKeyRegistration {
         Self::register_spec(hwnd, HOTKEY_CAPTURE_EXTRA_BASE_ID + index as i32, spec)
     }
 
-    /// 注册全局一键选区复制到剪贴板快捷键（默认 `F4` 或用户自定义快捷键）。
-    pub fn register_quick_copy(hwnd: HWND, preferred: &str) -> Result<Self, PlatformError> {
-        Self::register_single(
-            hwnd,
-            HOTKEY_QUICK_COPY_ID,
-            preferred,
-            DEFAULT_QUICK_COPY_HOTKEY,
-        )
+    /// 注册用户指定的一键选区复制到剪贴板快捷键。
+    pub fn register_quick_copy(hwnd: HWND, spec: &str) -> Result<Option<Self>, PlatformError> {
+        Self::register_optional(hwnd, HOTKEY_QUICK_COPY_ID, spec)
     }
 
-    /// 注册用户指定的延迟截图快捷键，空值由调用方视为未绑定。
-    pub fn register_delayed_capture(hwnd: HWND, spec: &str) -> Result<Self, PlatformError> {
-        Self::register_spec(hwnd, HOTKEY_DELAYED_CAPTURE_ID, spec)
+    /// 注册用户指定的延迟截图快捷键。
+    pub fn register_delayed_capture(hwnd: HWND, spec: &str) -> Result<Option<Self>, PlatformError> {
+        Self::register_optional(hwnd, HOTKEY_DELAYED_CAPTURE_ID, spec)
     }
 
-    /// 注册全局剪贴板贴图快捷键（默认 `F3` 或用户自定义快捷键）。
-    pub fn register_pin(hwnd: HWND, preferred: &str) -> Result<Self, PlatformError> {
-        Self::register_single(hwnd, HOTKEY_PIN_ID, preferred, DEFAULT_PIN_HOTKEY)
+    /// 注册用户指定的剪贴板贴图快捷键。
+    pub fn register_pin(hwnd: HWND, spec: &str) -> Result<Option<Self>, PlatformError> {
+        Self::register_optional(hwnd, HOTKEY_PIN_ID, spec)
     }
 
-    /// 注册全局隐藏/显示全部贴图快捷键（默认 `Shift+F3` 或用户自定义快捷键）。
-    pub fn register_toggle_pins(hwnd: HWND, preferred: &str) -> Result<Self, PlatformError> {
-        Self::register_single(
-            hwnd,
-            HOTKEY_TOGGLE_PINS_ID,
-            preferred,
-            DEFAULT_TOGGLE_PINS_HOTKEY,
-        )
+    /// 注册用户指定的隐藏/显示全部贴图快捷键。
+    pub fn register_toggle_pins(hwnd: HWND, spec: &str) -> Result<Option<Self>, PlatformError> {
+        Self::register_optional(hwnd, HOTKEY_TOGGLE_PINS_ID, spec)
     }
 
-    fn register_single(
-        hwnd: HWND,
-        id: i32,
-        preferred: &str,
-        default_spec: &str,
-    ) -> Result<Self, PlatformError> {
-        let target = preferred.trim();
-        let spec = if target.is_empty() {
-            default_spec
-        } else {
-            target
-        };
-        Self::register_spec(hwnd, id, spec)
+    fn register_optional(hwnd: HWND, id: i32, spec: &str) -> Result<Option<Self>, PlatformError> {
+        if spec.trim().is_empty() {
+            return Ok(None);
+        }
+        Self::register_spec(hwnd, id, spec).map(Some)
     }
 
     fn register_spec(hwnd: HWND, id: i32, spec: &str) -> Result<Self, PlatformError> {
@@ -360,8 +337,7 @@ mod tests {
             HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_NOREPEAT.0)
         );
 
-        assert_eq!(DEFAULT_QUICK_COPY_HOTKEY, "F4");
-        assert_eq!(parse_hotkey(DEFAULT_QUICK_COPY_HOTKEY).unwrap().label, "F4");
+        assert_eq!(parse_hotkey("F4").unwrap().label, "F4");
         assert_eq!(parse_hotkey("Ctrl+~").unwrap().label, "Ctrl+~");
 
         // 支持 F13~F24、数字小键盘、Home/End/PageUp/PageDown/ScrollLock 单键绑定
@@ -369,6 +345,18 @@ mod tests {
         assert_eq!(parse_hotkey("Num5").unwrap().label, "Num5");
         assert_eq!(parse_hotkey("Home").unwrap().label, "Home");
         assert_eq!(parse_hotkey("ScrollLock").unwrap().label, "ScrollLock");
+    }
+
+    #[test]
+    fn empty_global_hotkeys_do_not_register_or_report_conflicts() {
+        let hwnd = HWND::default();
+        for spec in ["", "   "] {
+            assert!(HotKeyRegistration::register_capture(hwnd, spec).unwrap().is_none());
+            assert!(HotKeyRegistration::register_quick_copy(hwnd, spec).unwrap().is_none());
+            assert!(HotKeyRegistration::register_delayed_capture(hwnd, spec).unwrap().is_none());
+            assert!(HotKeyRegistration::register_pin(hwnd, spec).unwrap().is_none());
+            assert!(HotKeyRegistration::register_toggle_pins(hwnd, spec).unwrap().is_none());
+        }
     }
 
     #[test]

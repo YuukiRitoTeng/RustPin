@@ -10,9 +10,7 @@ use rustpin_ocr::{
     AiApiProtocol, AiVisionOcrConfig, LocalOcrConfig, OcrConfig, OcrProviderKind, PpOcrConfig,
     WindowsOcrConfig,
 };
-use rustpin_platform::{
-    local_datetime_stamp, parse_hotkey, DEFAULT_CAPTURE_HOTKEY, MAX_EXTRA_CAPTURE_HOTKEYS,
-};
+use rustpin_platform::{local_datetime_stamp, parse_hotkey, MAX_EXTRA_CAPTURE_HOTKEYS};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
@@ -153,6 +151,7 @@ pub struct AppConfig {
     pub show_shortcut_guide: bool,
     pub default_window_snap: bool,
     pub history_limit: usize,
+    /// 所有可配置全局快捷键默认不绑定；Win+Shift+S 由独立系统截图钩子处理。
     pub hotkey_capture: String,
     pub hotkey_capture_extra: Vec<String>,
     pub hotkey_quick_copy: String,
@@ -1092,11 +1091,7 @@ pub enum DataDirSwitchOutcome {
 
 /// 规范化附加全局截图快捷键列表：解析格式化、去重（含与主快捷键冲突）并限制上限。
 pub fn normalize_extra_capture_hotkeys(primary: &str, extras: Vec<String>) -> Vec<String> {
-    let primary_effective = if primary.trim().is_empty() {
-        DEFAULT_CAPTURE_HOTKEY
-    } else {
-        primary.trim()
-    };
+    let primary_effective = primary.trim();
     let primary_label = parse_hotkey(primary_effective)
         .map(|p| p.label)
         .unwrap_or_else(|| primary_effective.to_string());
@@ -1718,7 +1713,7 @@ mod tests {
     #[test]
     fn extra_capture_hotkeys_deduplicate_and_exclude_primary() {
         let out = normalize_extra_capture_hotkeys(
-            "",
+            "F1",
             vec![
                 "f1".into(),
                 "printscreen".into(),
@@ -1732,6 +1727,32 @@ mod tests {
             ],
         );
         assert_eq!(out, vec!["PrintScreen", "Ctrl+Alt+A", "F4", "F5", "F6"]);
+    }
+
+    #[test]
+    fn default_and_legacy_empty_hotkeys_are_unbound() {
+        for cfg in [
+            AppConfig::default(),
+            AppConfig::from_toml_str(
+                r#"hotkey_capture = ""
+hotkey_quick_copy = ""
+hotkey_delayed_capture = ""
+hotkey_pin = ""
+hotkey_toggle_pins = ""
+"#,
+            ),
+        ] {
+            assert!(cfg.hotkey_capture.is_empty());
+            assert!(cfg.hotkey_capture_extra.is_empty());
+            assert!(cfg.hotkey_quick_copy.is_empty());
+            assert!(cfg.hotkey_delayed_capture.is_empty());
+            assert!(cfg.hotkey_pin.is_empty());
+            assert!(cfg.hotkey_toggle_pins.is_empty());
+        }
+        assert_eq!(
+            normalize_extra_capture_hotkeys("", vec!["f1".into()]),
+            vec!["F1"]
+        );
     }
 
     #[test]

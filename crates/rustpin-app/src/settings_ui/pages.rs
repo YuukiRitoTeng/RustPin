@@ -949,7 +949,11 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
         y: cy,
         width: ctx.content_w,
         height: (28.0 * s).round() as i32,
-        text: "全局快捷键（点击按键框录制，支持 ~ / F1~F24 / PrintScreen / 小键盘，或搭配 Ctrl / Alt / Shift 组合）".into(),
+        text: if view.active_hotkeys.system_snip {
+            "Win+Shift+S 已接管 · 其他全局快捷键（可选）".into()
+        } else {
+            "Win+Shift+S 接管失败 · 其他全局快捷键（可选）".into()
+        },
         style: TextStyle::UiBodySemibold,
         align: TextAlign::Left,
         color: TOOLBAR_ICON,
@@ -973,12 +977,14 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
         target: HotkeyTarget::Capture,
         label: "全局唤起截图（主）".into(),
         display: if cfg.hotkey_capture.is_empty() {
-            format!("默认 ({})", view.active_hotkeys.capture)
+            "未绑定".into()
+        } else if view.active_hotkeys.capture == "未绑定" {
+            format!("{} (被占用)", cfg.hotkey_capture)
         } else {
             view.active_hotkeys.capture.clone()
         },
         action_id: ControlId::ResetHotkey(HotkeyTarget::Capture),
-        action_label: "默认",
+        action_label: "清除",
         action_enabled: !cfg.hotkey_capture.is_empty(),
     });
     for (i, spec) in cfg.hotkey_capture_extra.iter().enumerate() {
@@ -1004,13 +1010,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
         target: HotkeyTarget::QuickCopy,
         label: "一键框选复制到剪贴板".into(),
         display: if cfg.hotkey_quick_copy.is_empty() {
-            format!(
-                "默认 ({})",
-                view.active_hotkeys
-                    .quick_copy
-                    .as_deref()
-                    .unwrap_or("未绑定")
-            )
+            "未绑定".into()
         } else {
             view.active_hotkeys
                 .quick_copy
@@ -1018,7 +1018,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
                 .unwrap_or_else(|| format!("{} (被占用)", cfg.hotkey_quick_copy))
         },
         action_id: ControlId::ResetHotkey(HotkeyTarget::QuickCopy),
-        action_label: "默认",
+        action_label: "清除",
         action_enabled: !cfg.hotkey_quick_copy.is_empty(),
     });
     hk_rows.push(ShortcutRowKind::Hotkey {
@@ -1043,39 +1043,30 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
         target: HotkeyTarget::Pin,
         label: "剪贴板一键贴图".into(),
         display: if cfg.hotkey_pin.is_empty() {
-            format!(
-                "默认 ({})",
-                view.active_hotkeys.pin.as_deref().unwrap_or("未绑定")
-            )
+            "未绑定".into()
         } else {
             view.active_hotkeys
                 .pin
                 .clone()
-                .unwrap_or_else(|| cfg.hotkey_pin.clone())
+                .unwrap_or_else(|| format!("{} (被占用)", cfg.hotkey_pin))
         },
         action_id: ControlId::ResetHotkey(HotkeyTarget::Pin),
-        action_label: "默认",
+        action_label: "清除",
         action_enabled: !cfg.hotkey_pin.is_empty(),
     });
     hk_rows.push(ShortcutRowKind::Hotkey {
         target: HotkeyTarget::TogglePins,
         label: "隐藏 / 显示全部贴图".into(),
         display: if cfg.hotkey_toggle_pins.is_empty() {
-            format!(
-                "默认 ({})",
-                view.active_hotkeys
-                    .toggle_pins
-                    .as_deref()
-                    .unwrap_or("未绑定")
-            )
+            "未绑定".into()
         } else {
             view.active_hotkeys
                 .toggle_pins
                 .clone()
-                .unwrap_or_else(|| cfg.hotkey_toggle_pins.clone())
+                .unwrap_or_else(|| format!("{} (被占用)", cfg.hotkey_toggle_pins))
         },
         action_id: ControlId::ResetHotkey(HotkeyTarget::TogglePins),
-        action_label: "默认",
+        action_label: "清除",
         action_enabled: !cfg.hotkey_toggle_pins.is_empty(),
     });
 

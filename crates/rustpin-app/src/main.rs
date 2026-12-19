@@ -74,6 +74,7 @@ use crate::settings_ui::ActiveHotkeys;
 struct AppController {
     hwnd: HWND,
     tray: TrayIcon,
+    system_snip_active: bool,
     capture_hotkey: Option<HotKeyRegistration>,
     capture_extra_hotkeys: Vec<Option<HotKeyRegistration>>,
     quick_copy_hotkey: Option<HotKeyRegistration>,
@@ -144,10 +145,14 @@ fn register_extra_capture_hotkeys(
 }
 
 fn format_capture_hotkey_summary(
+    system_snip_active: bool,
     primary: Option<&HotKeyRegistration>,
     extras: &[Option<HotKeyRegistration>],
 ) -> String {
-    let mut labels: Vec<&str> = Vec::with_capacity(1 + extras.len());
+    let mut labels: Vec<&str> = Vec::with_capacity(2 + extras.len());
+    if system_snip_active {
+        labels.push("Win+Shift+S");
+    }
     if let Some(p) = primary {
         labels.push(p.label());
     }
@@ -165,6 +170,7 @@ fn format_capture_hotkey_summary(
 impl AppController {
     fn active_hotkeys(&self) -> ActiveHotkeys {
         ActiveHotkeys {
+            system_snip: self.system_snip_active,
             capture: self
                 .capture_hotkey
                 .as_ref()
@@ -192,7 +198,11 @@ impl AppController {
     }
 
     fn capture_summary_label(&self) -> String {
-        format_capture_hotkey_summary(self.capture_hotkey.as_ref(), &self.capture_extra_hotkeys)
+        format_capture_hotkey_summary(
+            self.system_snip_active,
+            self.capture_hotkey.as_ref(),
+            &self.capture_extra_hotkeys,
+        )
     }
 
     fn visible_available_update(&self) -> Option<String> {
@@ -234,7 +244,7 @@ impl AppController {
 
         let mut any_conflict = false;
         match HotKeyRegistration::register_capture(self.hwnd, &self.config.hotkey_capture) {
-            Ok(reg) => self.capture_hotkey = Some(reg),
+            Ok(reg) => self.capture_hotkey = reg,
             Err(err) => {
                 warn!("failed to bind capture hotkey: {err}");
                 any_conflict = true;
@@ -246,33 +256,31 @@ impl AppController {
         any_conflict |= extra_conflict;
 
         match HotKeyRegistration::register_quick_copy(self.hwnd, &self.config.hotkey_quick_copy) {
-            Ok(reg) => self.quick_copy_hotkey = Some(reg),
+            Ok(reg) => self.quick_copy_hotkey = reg,
             Err(err) => {
                 warn!("failed to bind quick-copy hotkey: {err}");
                 any_conflict = true;
             }
         }
-        if !self.config.hotkey_delayed_capture.trim().is_empty() {
-            match HotKeyRegistration::register_delayed_capture(
-                self.hwnd,
-                &self.config.hotkey_delayed_capture,
-            ) {
-                Ok(reg) => self.delayed_capture_hotkey = Some(reg),
-                Err(err) => {
-                    warn!("failed to bind delayed-capture hotkey: {err}");
-                    any_conflict = true;
-                }
+        match HotKeyRegistration::register_delayed_capture(
+            self.hwnd,
+            &self.config.hotkey_delayed_capture,
+        ) {
+            Ok(reg) => self.delayed_capture_hotkey = reg,
+            Err(err) => {
+                warn!("failed to bind delayed-capture hotkey: {err}");
+                any_conflict = true;
             }
         }
         match HotKeyRegistration::register_pin(self.hwnd, &self.config.hotkey_pin) {
-            Ok(reg) => self.pin_hotkey = Some(reg),
+            Ok(reg) => self.pin_hotkey = reg,
             Err(err) => {
                 warn!("failed to bind pin hotkey: {err}");
                 any_conflict = true;
             }
         }
         match HotKeyRegistration::register_toggle_pins(self.hwnd, &self.config.hotkey_toggle_pins) {
-            Ok(reg) => self.toggle_pins_hotkey = Some(reg),
+            Ok(reg) => self.toggle_pins_hotkey = reg,
             Err(err) => {
                 warn!("failed to bind toggle-pins hotkey: {err}");
                 any_conflict = true;
@@ -724,34 +732,39 @@ fn run_app() -> Result<(), PlatformError> {
         &config.pin_double_click,
         config.pin_default_topmost,
     );
-    let capture_hotkey = HotKeyRegistration::register_capture(hwnd, &config.hotkey_capture).ok();
+    let capture_hotkey = HotKeyRegistration::register_capture(hwnd, &config.hotkey_capture)
+        .ok()
+        .flatten();
     let (capture_extra_hotkeys, _) =
         register_extra_capture_hotkeys(hwnd, &config.hotkey_capture_extra);
-    let quick_copy_hotkey =
-        HotKeyRegistration::register_quick_copy(hwnd, &config.hotkey_quick_copy).ok();
-    let delayed_capture_hotkey = (!config.hotkey_delayed_capture.trim().is_empty())
-        .then(|| {
-            HotKeyRegistration::register_delayed_capture(hwnd, &config.hotkey_delayed_capture).ok()
-        })
+    let quick_copy_hotkey = HotKeyRegistration::register_quick_copy(hwnd, &config.hotkey_quick_copy)
+        .ok()
         .flatten();
-    let pin_hotkey = HotKeyRegistration::register_pin(hwnd, &config.hotkey_pin).ok();
+    let delayed_capture_hotkey =
+        HotKeyRegistration::register_delayed_capture(hwnd, &config.hotkey_delayed_capture)
+            .ok()
+            .flatten();
+    let pin_hotkey = HotKeyRegistration::register_pin(hwnd, &config.hotkey_pin)
+        .ok()
+        .flatten();
     let toggle_pins_hotkey =
-        HotKeyRegistration::register_toggle_pins(hwnd, &config.hotkey_toggle_pins).ok();
+        HotKeyRegistration::register_toggle_pins(hwnd, &config.hotkey_toggle_pins)
+            .ok()
+            .flatten();
 
     let capture_label =
-        format_capture_hotkey_summary(capture_hotkey.as_ref(), &capture_extra_hotkeys);
+        format_capture_hotkey_summary(false, capture_hotkey.as_ref(), &capture_extra_hotkeys);
     let tooltip = match pin_hotkey.as_ref().map(|h| h.label()) {
         Some(p) => format!("RustPin ({capture_label} / {p})"),
         None => format!("RustPin ({capture_label})"),
     };
     let tray = TrayIcon::create(hwnd, &tooltip)?;
 
-    info!(hotkey = %capture_label, "RustPin ready in system tray");
-
     let auto_check_update = config.auto_check_update;
     let controller = Box::new(RefCell::new(AppController {
         hwnd,
         tray,
+        system_snip_active: false,
         capture_hotkey,
         capture_extra_hotkeys,
         quick_copy_hotkey,
@@ -789,7 +802,7 @@ fn run_app() -> Result<(), PlatformError> {
             warn!("failed to send RustPin startup notification");
         }
     }
-    // 仅接管 Win+Shift+S；安装失败时保留系统原行为及其他已有热键。
+    // 默认接管 Win+Shift+S；安装失败时保留系统原行为及显式配置的其他热键。
     let system_snip = match rustpin_platform::system_snip::SystemSnipHotkey::install(hwnd) {
         Ok(hook) => Some(hook),
         Err(err) => {
@@ -797,6 +810,13 @@ fn run_app() -> Result<(), PlatformError> {
             None
         }
     };
+
+    {
+        let mut controller = unsafe { &*controller_ptr }.borrow_mut();
+        controller.system_snip_active = system_snip.is_some();
+        controller.refresh_tray_tooltip();
+        info!(hotkey = %controller.capture_summary_label(), "RustPin ready in system tray");
+    }
 
     // 启动完成后立即修剪初始工作集，压低常驻内存基线。
     rustpin_platform::trim_working_set();

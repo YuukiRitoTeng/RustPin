@@ -18,8 +18,7 @@ use rustpin_core::{PhysicalPoint, PhysicalRect, Rgba};
 use rustpin_ocr::{detect_local_ocr_paths, AiVisionOcrEngine};
 use rustpin_platform::{
     format_hotkey, parse_hotkey, pick_file_dialog, pick_folder_dialog, save_file_dialog,
-    PlatformError, DEFAULT_CAPTURE_HOTKEY, DEFAULT_PIN_HOTKEY, DEFAULT_QUICK_COPY_HOTKEY,
-    DEFAULT_TOGGLE_PINS_HOTKEY, MAX_EXTRA_CAPTURE_HOTKEYS,
+    PlatformError, MAX_EXTRA_CAPTURE_HOTKEYS,
 };
 use tracing::{error, info};
 use windows::core::{w, HSTRING};
@@ -253,6 +252,7 @@ pub(super) enum PathField {
 
 #[derive(Debug, Clone, Default)]
 pub struct ActiveHotkeys {
+    pub system_snip: bool,
     pub capture: String,
     pub capture_extra: Vec<Option<String>>,
     pub quick_copy: Option<String>,
@@ -1577,7 +1577,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                 HotkeyTarget::Capture => {
                                     if !st.config.hotkey_capture.is_empty() {
                                         st.config.hotkey_capture.clear();
-                                        persist_config(st, "已恢复默认快捷键", false);
+                                        persist_config(st, "已清除全局快捷键", false);
                                     }
                                 }
                                 HotkeyTarget::DelayedCapture => {
@@ -1589,19 +1589,19 @@ unsafe extern "system" fn settings_wnd_proc(
                                 HotkeyTarget::QuickCopy => {
                                     if !st.config.hotkey_quick_copy.is_empty() {
                                         st.config.hotkey_quick_copy.clear();
-                                        persist_config(st, "已恢复默认快捷键", false);
+                                        persist_config(st, "已清除全局快捷键", false);
                                     }
                                 }
                                 HotkeyTarget::Pin => {
                                     if !st.config.hotkey_pin.is_empty() {
                                         st.config.hotkey_pin.clear();
-                                        persist_config(st, "已恢复默认快捷键", false);
+                                        persist_config(st, "已清除全局快捷键", false);
                                     }
                                 }
                                 HotkeyTarget::TogglePins => {
                                     if !st.config.hotkey_toggle_pins.is_empty() {
                                         st.config.hotkey_toggle_pins.clear();
-                                        persist_config(st, "已恢复默认快捷键", false);
+                                        persist_config(st, "已清除全局快捷键", false);
                                     }
                                 }
                                 HotkeyTarget::CaptureExtra(idx) => {
@@ -2246,22 +2246,16 @@ fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
     }
 }
 
-fn canonical_hotkey_label(spec: &str, default_spec: &str) -> String {
+fn canonical_hotkey_label(spec: &str) -> String {
     let trimmed = spec.trim();
-    let effective = if trimmed.is_empty() {
-        default_spec
-    } else {
-        trimmed
-    };
-    parse_hotkey(effective)
+    parse_hotkey(trimmed)
         .map(|p| p.label)
-        .unwrap_or_else(|| effective.to_string())
+        .unwrap_or_else(|| trimmed.to_string())
 }
 
 fn is_hotkey_taken(cfg: &AppConfig, candidate: &str, exclude: HotkeyTarget) -> bool {
     if exclude != HotkeyTarget::Capture
-        && canonical_hotkey_label(&cfg.hotkey_capture, DEFAULT_CAPTURE_HOTKEY)
-            .eq_ignore_ascii_case(candidate)
+        && canonical_hotkey_label(&cfg.hotkey_capture).eq_ignore_ascii_case(candidate)
     {
         return true;
     }
@@ -2271,29 +2265,42 @@ fn is_hotkey_taken(cfg: &AppConfig, candidate: &str, exclude: HotkeyTarget) -> b
         }
     }
     if exclude != HotkeyTarget::QuickCopy
-        && canonical_hotkey_label(&cfg.hotkey_quick_copy, DEFAULT_QUICK_COPY_HOTKEY)
-            .eq_ignore_ascii_case(candidate)
+        && canonical_hotkey_label(&cfg.hotkey_quick_copy).eq_ignore_ascii_case(candidate)
     {
         return true;
     }
     if exclude != HotkeyTarget::DelayedCapture
-        && canonical_hotkey_label(&cfg.hotkey_delayed_capture, "").eq_ignore_ascii_case(candidate)
+        && canonical_hotkey_label(&cfg.hotkey_delayed_capture).eq_ignore_ascii_case(candidate)
     {
         return true;
     }
     if exclude != HotkeyTarget::Pin
-        && canonical_hotkey_label(&cfg.hotkey_pin, DEFAULT_PIN_HOTKEY)
-            .eq_ignore_ascii_case(candidate)
+        && canonical_hotkey_label(&cfg.hotkey_pin).eq_ignore_ascii_case(candidate)
     {
         return true;
     }
     if exclude != HotkeyTarget::TogglePins
-        && canonical_hotkey_label(&cfg.hotkey_toggle_pins, DEFAULT_TOGGLE_PINS_HOTKEY)
-            .eq_ignore_ascii_case(candidate)
+        && canonical_hotkey_label(&cfg.hotkey_toggle_pins).eq_ignore_ascii_case(candidate)
     {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn unbound_shortcuts_do_not_reserve_former_defaults() {
+        let mut cfg = AppConfig::default();
+        for key in ["F1", "F3", "F4", "Shift+F3"] {
+            assert!(!is_hotkey_taken(&cfg, key, HotkeyTarget::NewCaptureExtra));
+        }
+        cfg.hotkey_pin = "F3".into();
+        assert!(is_hotkey_taken(&cfg, "F3", HotkeyTarget::NewCaptureExtra));
+        assert!(!is_hotkey_taken(&cfg, "F3", HotkeyTarget::Pin));
+    }
 }
 
 fn switch_data_dir(hwnd: HWND, target: Option<&std::path::Path>) {
