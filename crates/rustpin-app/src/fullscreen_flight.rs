@@ -11,10 +11,10 @@ use rustpin_motion::Animated;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC,
-    DeleteObject, EndPaint, GetDC, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt,
-    StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, COLORONCOLOR,
-    DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint, GetDC,
+    ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BLENDFUNCTION, COLORONCOLOR, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT,
+    SRCCOPY,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
