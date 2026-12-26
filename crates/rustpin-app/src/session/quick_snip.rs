@@ -170,3 +170,109 @@ impl CaptureSession {
         }
     }
 }
+
+/// 顶栏放大后的视觉布局（仅供绘制；命中测试始终使用静止 `SystemSnipLayout`）。
+pub struct SystemSnipVisualLayout {
+    pub rect: PhysicalRect,
+    pub buttons: [(SystemSnipAction, PhysicalRect); 9],
+}
+
+pub fn compute_system_snip_visual_layout(
+    base: &SystemSnipLayout,
+    theme: &ToolbarTheme,
+    scales: &[f32; 9],
+    bar_dy: i32,
+) -> SystemSnipVisualLayout {
+    let base_bw = base.buttons[0].1.width as f32;
+    let base_bh = base.buttons[0].1.height as f32;
+    let widths: [i32; 9] = std::array::from_fn(|i| (base_bw * scales[i]).round().max(1.0) as i32);
+    let heights: [i32; 9] = std::array::from_fn(|i| (base_bh * scales[i]).round().max(1.0) as i32);
+    let sum_w: i32 = widths.iter().sum();
+    let bar_w = 2 * theme.pad_x + theme.grip_w + sum_w + theme.gap * 8;
+    let center2 = base.rect.x * 2 + base.rect.width as i32;
+    let bar_x = (center2 - bar_w) / 2;
+    let bar_y = base.rect.y + bar_dy;
+    let max_scale = scales.iter().copied().fold(0.0f32, f32::max);
+    let bar_h = (base.rect.height as f32 + base_bh * (max_scale - 1.0))
+        .round()
+        .max(1.0) as i32;
+    let start_x = bar_x + theme.pad_x + theme.grip_w;
+    let buttons = std::array::from_fn(|i| {
+        let dx: i32 = widths[..i].iter().sum::<i32>() + i as i32 * theme.gap;
+        (
+            SystemSnipAction::ALL[i],
+            PhysicalRect::new(
+                start_x + dx,
+                bar_y + theme.pad_y,
+                widths[i] as u32,
+                heights[i] as u32,
+            ),
+        )
+    });
+    SystemSnipVisualLayout {
+        rect: PhysicalRect::new(bar_x, bar_y, bar_w.max(1) as u32, bar_h as u32),
+        buttons,
+    }
+}
+
+#[cfg(test)]
+mod lens_tests {
+    use super::*;
+
+    fn sample_base() -> (SystemSnipLayout, ToolbarTheme) {
+        let theme = ToolbarTheme::for_scale(1.25);
+        let bw = 47i32;
+        let bar_w = 2 * theme.pad_x + theme.grip_w + bw * 9 + theme.gap * 8;
+        let bar_x = 640 - bar_w / 2;
+        let rect = PhysicalRect::new(bar_x, 20, bar_w as u32, theme.bar_h as u32);
+        let buttons = std::array::from_fn(|i| {
+            (
+                SystemSnipAction::ALL[i],
+                PhysicalRect::new(
+                    bar_x + theme.pad_x + theme.grip_w + i as i32 * (bw + theme.gap),
+                    20 + theme.pad_y,
+                    bw as u32,
+                    theme.btn_size as u32,
+                ),
+            )
+        });
+        (
+            SystemSnipLayout {
+                rect,
+                buttons,
+                selected: SystemSnipAction::Copy,
+            },
+            theme,
+        )
+    }
+
+    #[test]
+    fn lens_off_visual_equals_static_layout() {
+        let (base, theme) = sample_base();
+        let v = compute_system_snip_visual_layout(&base, &theme, &[1.0; 9], 0);
+        assert_eq!(v.rect, base.rect);
+        for i in 0..9 {
+            assert_eq!(v.buttons[i], base.buttons[i]);
+        }
+    }
+
+    #[test]
+    fn lens_magnify_keeps_horizontal_center_and_static_hit_test() {
+        let (base, theme) = sample_base();
+        let mut scales = [1.0f32; 9];
+        scales[4] = 1.55;
+        scales[3] = 1.3;
+        let v = compute_system_snip_visual_layout(&base, &theme, &scales, 0);
+        let bc = base.rect.x * 2 + base.rect.width as i32;
+        let vc = v.rect.x * 2 + v.rect.width as i32;
+        assert!((bc - vc).abs() <= 1, "center shifted: {bc} vs {vc}");
+
+        let probe = PhysicalPoint::new(
+            base.buttons[1].1.x + base.buttons[1].1.width as i32 / 2,
+            base.buttons[1].1.y + 4,
+        );
+        let expected = base.action_at(probe);
+        let _ = compute_system_snip_visual_layout(&base, &theme, &scales, 0);
+        assert_eq!(base.action_at(probe), expected);
+    }
+}

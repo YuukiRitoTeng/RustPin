@@ -8,7 +8,9 @@
 
 mod layout;
 mod quick_snip;
-pub use quick_snip::SystemSnipAction;
+pub use quick_snip::{
+    compute_system_snip_visual_layout, SystemSnipAction, SystemSnipLayout, SystemSnipVisualLayout,
+};
 use rustpin_core::{CapturedFrame, MonitorInfo, PhysicalPoint, PhysicalRect, Rgba};
 use rustpin_platform::SnapWindow;
 

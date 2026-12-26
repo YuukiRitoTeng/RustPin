@@ -5,6 +5,7 @@ mod color_picker;
 mod config;
 mod countdown;
 mod floating_ui;
+mod fullscreen_flight;
 mod history;
 mod history_ui;
 mod icons;
@@ -559,6 +560,31 @@ impl AppController {
         memory::reclaim_with_overlay_state(false);
     }
 
+    fn run_early_fullscreen_action(
+        &mut self,
+        frame: CapturedFrame,
+        rect: PhysicalRect,
+        is_save: bool,
+    ) {
+        self.remember_selection(rect);
+        if is_save {
+            self.archive_capture(&frame, "保存", false);
+            match save_png_with_dialog(self.hwnd, &frame) {
+                Ok(Some(path)) => {
+                    info!(path = %path.display(), "fullscreen flight saved screenshot")
+                }
+                Ok(None) => info!("fullscreen flight save dialog dismissed"),
+                Err(err) => error!("fullscreen flight save PNG failed: {err}"),
+            }
+        } else {
+            self.archive_capture(&frame, "复制", true);
+            match write_image_to_clipboard(&frame) {
+                Ok(()) => info!("fullscreen flight copied screenshot to clipboard"),
+                Err(err) => error!("fullscreen flight clipboard write failed: {err}"),
+            }
+        }
+    }
+
     fn handle_capture_outcome(
         &mut self,
         snapshot: CapturedFrame,
@@ -890,6 +916,27 @@ unsafe extern "system" fn controller_wnd_proc(
         }
         WM_CAPTURE_DONE => {
             controller.borrow_mut().complete_capture();
+            LRESULT(0)
+        }
+        fullscreen_flight::WM_FULLSCREEN_EARLY_ACTION => {
+            if lparam.0 != 0 {
+                let payload = Box::from_raw(lparam.0 as *mut fullscreen_flight::EarlyCopySave);
+                controller.borrow_mut().run_early_fullscreen_action(
+                    payload.frame,
+                    payload.rect,
+                    payload.is_save,
+                );
+            }
+            LRESULT(0)
+        }
+        fullscreen_flight::WM_FULLSCREEN_LAUNCH => {
+            if lparam.0 != 0 {
+                let payload = Box::from_raw(lparam.0 as *mut fullscreen_flight::FlightLaunch);
+                if let Err(err) = fullscreen_flight::start_flight(payload.frame, payload.work_area)
+                {
+                    error!("failed to start fullscreen flight animation: {err}");
+                }
+            }
             LRESULT(0)
         }
         pin::WM_PIN_ANNOTATE => {

@@ -56,9 +56,56 @@ impl<'a> Surface<'a> {
         if r.width == 0 || r.height == 0 {
             return;
         }
-        let sigma_px = sigma_px.max(1.0);
-        let patch = glass.patch(r, sigma_px.round() as u32);
-        let pw = r.width as usize;
+        let patch = glass.patch(r, sigma_px.max(1.0).round() as u32);
+        self.blit_patch_rounded(
+            r,
+            radius,
+            &patch,
+            (r.width as usize, r.height as usize),
+            (0, 0),
+        );
+    }
+
+    /// 从已缓存的最大毛玻璃面板裁切一块圆角区域（裁切偏移越界时钳制，绝不触发重新模糊）。
+    pub(crate) fn fill_panel_bg_cropped(
+        &mut self,
+        r: PhysicalRect,
+        max_local_rect: PhysicalRect,
+        radius: f32,
+        sigma_px: f32,
+        fallback: Rgba,
+    ) {
+        let Some(glass) = self.glass else {
+            self.fill_rounded_rect(r, radius, fallback);
+            return;
+        };
+        if r.width == 0 || r.height == 0 {
+            return;
+        }
+        let pw = max_local_rect.width as usize;
+        let ph = max_local_rect.height as usize;
+        let patch = glass.patch(max_local_rect, sigma_px.max(1.0).round() as u32);
+        let ox = (r.x - max_local_rect.x).max(0) as usize;
+        let oy = (r.y - max_local_rect.y).max(0) as usize;
+        self.blit_patch_rounded(
+            r,
+            radius,
+            &patch,
+            (pw, ph),
+            (ox.min(pw.saturating_sub(1)), oy.min(ph.saturating_sub(1))),
+        );
+    }
+
+    fn blit_patch_rounded(
+        &mut self,
+        r: PhysicalRect,
+        radius: f32,
+        patch: &[u8],
+        size: (usize, usize),
+        origin: (usize, usize),
+    ) {
+        let (pw, ph) = size;
+        let (patch_x0, patch_y0) = origin;
         let corner = (radius.ceil() as i32)
             .min(r.width as i32 / 2)
             .min(r.height as i32 / 2);
@@ -70,32 +117,82 @@ impl<'a> Surface<'a> {
         let x1 = r.right().min(self.width as i32);
         let y0 = r.y.max(0);
         let y1 = r.bottom().min(self.height as i32);
+        let surf_w = self.width;
+
         for py in y0..y1 {
-            let dy = (py as f32 + 0.5 - cy).abs() - hy;
-            for px in x0..x1 {
-                let local_x = (px - r.x) as usize;
-                let local_y = (py - r.y) as usize;
-                let i = (local_y * pw + local_x) * 4;
-                let in_corner_x = px < r.x + corner || px >= r.right() - corner;
-                let in_corner_y = py < r.y + corner || py >= r.bottom() - corner;
-                if !in_corner_x || !in_corner_y || corner <= 0 {
-                    self.blend_pixel(
-                        px,
-                        py,
-                        Rgba::new(patch[i], patch[i + 1], patch[i + 2], 255),
-                        1.0,
-                    );
+            let ly = (patch_y0 + (py - r.y).max(0) as usize).min(ph.saturating_sub(1));
+            let in_mid_band = py >= r.y + corner && py < r.bottom() - corner;
+            // 中段内部连续像素段直接整行 memcpy
+            let seg_x0 = if in_mid_band {
+                (r.x + corner).max(x0)
+            } else {
+                x1
+            };
+            let seg_x1 = if in_mid_band {
+                (r.right() - corner).min(x1)
+            } else {
+                x0
+            };
+            if seg_x1 > seg_x0 {
+                let lx0 = (patch_x0 + (seg_x0 - r.x) as usize).min(pw.saturating_sub(1));
+                let span = (seg_x1 - seg_x0) as usize;
+                let lx_end = (lx0 + span).min(pw);
+                let src_bytes = &patch[(ly * pw + lx0) * 4..(ly * pw + lx_end) * 4];
+                let dst_off = (py as usize * surf_w + seg_x0 as usize) * 4;
+                let dst_bytes = &mut self.bgra[dst_off..dst_off + src_bytes.len()];
+                dst_bytes.copy_from_slice(src_bytes);
+            }
+
+            // 左右两侧（圆角区）逐像素处理
+            let side_ranges = [
+                (x0.min(seg_x0).max(x0), seg_x0.max(x0)),
+                (seg_x1.max(x0).min(x1), x1),
+            ];
+            for (sx0, sx1) in side_ranges {
+                if sx1 <= sx0 {
                     continue;
                 }
-                let dx = (px as f32 + 0.5 - cx).abs() - hx;
-                let cov = (0.5 - sd_rounded_box(dx, dy, radius)).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    self.blend_pixel(
-                        px,
-                        py,
-                        Rgba::new(patch[i], patch[i + 1], patch[i + 2], 255),
-                        cov,
-                    );
+                for px in sx0..sx1 {
+                    let dx = (px as f32 + 0.5 - cx).abs() - hx;
+                    let dy = (py as f32 + 0.5 - cy).abs() - hy;
+                    let lx = (patch_x0 + (px - r.x).max(0) as usize).min(pw.saturating_sub(1));
+                    let i = (ly * pw + lx) * 4;
+                    if corner <= 0 || (dx <= 0.0 && dy <= 0.0) {
+                        let di = (py as usize * surf_w + px as usize) * 4;
+                        self.bgra[di] = patch[i];
+                        self.bgra[di + 1] = patch[i + 1];
+                        self.bgra[di + 2] = patch[i + 2];
+                        self.bgra[di + 3] = 255;
+                    } else {
+                        let cov = (0.5 - sd_rounded_box(dx, dy, radius)).clamp(0.0, 1.0);
+                        if cov > 0.0 {
+                            let di = (py as usize * surf_w + px as usize) * 4;
+                            if cov >= 1.0 {
+                                self.bgra[di] = patch[i];
+                                self.bgra[di + 1] = patch[i + 1];
+                                self.bgra[di + 2] = patch[i + 2];
+                                self.bgra[di + 3] = 255;
+                            } else {
+                                let a = (cov * 255.0 + 0.5) as u32;
+                                let inv = 255 - a;
+                                self.bgra[di] = ((u32::from(patch[i]) * a
+                                    + u32::from(self.bgra[di]) * inv
+                                    + 127)
+                                    / 255) as u8;
+                                self.bgra[di + 1] = ((u32::from(patch[i + 1]) * a
+                                    + u32::from(self.bgra[di + 1]) * inv
+                                    + 127)
+                                    / 255)
+                                    as u8;
+                                self.bgra[di + 2] = ((u32::from(patch[i + 2]) * a
+                                    + u32::from(self.bgra[di + 2]) * inv
+                                    + 127)
+                                    / 255)
+                                    as u8;
+                                self.bgra[di + 3] = 255;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -311,15 +408,13 @@ impl<'a> Surface<'a> {
 
     /// 3 层轻量叠加投影，替代逐像素 sqrt 模糊以保持 120fps 流畅度。
     pub(crate) fn draw_soft_shadow(&mut self, r: PhysicalRect, radius: f32, offset_y: i32) {
-        for (expand, alpha) in [(6, 16u8), (3, 24u8), (1, 34u8)] {
-            let sr = PhysicalRect::new(
-                r.x - expand,
-                r.y + offset_y - expand / 2,
-                (r.width as i32 + expand * 2).max(0) as u32,
-                (r.height as i32 + expand * 2).max(0) as u32,
-            );
-            self.fill_rounded_rect(sr, radius + expand as f32 * 0.5, Rgba::new(0, 0, 0, alpha));
-        }
+        let sr = PhysicalRect::new(
+            r.x - 4,
+            r.y + offset_y - 2,
+            (r.width as i32 + 8).max(0) as u32,
+            (r.height as i32 + 8).max(0) as u32,
+        );
+        self.stroke_rounded_rect(sr, radius + 2.0, 4.0, Rgba::new(0, 0, 0, 30));
     }
 
     pub(crate) fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, c: Rgba) {
