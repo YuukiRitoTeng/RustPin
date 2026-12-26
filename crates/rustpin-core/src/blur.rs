@@ -29,7 +29,7 @@ pub fn frosted_blur_bgra(
     let mut tr = vec![0u8; n];
     let r = radius as i32;
     let win = (2 * r + 1) as u32;
-    let recip = ((1u64 << 32).div_ceil(u64::from(win))) as u64;
+    let recip = (1u64 << 32).div_ceil(u64::from(win));
     let shr = |sum: u32| ((u64::from(sum) * recip) >> 32) as u8;
     let r_us = radius as usize;
 
@@ -53,8 +53,8 @@ pub fn frosted_blur_bgra(
                 let src_row = &s[row..row + pw];
                 let dst_row = &mut t[row..row + pw];
                 let mut sum = u32::from(src_row[0]) * (r_us as u32 + 1);
-                for k in 1..=r_us.min(pw - 1) {
-                    sum += u32::from(src_row[k]);
+                for p in src_row.iter().take(r_us.min(pw - 1) + 1).skip(1) {
+                    sum += u32::from(*p);
                 }
                 for x in 0..pw {
                     dst_row[x] = shr(sum);
