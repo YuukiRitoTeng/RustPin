@@ -2410,7 +2410,11 @@ mod tests {
     #[ignore = "qb frame benchmark run explicitly"]
     fn qb_toolbar_frame_benchmark() {
         use std::time::Instant;
-        for (w, h, dpi) in [(1920u32, 1080u32, 96u32), (3840, 2160, 144)] {
+        for (w, h, dpi) in [
+            (1920u32, 1080u32, 96u32),
+            (3840, 2160, 144),
+            (3840, 2160, 96),
+        ] {
             let bounds = PhysicalRect::new(0, 0, w, h);
             let pixels = vec![180u8; (w as usize) * (h as usize) * 4];
             let frame = CapturedFrame::new(bounds, pixels).unwrap();
