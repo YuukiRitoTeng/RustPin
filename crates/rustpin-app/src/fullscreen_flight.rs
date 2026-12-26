@@ -553,7 +553,9 @@ unsafe fn step_flight(hwnd: HWND) {
 fn begin_exit(hwnd: HWND) {
     ACTIVE_FLIGHT.with(|slot| {
         if let Some(st) = slot.borrow_mut().as_mut().filter(|s| s.hwnd == hwnd) {
-            let _ = KillTimer(hwnd, TIMER_FLIGHT_STAY);
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_FLIGHT_STAY);
+            }
             let now = Instant::now();
             let slide = f64::from(st.target_rect.width as i32 + st.margin_px * 3);
             st.phase = FlightPhase::Exit;
@@ -618,7 +620,9 @@ unsafe extern "system" fn flight_wnd_proc(
                             let elapsed = st.stay_started.elapsed().as_millis() as u32;
                             st.stay_remaining_ms =
                                 st.stay_remaining_ms.saturating_sub(elapsed).max(60);
-                            let _ = KillTimer(hwnd, TIMER_FLIGHT_STAY);
+                            unsafe {
+                                let _ = KillTimer(hwnd, TIMER_FLIGHT_STAY);
+                            }
                         }
                     }
                 }
@@ -632,7 +636,7 @@ unsafe extern "system" fn flight_wnd_proc(
                     st.tracking = false;
                     if st.phase == FlightPhase::Stay {
                         st.stay_started = Instant::now();
-                        SetTimer(hwnd, TIMER_FLIGHT_STAY, st.stay_remaining_ms, None);
+                        unsafe { SetTimer(hwnd, TIMER_FLIGHT_STAY, st.stay_remaining_ms, None) };
                     }
                 }
             });
