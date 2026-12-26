@@ -7,7 +7,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        提问前建议先查阅 [README 常见问题（FAQ）](https://github.com/just4pepsi/RustPin#常见问题faq)。**请勿粘贴 API Key 或个人隐私信息。**
+        提问前建议先查阅 [README 常见问题（FAQ）](https://github.com/YuukiRitoTeng/RustPin#-常见问题)。**请勿粘贴 API Key 或个人隐私信息。**
 
   - type: textarea
     id: content
