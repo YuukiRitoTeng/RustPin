@@ -56,6 +56,7 @@ struct HalfSource {
     prev: HGDIOBJ,
     w: i32,
     h: i32,
+    pixels: Vec<u8>,
 }
 
 impl HalfSource {
@@ -105,6 +106,7 @@ impl HalfSource {
             prev: half_prev,
             w: hw,
             h: hh,
+            pixels: half_slice.to_vec(),
         })
     }
 }
@@ -710,7 +712,28 @@ mod tests {
                     let _ = canvas.compose(&src, p);
                 }
                 let avg = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-                println!("FLIGHT_BENCH {name} {cw}x{ch}: avg {avg:.3} ms/frame (half cache build once {half_build_ms:.2}ms)");
+                let bi = bmp_info(src.w, src.h);
+                let td = Instant::now();
+                for _ in 0..iters {
+                    SetStretchBltMode(canvas.dc, COLORONCOLOR);
+                    StretchDIBits(
+                        canvas.dc,
+                        10,
+                        10,
+                        cw,
+                        ch,
+                        0,
+                        0,
+                        src.w,
+                        src.h,
+                        Some(src.pixels.as_ptr() as *const _),
+                        &bi,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                }
+                let dibits_ms = td.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                println!("FLIGHT_BENCH {name} {cw}x{ch}: avg {avg:.3} ms, raw StretchDIBits {dibits_ms:.3} ms (half cache build once {half_build_ms:.2}ms)");
                 if name == "start_4k" {
                     assert!(avg < 8.0, "4K start flight frame too slow: {avg:.3} ms");
                     // 验证内框中心 alpha 不透明
