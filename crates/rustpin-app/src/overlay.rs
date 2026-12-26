@@ -801,6 +801,15 @@ unsafe extern "system" fn overlay_wnd_proc(
                         shared.finish(CaptureOutcome::Cancelled);
                         return LRESULT(0);
                     }
+                    if action == SystemSnipAction::FullScreen {
+                        if let Some(outcome) = shared.session.trigger_system_snip_fullscreen() {
+                            shared.finish(outcome);
+                            return LRESULT(0);
+                        }
+                        shared.session.on_mouse_move(pt);
+                        shared.invalidate_all();
+                        return LRESULT(0);
+                    }
                     shared.session.choose_system_snip_action(action);
                 }
                 shared.session.on_mouse_move(pt);

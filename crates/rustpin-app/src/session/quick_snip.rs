@@ -10,6 +10,7 @@ use super::{CaptureOutcome, CaptureSession, DragMode, ToolbarAction};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemSnipAction {
     Copy,
+    FullScreen,
     Save,
     Pin,
     Translate,
@@ -20,8 +21,9 @@ pub enum SystemSnipAction {
 }
 
 impl SystemSnipAction {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Copy,
+        Self::FullScreen,
         Self::Save,
         Self::Pin,
         Self::Translate,
@@ -31,10 +33,10 @@ impl SystemSnipAction {
         Self::Cancel,
     ];
 
-    /// 复用原截图工具栏的图标，不增加新的图标资源。
     pub const fn icon_action(self) -> ToolbarAction {
         match self {
             Self::Copy => ToolbarAction::Copy,
+            Self::FullScreen => ToolbarAction::FullScreen,
             Self::Save => ToolbarAction::Save,
             Self::Pin => ToolbarAction::Pin,
             Self::Translate => ToolbarAction::Translate,
@@ -60,7 +62,7 @@ pub(super) struct SystemSnipState {
 
 pub struct SystemSnipLayout {
     pub rect: PhysicalRect,
-    pub buttons: [(SystemSnipAction, PhysicalRect); 8],
+    pub buttons: [(SystemSnipAction, PhysicalRect); 9],
     pub selected: SystemSnipAction,
 }
 
@@ -127,10 +129,25 @@ impl CaptureSession {
 
     pub fn choose_system_snip_action(&mut self, action: SystemSnipAction) {
         if let Some(state) = self.system_snip.as_mut() {
-            if action != SystemSnipAction::Cancel {
+            if !matches!(
+                action,
+                SystemSnipAction::Cancel | SystemSnipAction::FullScreen
+            ) {
                 state.action = action;
             }
         }
+    }
+
+    /// 全屏截图一次性动作：把选区设为启动时光标所在显示器的整块范围，并按当前预选操作完成。
+    /// 不修改 `state.action`；预选「编辑」时保留全屏选区并恢复标注工具栏。
+    pub fn trigger_system_snip_fullscreen(&mut self) -> Option<CaptureOutcome> {
+        let anchor = self.system_snip.as_ref()?.anchor;
+        let monitor = self.monitor_for(anchor)?;
+        let bounds = monitor.bounds;
+        self.selection = Some(bounds);
+        self.hovered_snap = None;
+        self.drag = DragMode::Idle;
+        self.finish_selected_action_if_ready()
     }
 
     /// 已有 F4 直拷继续沿用原逻辑；Win+Shift+S 按预选操作处理完成的选区。
@@ -148,7 +165,7 @@ impl CaptureSession {
             SystemSnipAction::LongScreenshot => Some(CaptureOutcome::LongScreenshot(rect)),
             SystemSnipAction::RecordScreen => Some(CaptureOutcome::RecordScreen(rect)),
             // 恢复完整截图交互：保留选区，随后展示已有标注工具栏。
-            SystemSnipAction::Edit => None,
+            SystemSnipAction::Edit | SystemSnipAction::FullScreen => None,
             SystemSnipAction::Cancel => Some(CaptureOutcome::Cancelled),
         }
     }

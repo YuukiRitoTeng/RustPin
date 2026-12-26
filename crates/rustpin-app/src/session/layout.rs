@@ -64,12 +64,10 @@ impl CaptureSession {
             ToolbarAction::ALL.len() as i32
         };
         let count = base_count + i32::from(has_qr);
-        let bar_w = m.pad_x * 2
-            + m.grip_w
-            + m.btn_size * count
-            + chevron_w * 2
-            + m.gap * (count - 1)
-            + div_w * 2;
+        let max_bar_w = (mb.width as i32 - 16).max(1);
+        let fixed_w = m.pad_x * 2 + m.grip_w + chevron_w * 2 + m.gap * (count - 1) + div_w * 2;
+        let btn_size = fit_toolbar_button_size(max_bar_w, fixed_w, count, m.btn_size);
+        let bar_w = fixed_w + btn_size * count;
         let bar_h = m.bar_h;
         let margin = m.margin;
 
@@ -119,9 +117,9 @@ impl CaptureSession {
             };
             buttons[i] = ToolbarButton {
                 action,
-                rect: PhysicalRect::new(cx, by, m.btn_size as u32, m.btn_size as u32),
+                rect: PhysicalRect::new(cx, by, btn_size as u32, m.btn_size as u32),
             };
-            cx += m.btn_size;
+            cx += btn_size;
             if i == 2 {
                 arrow_chevron_rect = PhysicalRect::new(cx, by, chevron_w as u32, m.btn_size as u32);
                 cx += chevron_w;
@@ -134,10 +132,10 @@ impl CaptureSession {
                 qr_button = Some(PhysicalRect::new(
                     cx,
                     by,
-                    m.btn_size as u32,
+                    btn_size as u32,
                     m.btn_size as u32,
                 ));
-                cx += m.btn_size + m.gap;
+                cx += btn_size + m.gap;
             }
         }
 
@@ -1218,6 +1216,7 @@ impl CaptureSession {
                 self.confirm_copy()
             }
             ToolbarAction::Cancel => Some(CaptureOutcome::Cancelled),
+            ToolbarAction::FullScreen => None,
         }
     }
 
@@ -1315,4 +1314,18 @@ impl CaptureSession {
         let global = PhysicalRect::new(mb.x + local.x, mb.y + local.y, local.width, local.height);
         global.contains(pt).then_some(global)
     }
+}
+
+/// 窄屏高 DPI 下按可用总宽收缩工具栏按钮宽度；空间充足时保持首选宽度。
+pub(super) fn fit_toolbar_button_size(
+    max_bar_w: i32,
+    fixed_w: i32,
+    count: i32,
+    preferred: i32,
+) -> i32 {
+    if count <= 0 {
+        return preferred.max(1);
+    }
+    let avail = (max_bar_w - fixed_w).max(count);
+    (avail / count).min(preferred).max(1)
 }
