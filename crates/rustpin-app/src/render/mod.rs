@@ -2598,7 +2598,6 @@ mod tests {
             );
         }
         let glass_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
-        let mut ts = Vec::new();
         let t1 = Instant::now();
         for _ in 0..n {
             surface.draw_soft_shadow(local, theme.bar_radius, 4);
