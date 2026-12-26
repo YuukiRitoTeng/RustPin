@@ -131,8 +131,7 @@ impl ToolbarAnimator {
 }
 
 use rustpin_core::PhysicalPoint;
-use rustpin_motion::{Spring as SpringType, GENTLE as R_GENTLE, LAND as R_LAND};
-use rustpin_motion::{DROP, FOLLOW, JELLY, PRESS};
+use rustpin_motion::Spring;
 
 use crate::session::SystemSnipLayout;
 use crate::theme::ToolbarTheme;
@@ -145,6 +144,23 @@ pub(crate) const WAVE_DELAY_PER_INDEX_S: f64 = 0.018;
 pub(crate) const WAVE_START_SCALE: f64 = 0.4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) const FOLLOW_SPRING: Spring = Spring {
+    omega: 24.0,
+    zeta: 0.72,
+};
+pub(crate) const JELLY_SPRING: Spring = Spring {
+    omega: 26.0,
+    zeta: 0.42,
+};
+pub(crate) const DROP_SPRING: Spring = Spring {
+    omega: 18.0,
+    zeta: 0.55,
+};
+pub(crate) const PRESS_SPRING: Spring = Spring {
+    omega: 30.0,
+    zeta: 0.35,
+};
+
 pub(crate) struct SnipRenderFrame {
     pub scales_milli: [u16; 9],
     pub alpha: [u8; 9],
@@ -188,7 +204,7 @@ impl SnipAnimator {
         let delays =
             std::array::from_fn(|i| WAVE_DELAY_PER_INDEX_S * (i as f64 - cursor_idx as f64).abs());
         let scales =
-            std::array::from_fn(|i| Animated::new(WAVE_START_SCALE, 1.0, JELLY, delays[i]));
+            std::array::from_fn(|i| Animated::new(WAVE_START_SCALE, 1.0, JELLY_SPRING, delays[i]));
         let sel_rect = base
             .buttons
             .iter()
@@ -201,16 +217,21 @@ impl SnipAnimator {
             drop_top: Animated::new(
                 -f64::from(theme.bar_h + theme.margin),
                 f64::from(theme.margin),
-                DROP,
+                DROP_SPRING,
                 0.0,
             ),
-            lens_x: Animated::new(f64::from(cursor.x), f64::from(cursor.x), FOLLOW, 0.0),
+            lens_x: Animated::new(f64::from(cursor.x), f64::from(cursor.x), FOLLOW_SPRING, 0.0),
             scales,
-            sel_x: Animated::new(f64::from(sel_rect.x), f64::from(sel_rect.x), FOLLOW, 0.0),
+            sel_x: Animated::new(
+                f64::from(sel_rect.x),
+                f64::from(sel_rect.x),
+                FOLLOW_SPRING,
+                0.0,
+            ),
             sel_w: Animated::new(
                 f64::from(sel_rect.width),
                 f64::from(sel_rect.width),
-                FOLLOW,
+                FOLLOW_SPRING,
                 0.0,
             ),
             delays,
@@ -330,9 +351,9 @@ impl SnipAnimator {
             }
             if (self.scales[i].target() - target).abs() > 1e-4 {
                 let spring = if now < self.press_until[i] {
-                    PRESS
+                    PRESS_SPRING
                 } else {
-                    JELLY
+                    JELLY_SPRING
                 };
                 self.scales[i].retarget_with(target, now, spring);
             }
@@ -342,8 +363,12 @@ impl SnipAnimator {
                 running = true;
             }
             let local_t = (now - self.delays[i]).max(0.0);
-            alpha[i] =
-                (JELLY.sample(0.0, 0.0, 1.0, local_t).0.clamp(0.0, 1.0) * 255.0).round() as u8;
+            alpha[i] = (JELLY_SPRING
+                .sample(0.0, 0.0, 1.0, local_t)
+                .0
+                .clamp(0.0, 1.0)
+                * 255.0)
+                .round() as u8;
             if local_t < 0.6 {
                 running = true;
             }
@@ -373,8 +398,14 @@ impl SnipAnimator {
 
 pub(crate) const SHUTTER_DURATION_S: f64 = 0.16;
 pub(crate) const SHUTTER_PEAK_ALPHA: f32 = 0.38;
-pub(crate) const FLIGHT_LAND: SpringType = R_LAND;
-pub(crate) const FLIGHT_EXIT: SpringType = R_GENTLE;
+pub(crate) const FLIGHT_LAND: Spring = Spring {
+    omega: 16.0,
+    zeta: 0.68,
+};
+pub(crate) const FLIGHT_EXIT: Spring = Spring {
+    omega: 14.0,
+    zeta: 1.0,
+};
 pub(crate) const FLIGHT_THUMB_WIDTH_RATIO: f32 = 0.18;
 pub(crate) const FLIGHT_MARGIN_DP: f32 = 16.0;
 pub(crate) const FLIGHT_CORNER_DP: f32 = 10.0;
