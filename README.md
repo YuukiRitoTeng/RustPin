@@ -130,7 +130,7 @@ cargo test --workspace
 cargo build --release
 ```
 
-编译产物为 `target\release\rustpin.exe`。更多开发约定请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+编译产物为 `target\release\rustpin.exe`。
 
 ## 💖 致谢
 
