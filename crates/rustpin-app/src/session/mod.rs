@@ -205,6 +205,7 @@ pub enum ToolbarAction {
     Pin,
     Save,
     Copy,
+    FullScreen,
     Cancel,
 }
 
@@ -251,6 +252,7 @@ impl ToolbarAction {
             Self::Save => ("保存", &["Ctrl", "S"]),
             Self::Cancel => ("取消", &["Esc"]),
             Self::Copy => ("复制", &["Enter"]),
+            Self::FullScreen => ("全屏截图", &[]),
         }
     }
 }
@@ -1607,7 +1609,7 @@ impl CaptureSession {
             DragMode::Creating { anchor, .. } => {
                 if (pt.x - anchor.x).abs() >= 3 || (pt.y - anchor.y).abs() >= 3 {
                     self.hovered_snap = None;
-                    let raw = PhysicalRect::from_points(anchor, pt);
+                    let raw = PhysicalRect::from_drag_points(anchor, pt);
                     self.selection = raw.intersect(&bounds);
                 }
             }
@@ -1616,7 +1618,7 @@ impl CaptureSession {
                 self.selection = Some(moved.clamp_within(&bounds));
             }
             DragMode::Resizing { handle, origin } => {
-                let resized = resize_rect(origin, handle, pt);
+                let resized = resize_rect(origin, handle, pt, true);
                 self.selection = resized.intersect(&bounds);
             }
             DragMode::Drawing { anchor } => {
@@ -1651,7 +1653,9 @@ impl CaptureSession {
             }
             DragMode::ResizingShape { handle, origin } => {
                 let clamp_bounds = self.pin_image_bounds.or(self.selection).unwrap_or(bounds);
-                if let Some(resized) = resize_rect(origin, handle, pt).intersect(&clamp_bounds) {
+                if let Some(resized) =
+                    resize_rect(origin, handle, pt, false).intersect(&clamp_bounds)
+                {
                     if resized.width >= 8 && resized.height >= 8 {
                         self.canvas.update_active_shape_rect(resized);
                     }
@@ -1666,7 +1670,9 @@ impl CaptureSession {
             }
             DragMode::ResizingMosaicRect { handle, origin } => {
                 let clamp_bounds = self.pin_image_bounds.or(self.selection).unwrap_or(bounds);
-                if let Some(resized) = resize_rect(origin, handle, pt).intersect(&clamp_bounds) {
+                if let Some(resized) =
+                    resize_rect(origin, handle, pt, false).intersect(&clamp_bounds)
+                {
                     if resized.width >= 8 && resized.height >= 8 {
                         self.canvas.update_active_mosaic_rect(resized);
                     }
@@ -1810,11 +1816,17 @@ impl CaptureSession {
                 self.update_slider_from_x(target, pt.x);
             }
             DragMode::MovingColorPicker { origin, grab } => {
+                let next_origin =
+                    PhysicalPoint::new(origin.x + pt.x - grab.x, origin.y + pt.y - grab.y);
+                let target_scale = self
+                    .monitor_for(pt)
+                    .map(|m| m.scale_factor().clamp(1.0, 3.0));
                 if let Some(picker) = self.color_picker.as_mut() {
-                    picker.move_to(
-                        PhysicalPoint::new(origin.x + pt.x - grab.x, origin.y + pt.y - grab.y),
-                        bounds,
-                    );
+                    if let Some(scale) = target_scale {
+                        // 跨 DPI 屏幕拖动时同步面板缩放，保证布局尺寸与当前屏 GDI 字体的像素尺寸一致。
+                        picker.scale = scale;
+                    }
+                    picker.move_to(next_origin, bounds);
                 }
             }
             DragMode::ColorPickerSv => {
@@ -2107,11 +2119,17 @@ impl CaptureSession {
     }
 }
 
-fn resize_rect(origin: PhysicalRect, handle: ResizeHandle, pt: PhysicalPoint) -> PhysicalRect {
+fn resize_rect(
+    origin: PhysicalRect,
+    handle: ResizeHandle,
+    pt: PhysicalPoint,
+    inclusive_cursor: bool,
+) -> PhysicalRect {
     let mut left = origin.x;
     let mut top = origin.y;
     let mut right = origin.right();
     let mut bottom = origin.bottom();
+    let end_delta = if inclusive_cursor { 1 } else { 0 };
 
     match handle {
         ResizeHandle::TopLeft => {
@@ -2120,18 +2138,18 @@ fn resize_rect(origin: PhysicalRect, handle: ResizeHandle, pt: PhysicalPoint) ->
         }
         ResizeHandle::Top => top = pt.y,
         ResizeHandle::TopRight => {
-            right = pt.x;
+            right = pt.x.saturating_add(end_delta);
             top = pt.y;
         }
-        ResizeHandle::Right => right = pt.x,
+        ResizeHandle::Right => right = pt.x.saturating_add(end_delta),
         ResizeHandle::BottomRight => {
-            right = pt.x;
-            bottom = pt.y;
+            right = pt.x.saturating_add(end_delta);
+            bottom = pt.y.saturating_add(end_delta);
         }
-        ResizeHandle::Bottom => bottom = pt.y,
+        ResizeHandle::Bottom => bottom = pt.y.saturating_add(end_delta),
         ResizeHandle::BottomLeft => {
             left = pt.x;
-            bottom = pt.y;
+            bottom = pt.y.saturating_add(end_delta);
         }
         ResizeHandle::Left => left = pt.x,
     }
@@ -2193,17 +2211,17 @@ mod tests {
         s.on_left_down(PhysicalPoint::new(100, 100));
         s.on_mouse_move(PhysicalPoint::new(300, 250));
         s.on_left_up(PhysicalPoint::new(300, 250));
-        assert_eq!(s.selection, Some(PhysicalRect::new(100, 100, 200, 150)));
+        assert_eq!(s.selection, Some(PhysicalRect::new(100, 100, 201, 151)));
 
         s.on_left_down(PhysicalPoint::new(150, 150));
         s.on_mouse_move(PhysicalPoint::new(200, 170));
         s.on_left_up(PhysicalPoint::new(200, 170));
-        assert_eq!(s.selection, Some(PhysicalRect::new(150, 120, 200, 150)));
+        assert_eq!(s.selection, Some(PhysicalRect::new(150, 120, 201, 151)));
 
         s.on_left_down(PhysicalPoint::new(350, 270));
         s.on_mouse_move(PhysicalPoint::new(400, 300));
         s.on_left_up(PhysicalPoint::new(400, 300));
-        assert_eq!(s.selection, Some(PhysicalRect::new(150, 120, 250, 180)));
+        assert_eq!(s.selection, Some(PhysicalRect::new(150, 120, 251, 181)));
     }
 
     #[test]
@@ -2861,7 +2879,7 @@ mod tests {
 
     #[test]
     fn system_snip_defaults_to_copy_and_dispatches_selected_action() {
-        let rect = PhysicalRect::new(100, 120, 320, 240);
+        let rect = PhysicalRect::new(100, 120, 321, 241);
         for (action, expected) in [
             (SystemSnipAction::Copy, CaptureOutcome::CopyImage(rect)),
             (SystemSnipAction::Save, CaptureOutcome::SaveImage(rect)),
@@ -2901,7 +2919,12 @@ mod tests {
         let mut s = test_session();
         s.begin_system_snip();
         let bar = s.system_snip_layout().unwrap();
-        let edit = bar.buttons[6].1;
+        let edit = bar
+            .buttons
+            .iter()
+            .find(|(a, _)| *a == SystemSnipAction::Edit)
+            .unwrap()
+            .1;
         let point = PhysicalPoint::new(edit.x + 2, edit.y + 2);
         assert_eq!(bar.action_at(point), Some(SystemSnipAction::Edit));
         s.on_mouse_move(point);
@@ -2976,8 +2999,109 @@ mod tests {
         assert_eq!(
             s.finish_selected_action_if_ready(),
             Some(CaptureOutcome::CopyImage(PhysicalRect::new(
-                100, 120, 320, 240
+                100, 120, 321, 241
             )))
         );
+    }
+
+    #[test]
+    fn system_snip_fullscreen_dispatches_preselected_action_and_anchor_monitor() {
+        // 按钮顺序：全屏截图紧跟第一个「复制」按钮右边
+        let mut s = test_session();
+        s.begin_system_snip();
+        let bar = s.system_snip_layout().unwrap();
+        assert_eq!(bar.buttons.len(), 9);
+        assert_eq!(bar.buttons[0].0, SystemSnipAction::Copy);
+        assert_eq!(bar.buttons[1].0, SystemSnipAction::FullScreen);
+        assert_eq!(bar.selected, SystemSnipAction::Copy);
+        assert_eq!(SystemSnipAction::FullScreen.tooltip_parts().0, "全屏截图");
+
+        // 默认预选复制：直接复制整块屏
+        assert_eq!(
+            s.trigger_system_snip_fullscreen(),
+            Some(CaptureOutcome::CopyImage(PhysicalRect::new(
+                0, 0, 1920, 1080
+            )))
+        );
+
+        // 预选贴图后点全屏 -> 全屏贴图
+        let mut s2 = test_session();
+        s2.begin_system_snip();
+        s2.choose_system_snip_action(SystemSnipAction::Pin);
+        assert_eq!(
+            s2.trigger_system_snip_fullscreen(),
+            Some(CaptureOutcome::PinImage(PhysicalRect::new(
+                0, 0, 1920, 1080
+            )))
+        );
+
+        // 预选编辑后点全屏 -> 保留全屏选区并显示标注工具栏
+        let mut s3 = test_session();
+        s3.begin_system_snip();
+        s3.choose_system_snip_action(SystemSnipAction::Edit);
+        assert_eq!(s3.trigger_system_snip_fullscreen(), None);
+        assert_eq!(s3.selection, Some(PhysicalRect::new(0, 0, 1920, 1080)));
+        assert!(s3.toolbar_layout().is_some());
+        assert!(s3.system_snip_layout().is_none());
+
+        // FullScreen 是一次性动作，choose_system_snip_action 不改预选操作
+        let mut s4 = test_session();
+        s4.begin_system_snip();
+        s4.choose_system_snip_action(SystemSnipAction::FullScreen);
+        assert_eq!(
+            s4.system_snip_layout().unwrap().selected,
+            SystemSnipAction::Copy
+        );
+
+        // 跨屏时截 anchor 所在的副屏而不是主屏
+        let mut ms = test_session();
+        ms.monitors.push(MonitorInfo {
+            id: 1,
+            name: "DISPLAY2".into(),
+            bounds: PhysicalRect::new(1920, 0, 1280, 1024),
+            dpi: 120,
+            is_primary: false,
+        });
+        ms.cursor = PhysicalPoint::new(2500, 400);
+        ms.begin_system_snip();
+        assert_eq!(
+            ms.trigger_system_snip_fullscreen(),
+            Some(CaptureOutcome::CopyImage(PhysicalRect::new(
+                1920, 0, 1280, 1024
+            )))
+        );
+    }
+
+    #[test]
+    fn drag_and_handle_resize_include_cursor_pixel_at_desktop_edges() {
+        let mut s = test_session();
+        s.on_left_down(PhysicalPoint::new(0, 0));
+        s.on_mouse_move(PhysicalPoint::new(1919, 1079));
+        assert_eq!(s.selection, Some(PhysicalRect::new(0, 0, 1920, 1080)));
+        s.on_left_up(PhysicalPoint::new(1919, 1079));
+
+        s.selection = Some(PhysicalRect::new(100, 100, 200, 150));
+        let right_handle = ResizeHandle::Right.position_on(PhysicalRect::new(100, 100, 200, 150));
+        s.on_left_down(right_handle);
+        s.on_mouse_move(PhysicalPoint::new(500, 160));
+        assert_eq!(s.selection, Some(PhysicalRect::new(100, 100, 401, 150)));
+        s.on_left_up(PhysicalPoint::new(500, 160));
+    }
+
+    #[test]
+    fn narrow_high_dpi_toolbar_shrinks_buttons_to_fit_monitor() {
+        assert_eq!(super::layout::fit_toolbar_button_size(800, 300, 10, 40), 40);
+        assert_eq!(super::layout::fit_toolbar_button_size(400, 300, 10, 40), 10);
+
+        let mut s = test_session();
+        s.monitors[0].bounds = PhysicalRect::new(0, 0, 360, 800);
+        s.monitors[0].dpi = 192;
+        s.selection = Some(PhysicalRect::new(20, 300, 200, 150));
+        let bar = s.toolbar_layout().expect("toolbar layout");
+        assert_eq!(
+            bar.bar_rect.intersect(&s.monitors[0].bounds),
+            Some(bar.bar_rect)
+        );
+        assert!(bar.bar_rect.right() <= s.monitors[0].bounds.right());
     }
 }

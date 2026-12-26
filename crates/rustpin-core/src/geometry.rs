@@ -42,6 +42,20 @@ impl PhysicalRect {
         }
     }
 
+    /// 拖拽框选专用：包含光标当前所在像素（宽高 +1），不改变 `from_points` 的通用语义。
+    pub fn from_drag_points(a: PhysicalPoint, b: PhysicalPoint) -> Self {
+        let left = a.x.min(b.x) as i64;
+        let top = a.y.min(b.y) as i64;
+        let right = (a.x.max(b.x) as i64).saturating_add(1);
+        let bottom = (a.y.max(b.y) as i64).saturating_add(1);
+        Self::new(
+            left as i32,
+            top as i32,
+            (right - left).clamp(0, u32::MAX as i64) as u32,
+            (bottom - top).clamp(0, u32::MAX as i64) as u32,
+        )
+    }
+
     pub fn from_ltrb(left: i32, top: i32, right: i32, bottom: i32) -> Self {
         let width = (right - left).max(0) as u32;
         let height = (bottom - top).max(0) as u32;
@@ -132,4 +146,34 @@ pub fn virtual_bounds(monitors: &[MonitorInfo]) -> Option<PhysicalRect> {
         .iter()
         .map(|m| m.bounds)
         .reduce(|acc, r| acc.union(&r))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PhysicalPoint, PhysicalRect};
+
+    #[test]
+    fn drag_points_include_cursor_pixel_and_reverse_drag() {
+        let r =
+            PhysicalRect::from_drag_points(PhysicalPoint::new(10, 20), PhysicalPoint::new(30, 50));
+        assert_eq!(r, PhysicalRect::new(10, 20, 21, 31));
+        assert!(r.contains(PhysicalPoint::new(30, 50)));
+
+        let rev =
+            PhysicalRect::from_drag_points(PhysicalPoint::new(30, 50), PhysicalPoint::new(10, 20));
+        assert_eq!(rev, r);
+    }
+
+    #[test]
+    fn drag_points_single_pixel_and_saturation_are_safe() {
+        let single =
+            PhysicalRect::from_drag_points(PhysicalPoint::new(5, 5), PhysicalPoint::new(5, 5));
+        assert_eq!(single, PhysicalRect::new(5, 5, 1, 1));
+        let full = PhysicalRect::from_drag_points(
+            PhysicalPoint::new(0, 0),
+            PhysicalPoint::new(i32::MAX, i32::MAX),
+        );
+        assert_eq!(full.width, i32::MAX as u32 + 1);
+        assert_eq!(full.height, i32::MAX as u32 + 1);
+    }
 }

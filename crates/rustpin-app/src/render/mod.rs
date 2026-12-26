@@ -308,8 +308,9 @@ pub fn render_monitor(
     }
     if session.selection.is_some() {
         draw_active_shape_handles(&mut surface, session, mb, scale, &mut texts);
-        draw_toolbar(&mut surface, session, mb, scale, &mut texts);
+        // 先画样式条再画主工具栏：样式条翻到上方时不遮挡工具栏的提示气泡、下拉菜单和二维码卡片。
         draw_style_bar(&mut surface, session, mb, scale, &mut texts);
+        draw_toolbar(&mut surface, session, mb, scale, &mut texts);
     }
 
     draw_system_snip_toolbar(&mut surface, session, mb, scale, &mut texts);
@@ -328,6 +329,7 @@ pub fn render_monitor(
         draw_shortcut_guide(&mut surface, session, mb, scale, magnifier_rect, &mut texts);
     }
 
+    let lower_text_count = texts.len();
     if let Some(panel_rect) = magnifier_rect {
         draw_magnifier(&mut surface, session, mb, panel_rect, scale, &mut texts);
     }
@@ -340,6 +342,8 @@ pub fn render_monitor(
         draw_size_editor(&mut surface, editor, mb, &mut texts);
     }
 
+    let occluders = floating_panel_local_rects(session, mb, magnifier_rect);
+    drop_occluded_lower_texts(&mut texts, lower_text_count, &occluders);
     texts
 }
 
@@ -968,14 +972,14 @@ pub fn render_monitor_incremental(
     if redraw[LAYER_SHAPE_HANDLES] && session.selection.is_some() {
         draw_active_shape_handles(&mut surface, session, mb, scale, &mut texts);
     }
+    if redraw[LAYER_STYLE_BAR] && session.selection.is_some() {
+        draw_style_bar(&mut surface, session, mb, scale, &mut texts);
+    }
     if redraw[LAYER_TOOLBAR] {
         if session.selection.is_some() {
             draw_toolbar(&mut surface, session, mb, scale, &mut texts);
         }
         draw_system_snip_toolbar(&mut surface, session, mb, scale, &mut texts);
-    }
-    if redraw[LAYER_STYLE_BAR] && session.selection.is_some() {
-        draw_style_bar(&mut surface, session, mb, scale, &mut texts);
     }
     if redraw[LAYER_RULER] && session.show_ruler {
         draw_pixel_ruler(&mut surface, session, mb, scale, &mut texts);
@@ -985,6 +989,7 @@ pub fn render_monitor_incremental(
             draw_shortcut_guide_with_layout(&mut surface, gl, scale, &mut texts);
         }
     }
+    let lower_text_count = texts.len();
     if redraw[LAYER_MAGNIFIER] {
         if let Some(panel_rect) = magnifier_rect {
             draw_magnifier(&mut surface, session, mb, panel_rect, scale, &mut texts);
@@ -1000,6 +1005,8 @@ pub fn render_monitor_incremental(
             draw_size_editor(&mut surface, editor, mb, &mut texts);
         }
     }
+    let occluders = floating_panel_local_rects(session, mb, magnifier_rect);
+    drop_occluded_lower_texts(&mut texts, lower_text_count, &occluders);
 
     state.prev_highlight = curr_highlight;
     state.prev_keys = curr_keys;
@@ -1036,6 +1043,67 @@ fn push_clamped(out: &mut Vec<PhysicalRect>, r: PhysicalRect, bounds: PhysicalRe
             out.push(inter);
         }
     }
+}
+
+/// 收集当前显示器局部坐标系下的高层浮窗遮挡区域（放大镜、调色板面板、尺寸编辑面板）。
+fn floating_panel_local_rects(
+    session: &CaptureSession,
+    mb: PhysicalRect,
+    magnifier_local: Option<PhysicalRect>,
+) -> Vec<PhysicalRect> {
+    let mut out = Vec::with_capacity(3);
+    if let Some(r) = magnifier_local {
+        out.push(r);
+    }
+    if let Some(picker) = session
+        .color_picker
+        .as_ref()
+        .filter(|p| !p.eyedropper_active)
+    {
+        let pr = picker.layout().panel_rect;
+        if pr.intersect(&mb).is_some() {
+            out.push(PhysicalRect::new(
+                pr.x - mb.x,
+                pr.y - mb.y,
+                pr.width,
+                pr.height,
+            ));
+        }
+    }
+    if let Some(editor) = session.size_editor.as_ref() {
+        let pr = editor.layout().panel_rect;
+        if pr.intersect(&mb).is_some() {
+            out.push(PhysicalRect::new(
+                pr.x - mb.x,
+                pr.y - mb.y,
+                pr.width,
+                pr.height,
+            ));
+        }
+    }
+    out
+}
+
+/// 只过滤前 `lower_count` 条低层文字中与高层浮窗矩形相交的项，高层浮窗自身的文字保持原样追加在后面。
+fn drop_occluded_lower_texts(
+    texts: &mut Vec<TextRun>,
+    lower_count: usize,
+    occluders: &[PhysicalRect],
+) {
+    if lower_count == 0 || occluders.is_empty() || lower_count > texts.len() {
+        return;
+    }
+    let tail = texts.split_off(lower_count);
+    texts.retain(|run| {
+        let r = PhysicalRect::new(
+            run.x,
+            run.y,
+            run.width.max(0) as u32,
+            run.height.max(0) as u32,
+        );
+        !occluders.iter().any(|o| o.intersect(&r).is_some())
+    });
+    texts.extend(tail);
 }
 
 #[inline]
@@ -1260,7 +1328,14 @@ mod tests {
         session.begin_system_snip();
         assert!(system_snip_tooltip(&session, bounds, 1.25).is_none());
         check("initial", &session);
-        let button = session.system_snip_layout().unwrap().buttons[6].1;
+        let button = session
+            .system_snip_layout()
+            .unwrap()
+            .buttons
+            .iter()
+            .find(|(a, _)| *a == SystemSnipAction::Edit)
+            .unwrap()
+            .1;
         session.on_mouse_move(PhysicalPoint::new(button.x + 2, button.y + 2));
         assert_eq!(
             system_snip_tooltip(&session, bounds, 1.25).map(|(_, action)| action),
@@ -1779,5 +1854,30 @@ mod tests {
             &mut ref_buf,
             &mut state,
         );
+    }
+
+    #[test]
+    fn occluded_lower_texts_drop_under_panels_but_keep_panel_texts() {
+        use crate::text::{TextAlign, TextStyle};
+        let run = |x: i32, tag: &str| TextRun {
+            x,
+            y: 10,
+            width: 60,
+            height: 14,
+            text: tag.to_string(),
+            style: TextStyle::UiRegular,
+            align: TextAlign::Left,
+            color: rustpin_core::Rgba::new(255, 255, 255, 255),
+        };
+        // 0: 与面板不相交的低层文字；1: 被放大镜遮住一部分的低层文字；2: 面板自己的文字
+        let mut texts = vec![
+            run(0, "lower-visible"),
+            run(95, "lower-covered"),
+            run(100, "panel-own"),
+        ];
+        drop_occluded_lower_texts(&mut texts, 2, &[PhysicalRect::new(100, 0, 100, 40)]);
+        assert_eq!(texts.len(), 2);
+        assert_eq!(texts[0].text, "lower-visible");
+        assert_eq!(texts[1].text, "panel-own");
     }
 }

@@ -500,6 +500,14 @@ pub(crate) fn draw_toolbar_icon_sized(
         ToolbarAction::QrCode => {
             draw_qr_icon(surface, cx, cy, box_px, color);
         }
+        ToolbarAction::FullScreen => {
+            rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+                let frame = sd_rounded_box(p, Vec2::new(12.0, 10.5), 8.5, 6.5, 2.3).abs() - hs;
+                let stem = sd_segment(p, Vec2::new(12.0, 17.0), Vec2::new(12.0, 20.0)) - hs;
+                let foot = sd_segment(p, Vec2::new(8.0, 20.0), Vec2::new(16.0, 20.0)) - hs;
+                frame.min(stem).min(foot)
+            });
+        }
         ToolbarAction::ToggleArrowMenu
         | ToolbarAction::ToggleTextMenu
         | ToolbarAction::SelectArrowGroupTool(_)
