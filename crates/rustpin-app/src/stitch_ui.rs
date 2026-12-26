@@ -36,9 +36,9 @@ use crate::floating_ui::{
     apply_cursor, apply_rounded_window_region, begin_window_drag, blit_surface_with_texts,
     compute_floating_bar_pos, compute_popover_placement, draw_toolbar_button_bg,
     draw_toolbar_divider, draw_toolbar_shell, exclude_window_from_capture, mouse_point,
-    render_popover_menu_layered, toolbar_icon_color, track_mouse_leave, window_scale_factor,
-    CursorKind, FloatingTooltip, GlobalEscGuard, HollowFrameWindow, PopoverMenuSpec,
-    PopoverPlacement, WM_MOUSELEAVE,
+    render_popover_menu_layered, safe_clamp, toolbar_icon_color, track_mouse_leave,
+    window_scale_factor, CursorKind, FloatingTooltip, GlobalEscGuard, HollowFrameWindow,
+    PopoverMenuSpec, PopoverPlacement, WM_MOUSELEAVE,
 };
 use crate::icons::{
     draw_autoscroll_icon, draw_chevron_icon, draw_horizontal_resize_icon, draw_image_edit_icon,
@@ -516,7 +516,7 @@ impl PreviewMetrics {
 
                 let init_h =
                     ((rect.height as u64 * width as u64) / rect.width.max(1) as u64) as i32;
-                let height = init_h.clamp((64.0 * scale).round() as i32, max_height);
+                let height = safe_clamp(init_h, (64.0 * scale).round() as i32, max_height);
                 let y = (bottom_anchor - height).max(8);
 
                 Self {
@@ -559,7 +559,7 @@ impl PreviewMetrics {
                     .max(120);
                 let init_w =
                     ((rect.width as u64 * height as u64) / rect.height.max(1) as u64) as i32;
-                let width = init_w.clamp((80.0 * scale).round() as i32, max_width);
+                let width = safe_clamp(init_w, (80.0 * scale).round() as i32, max_width);
 
                 Self {
                     direction,
@@ -580,14 +580,14 @@ impl PreviewMetrics {
             StitchDirection::Vertical => {
                 let scaled_h =
                     ((total_h as u64 * self.width as u64) / total_w.max(1) as u64) as i32;
-                let height = scaled_h.clamp((64.0 * scale).round() as i32, self.max_height);
+                let height = safe_clamp(scaled_h, (64.0 * scale).round() as i32, self.max_height);
                 let top_y = (self.bottom_anchor - height).max(8);
                 (self.x, top_y, self.width, height)
             }
             StitchDirection::Horizontal => {
                 let scaled_w =
                     ((total_w as u64 * self.height as u64) / total_h.max(1) as u64) as i32;
-                let width = scaled_w.clamp((80.0 * scale).round() as i32, self.max_width);
+                let width = safe_clamp(scaled_w, (80.0 * scale).round() as i32, self.max_width);
                 (self.x, self.y, width, self.height)
             }
         }
@@ -1134,8 +1134,9 @@ fn render_preview_window(state: &mut StitchSessionState, hdc: HDC) {
         // 当前可视采集区绿色高亮框（纵向位于底部，横向位于右侧）
         match state.direction {
             StitchDirection::Vertical => {
+                let hi_h = h as u64;
                 let cur_h = ((frame_h as u64 * h as u64) / src_axis_len.max(1) as u64)
-                    .clamp(border as u64 * 4, h as u64) as i32;
+                    .clamp((border as u64 * 4).min(hi_h), hi_h) as i32;
                 let cur_y = (h - cur_h).max(0);
                 surface.fill_rect(0, cur_y, w, border, SUCCESS_GREEN);
                 surface.fill_rect(0, h - border, w, border, SUCCESS_GREEN);
@@ -1143,8 +1144,9 @@ fn render_preview_window(state: &mut StitchSessionState, hdc: HDC) {
                 surface.fill_rect(w - border, cur_y, border, cur_h, SUCCESS_GREEN);
             }
             StitchDirection::Horizontal => {
+                let hi_w = w as u64;
                 let cur_w = ((frame_w as u64 * w as u64) / src_axis_len.max(1) as u64)
-                    .clamp(border as u64 * 4, w as u64) as i32;
+                    .clamp((border as u64 * 4).min(hi_w), hi_w) as i32;
                 let cur_x = (w - cur_w).max(0);
                 surface.fill_rect(cur_x, 0, cur_w, border, SUCCESS_GREEN);
                 surface.fill_rect(cur_x, h - border, cur_w, border, SUCCESS_GREEN);

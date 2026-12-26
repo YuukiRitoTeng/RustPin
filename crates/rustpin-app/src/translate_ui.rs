@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::floating_ui::{
     apply_cursor, apply_window_app_icon, blit_surface_with_texts, draw_modern_button,
-    draw_panel_card, mouse_point, track_mouse_leave, window_scale_factor, ButtonStyle,
+    draw_panel_card, mouse_point, safe_clamp, track_mouse_leave, window_scale_factor, ButtonStyle,
     ButtonVariant, CursorKind, WM_MOUSELEAVE,
 };
 use crate::render::Surface;
@@ -311,8 +311,16 @@ pub fn spawn_translate_window(
     let min_w = (820.0 * scale).round() as i32;
     let min_h = (480.0 * scale).round() as i32;
 
-    let want_w = (frame.width() as i32 + compare_w + pad * 2 + 24).clamp(min_w, max_w);
-    let want_h = (frame.height() as i32 + pad * 2 + footer_h + 44).clamp(min_h, max_h);
+    let want_w = safe_clamp(
+        frame.width() as i32 + compare_w + pad * 2 + 24,
+        min_w,
+        max_w,
+    );
+    let want_h = safe_clamp(
+        frame.height() as i32 + pad * 2 + footer_h + 44,
+        min_h,
+        max_h,
+    );
     let x = ((sx - want_w) / 2).max(16);
     let y = ((sy - want_h) / 2).max(16);
 

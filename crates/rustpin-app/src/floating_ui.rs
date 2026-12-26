@@ -93,6 +93,12 @@ pub(crate) fn supports_exclude_from_capture() -> bool {
     })
 }
 
+/// 安全区间夹紧：当调用方算出的下界大于上界（如高 DPI 下最小尺寸超过屏幕可用上限）时收敛到上界，
+/// 保证既不 panic，也不会把窗口撑大到超过可用上限。
+pub(crate) fn safe_clamp(value: i32, min: i32, max: i32) -> i32 {
+    value.clamp(min.min(max), max)
+}
+
 #[inline]
 const fn is_exclude_from_capture_supported(major: u32, build: u32) -> bool {
     major > 10 || (major == 10 && build >= 19041)
@@ -1545,5 +1551,18 @@ mod tests {
         assert!(is_exclude_from_capture_supported(10, 19045)); // Win10 22H2
         assert!(is_exclude_from_capture_supported(10, 22621)); // Win11
         assert!(is_exclude_from_capture_supported(11, 0));
+    }
+
+    #[test]
+    fn safe_clamp_never_panics_on_inverted_bounds() {
+        assert_eq!(safe_clamp(500, 100, 300), 300);
+        assert_eq!(safe_clamp(50, 100, 300), 100);
+        assert_eq!(safe_clamp(500, 128, 120), 120);
+        assert_eq!(safe_clamp(50, 128, 120), 120);
+        // A2 复现组合：scale=2 时 min_h=960 高于 max_h=629 不 panic 且不超上界
+        let min_h = (480.0_f32 * 2.0).round() as i32;
+        let max_h = (768.0_f32 * 0.82).round() as i32;
+        let h = safe_clamp(700, min_h, max_h);
+        assert!((0..=max_h).contains(&h));
     }
 }
