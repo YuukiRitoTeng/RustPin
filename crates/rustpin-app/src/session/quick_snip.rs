@@ -63,7 +63,6 @@ pub(super) struct SystemSnipState {
 pub struct SystemSnipLayout {
     pub rect: PhysicalRect,
     pub buttons: [(SystemSnipAction, PhysicalRect); 9],
-    pub selected: SystemSnipAction,
 }
 
 impl SystemSnipLayout {
@@ -175,7 +174,6 @@ impl CaptureSession {
 pub struct SystemSnipVisualLayout {
     pub rect: PhysicalRect,
     pub buttons: [(SystemSnipAction, PhysicalRect); 9],
-    pub selected: SystemSnipAction,
 }
 
 pub fn compute_system_snip_visual_layout(
@@ -213,7 +211,6 @@ pub fn compute_system_snip_visual_layout(
     SystemSnipVisualLayout {
         rect: PhysicalRect::new(bar_x, bar_y, bar_w.max(1) as u32, bar_h as u32),
         buttons,
-        selected: base.selected,
     }
 }
 

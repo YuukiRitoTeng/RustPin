@@ -57,7 +57,13 @@ impl<'a> Surface<'a> {
             return;
         }
         let patch = glass.patch(r, sigma_px.max(1.0).round() as u32);
-        self.blit_patch_rounded(r, radius, &patch, r.width as usize, r.height as usize, 0, 0);
+        self.blit_patch_rounded(
+            r,
+            radius,
+            &patch,
+            (r.width as usize, r.height as usize),
+            (0, 0),
+        );
     }
 
     /// 从已缓存的最大毛玻璃面板裁切一块圆角区域（裁切偏移越界时钳制，绝不触发重新模糊）。
@@ -97,11 +103,11 @@ impl<'a> Surface<'a> {
         r: PhysicalRect,
         radius: f32,
         patch: &[u8],
-        pw: usize,
-        ph: usize,
-        patch_x0: usize,
-        patch_y0: usize,
+        size: (usize, usize),
+        origin: (usize, usize),
     ) {
+        let (pw, ph) = size;
+        let (patch_x0, patch_y0) = origin;
         let corner = (radius.ceil() as i32)
             .min(r.width as i32 / 2)
             .min(r.height as i32 / 2);

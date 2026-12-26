@@ -227,13 +227,11 @@ impl SharedState {
     }
 
     fn ensure_anim_timer(&mut self, hwnd: HWND) {
-        if !self.anim_timer_running {
-            if unsafe { SetTimer(hwnd, TIMER_UI_ANIM, 8, None) } != 0 {
-                self.anim_timer_running = true;
-                if !self.time_period_active {
-                    unsafe { timeBeginPeriod(1) };
-                    self.time_period_active = true;
-                }
+        if !self.anim_timer_running && unsafe { SetTimer(hwnd, TIMER_UI_ANIM, 8, None) } != 0 {
+            self.anim_timer_running = true;
+            if !self.time_period_active {
+                unsafe { timeBeginPeriod(1) };
+                self.time_period_active = true;
             }
         }
     }

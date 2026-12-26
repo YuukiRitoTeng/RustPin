@@ -287,10 +287,8 @@ impl SnipAnimator {
             base.rect.contains(cursor)
         };
 
-        if self.lens_inside {
-            if (self.lens_x.target() - f64::from(cursor.x)).abs() > 1e-3 {
-                self.lens_x.retarget(f64::from(cursor.x), now);
-            }
+        if self.lens_inside && (self.lens_x.target() - f64::from(cursor.x)).abs() > 1e-3 {
+            self.lens_x.retarget(f64::from(cursor.x), now);
         }
 
         let sel_rect = base
@@ -309,9 +307,7 @@ impl SnipAnimator {
         let press_changed = pressed != self.last_pressed;
         self.last_pressed = pressed;
         if press_changed {
-            for p in &mut self.press_until {
-                *p = now + 0.25;
-            }
+            self.press_until.fill(now + 0.25);
         }
 
         let lx = self.lens_x.value(now);
