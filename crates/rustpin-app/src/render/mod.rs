@@ -14,8 +14,8 @@ mod overlays;
 mod surface;
 mod toolbar;
 
-pub(crate) use crate::icons::draw_toolbar_icon;
-use crate::motion::ToolbarMotionFrame;
+use crate::icons::draw_toolbar_icon_sized;
+use crate::motion::{SnipRenderFrame, LENS_MAX};
 pub(crate) use glass::GlassCache;
 use glass::{glass_sample_bounds, GlassSource};
 pub(crate) use overlays::compute_region_pill_local_rect;
@@ -32,8 +32,9 @@ use crate::floating_ui::{
     draw_toolbar_button_bg, draw_tooltip_card, measure_tooltip, toolbar_icon_color,
 };
 use crate::session::{
-    ArrowHit, CaptureSession, ColorFormat, DragMode, PolylineHit, PopupLayout, ShapeHit,
-    StylePopover, StyleWidget, SystemSnipAction, ToolbarAction, ToolbarMenu,
+    compute_system_snip_visual_layout, ArrowHit, CaptureSession, ColorFormat, DragMode,
+    PolylineHit, PopupLayout, ShapeHit, StylePopover, StyleWidget, SystemSnipAction,
+    SystemSnipVisualLayout, ToolbarAction, ToolbarMenu,
 };
 use crate::size_editor::{SizeEditorHit, SizeField};
 use crate::text::TextRun;
@@ -110,6 +111,7 @@ pub struct RenderOutput {
 pub struct RenderVisuals {
     pub glass: bool,
     pub motion: Option<ToolbarMotionFrame>,
+    pub snip: Option<SnipRenderFrame>,
 }
 
 fn active_motion_of(visuals: RenderVisuals) -> Option<ToolbarMotionFrame> {
@@ -168,6 +170,7 @@ enum LayerKey {
         selected: SystemSnipAction,
         hovered: Option<SystemSnipAction>,
         motion: Option<ToolbarMotionFrame>,
+        snip: Option<SnipRenderFrame>,
     },
     Toolbar {
         motion: Option<ToolbarMotionFrame>,
@@ -357,6 +360,7 @@ fn draw_toolbar_cluster(
     mb: PhysicalRect,
     scale: f32,
     motion: Option<ToolbarMotionFrame>,
+    snip: Option<SnipRenderFrame>,
     texts: &mut Vec<TextRun>,
 ) {
     let Some(m) = motion.filter(|m| !m.is_identity()) else {
@@ -365,7 +369,7 @@ fn draw_toolbar_cluster(
             draw_style_bar(surface, session, mb, scale, texts);
             draw_toolbar(surface, session, mb, scale, texts);
         }
-        draw_system_snip_toolbar(surface, session, mb, scale, texts);
+        draw_system_snip_toolbar(surface, session, mb, scale, snip, texts);
         return;
     };
     let Some(region) = toolbar_motion_union(session, mb, scale, m) else {
@@ -395,7 +399,7 @@ fn draw_toolbar_cluster(
         let shifted_mb = PhysicalRect::new(mb.x - m.dx, mb.y - m.dy, mb.width, mb.height);
         let mut ptexts = Vec::with_capacity(8);
         if session.system_snip_layout().is_some() {
-            draw_system_snip_toolbar(&mut ps, session, shifted_mb, scale, &mut ptexts);
+            draw_system_snip_toolbar(&mut ps, session, shifted_mb, scale, None, &mut ptexts);
         } else if session.selection.is_some() {
             draw_style_bar(&mut ps, session, shifted_mb, scale, &mut ptexts);
             draw_toolbar(&mut ps, session, shifted_mb, scale, &mut ptexts);
@@ -475,7 +479,15 @@ pub fn render_monitor(
     if session.selection.is_some() {
         draw_active_shape_handles(&mut surface, session, mb, scale, &mut texts);
     }
-    draw_toolbar_cluster(&mut surface, session, mb, scale, active_motion, &mut texts);
+    draw_toolbar_cluster(
+        &mut surface,
+        session,
+        mb,
+        scale,
+        active_motion,
+        visuals.snip,
+        &mut texts,
+    );
 
     if session.show_ruler {
         draw_pixel_ruler(&mut surface, session, mb, scale, &mut texts);
@@ -509,23 +521,60 @@ pub fn render_monitor(
     texts
 }
 
-/// 复用原工具栏的悬浮提示气泡布局，绘制与脏区收集共用坐标。
+fn max_snip_glass_local_rect(static_local: PhysicalRect) -> PhysicalRect {
+    let w = (static_local.width as f32 * 1.4).round() as i32;
+    let h = (static_local.height as f32 * LENS_MAX).round() as i32;
+    let center2 = static_local.x * 2 + static_local.width as i32;
+    PhysicalRect::new(
+        (center2 - w) / 2,
+        static_local.y,
+        w.max(1) as u32,
+        h.max(1) as u32,
+    )
+}
+
 fn system_snip_tooltip(
     session: &CaptureSession,
     mb: PhysicalRect,
     scale: f32,
 ) -> Option<(PhysicalRect, SystemSnipAction)> {
+    system_snip_tooltip_visual(session, mb, scale, None)
+}
+
+fn system_snip_tooltip_visual(
+    session: &CaptureSession,
+    mb: PhysicalRect,
+    scale: f32,
+    visual: Option<&SystemSnipVisualLayout>,
+) -> Option<(PhysicalRect, SystemSnipAction)> {
     let bar = session.system_snip_layout()?;
     bar.rect.intersect(&mb)?;
-    let (action, button) = bar
+    let idx = bar
         .buttons
-        .into_iter()
-        .find(|(_, rect)| rect.contains(session.cursor))?;
+        .iter()
+        .position(|(_, r)| r.contains(session.cursor))?;
+    let action = bar.buttons[idx].0;
     let (label, keys) = action.tooltip_parts();
     let (tip_w, tip_h, _, _) = measure_tooltip(label, keys, scale);
+    let gap = ToolbarTheme::for_scale(scale).tooltip_gap;
+    if let Some(vis) = visual {
+        let vb = vis.buttons[idx].1;
+        let tip_x = (vb.x - mb.x + vb.width as i32 / 2 - tip_w / 2)
+            .clamp(8, (mb.width as i32 - tip_w - 8).max(8));
+        let below_y = vb.bottom() - mb.y + gap;
+        let tip_y = if below_y + tip_h <= mb.height as i32 - 4 {
+            below_y
+        } else {
+            (vis.rect.y - mb.y - gap - tip_h).max(4)
+        };
+        return Some((
+            PhysicalRect::new(tip_x, tip_y, tip_w as u32, tip_h as u32),
+            action,
+        ));
+    }
+    let button = bar.buttons[idx].1;
     let tip_x = (button.x - mb.x + button.width as i32 / 2 - tip_w / 2)
         .clamp(8, (mb.width as i32 - tip_w - 8).max(8));
-    let gap = ToolbarTheme::for_scale(scale).tooltip_gap;
     let y = bar.rect.y - mb.y;
     let tip_y = if y - gap - tip_h >= 4 {
         y - gap - tip_h
@@ -538,11 +587,28 @@ fn system_snip_tooltip(
     ))
 }
 
+fn system_snip_visual_layout(
+    bar: &crate::session::SystemSnipLayout,
+    theme: &ToolbarTheme,
+    snip: Option<SnipRenderFrame>,
+) -> (SystemSnipVisualLayout, [f32; 9]) {
+    let scales: [f32; 9] = match snip {
+        Some(f) => std::array::from_fn(|i| f32::from(f.scales_milli[i]) / 1000.0),
+        None => [1.0; 9],
+    };
+    let dy = snip.map(|f| f.bar_dy).unwrap_or(0);
+    (
+        compute_system_snip_visual_layout(bar, theme, &scales, dy),
+        scales,
+    )
+}
+
 fn draw_system_snip_toolbar(
     surface: &mut Surface<'_>,
     session: &CaptureSession,
     mb: PhysicalRect,
     scale: f32,
+    snip: Option<SnipRenderFrame>,
     texts: &mut Vec<TextRun>,
 ) {
     let Some(bar) = session
@@ -555,9 +621,12 @@ fn draw_system_snip_toolbar(
     let local = |rect: PhysicalRect| {
         PhysicalRect::new(rect.x - mb.x, rect.y - mb.y, rect.width, rect.height)
     };
-    let rect = local(bar.rect);
+    let (vis, scales) = system_snip_visual_layout(&bar, &theme, snip);
+    let static_local = local(bar.rect);
+    let max_local = max_snip_glass_local_rect(static_local);
+    let rect = local(vis.rect);
     surface.draw_soft_shadow(rect, theme.bar_radius, (3.0 * scale).round() as i32);
-    surface.fill_panel_bg(rect, theme.bar_radius, 12.0 * scale, TOOLBAR_BG);
+    surface.fill_panel_bg_cropped(rect, max_local, theme.bar_radius, 12.0 * scale, TOOLBAR_BG);
     surface.stroke_rounded_rect(rect, theme.bar_radius, theme.border_width, TOOLBAR_BORDER);
     draw_toolbar_grip(
         surface,
@@ -565,22 +634,52 @@ fn draw_system_snip_toolbar(
         rect.y as f32 + rect.height as f32 * 0.5,
         scale,
     );
+
+    let sel_local = match snip {
+        Some(f) => PhysicalRect::new(
+            f.sel_x - mb.x,
+            rect.y + theme.pad_y,
+            f.sel_w.max(1) as u32,
+            theme.btn_size as u32,
+        ),
+        None => local(
+            bar.buttons
+                .iter()
+                .find(|(a, _)| *a == bar.selected)
+                .map(|(_, r)| *r)
+                .unwrap_or(bar.buttons[0].1),
+        ),
+    };
+    surface.fill_rounded_rect(sel_local, theme.btn_radius, TOOLBAR_ACTIVE);
+
     let hovered = bar.action_at(session.cursor);
-    for (action, rect) in bar.buttons {
-        let rect = local(rect);
-        let active = action == bar.selected;
-        draw_toolbar_button_bg(surface, rect, active, hovered == Some(action), false, theme);
-        let icon_scale = theme.icon_scale * (rect.width as f32 / theme.btn_size as f32).min(1.0);
-        draw_toolbar_icon(
+    for (i, (action, btn_rect)) in vis.buttons.into_iter().enumerate() {
+        let b_local = local(btn_rect);
+        draw_toolbar_button_bg(
+            surface,
+            b_local,
+            false,
+            hovered == Some(action),
+            false,
+            theme,
+        );
+        let alpha = snip.map(|f| f.alpha[i]).unwrap_or(255);
+        if alpha == 0 {
+            continue;
+        }
+        let mut color = toolbar_icon_color(action == bar.selected, false);
+        color.a = ((u32::from(color.a) * u32::from(alpha) + 127) / 255) as u8;
+        let box_px = 20.0 * theme.icon_scale * scales[i];
+        draw_toolbar_icon_sized(
             surface,
             action.icon_action(),
-            rect.x as f32 + rect.width as f32 * 0.5,
-            rect.y as f32 + rect.height as f32 * 0.5,
-            icon_scale,
-            toolbar_icon_color(active, false),
+            b_local.x as f32 + b_local.width as f32 * 0.5,
+            b_local.y as f32 + b_local.height as f32 * 0.5,
+            box_px,
+            color,
         );
     }
-    if let Some((tip_rect, action)) = system_snip_tooltip(session, mb, scale) {
+    if let Some((tip_rect, action)) = system_snip_tooltip_visual(session, mb, scale, Some(&vis)) {
         let (label, keys) = action.tooltip_parts();
         draw_tooltip_card(surface, tip_rect, label, keys, scale, true, texts);
     }
@@ -767,24 +866,25 @@ pub fn render_monitor_incremental(
     {
         curr_keys[LAYER_TOOLBAR] = LayerKey::SystemSnip {
             motion: active_motion,
+            snip: visuals.snip,
             rect: bar.rect,
             selected: bar.selected,
             hovered: bar.action_at(session.cursor),
         };
+        let theme = ToolbarTheme::for_scale(scale);
+        let (vis, _) = system_snip_visual_layout(&bar, &theme, visuals.snip);
+        let vis_local = PhysicalRect::new(
+            vis.rect.x - mb.x,
+            vis.rect.y - mb.y,
+            vis.rect.width,
+            vis.rect.height,
+        );
         push_clamped(
             &mut curr_rects[LAYER_TOOLBAR],
-            shadow_bounds(
-                PhysicalRect::new(
-                    bar.rect.x - mb.x,
-                    bar.rect.y - mb.y,
-                    bar.rect.width,
-                    bar.rect.height,
-                ),
-                (3.0 * scale).round() as i32,
-            ),
+            shadow_bounds(vis_local, (3.0 * scale).round() as i32),
             mon_local,
         );
-        if let Some((tip_rect, _)) = system_snip_tooltip(session, mb, scale) {
+        if let Some((tip_rect, _)) = system_snip_tooltip_visual(session, mb, scale, Some(&vis)) {
             push_clamped(
                 &mut curr_rects[LAYER_TOOLBAR],
                 shadow_bounds(tip_rect, (2.5 * scale).round() as i32),
@@ -1160,7 +1260,15 @@ pub fn render_monitor_incremental(
                     push_clamped(&mut dirty, u, mon_local);
                 }
             }
-            draw_toolbar_cluster(&mut surface, session, mb, scale, active_motion, &mut texts);
+            draw_toolbar_cluster(
+                &mut surface,
+                session,
+                mb,
+                scale,
+                active_motion,
+                visuals.snip,
+                &mut texts,
+            );
         }
     } else {
         if redraw[LAYER_STYLE_BAR] && session.selection.is_some() {
@@ -1170,7 +1278,7 @@ pub fn render_monitor_incremental(
             if session.selection.is_some() {
                 draw_toolbar(&mut surface, session, mb, scale, &mut texts);
             }
-            draw_system_snip_toolbar(&mut surface, session, mb, scale, &mut texts);
+            draw_system_snip_toolbar(&mut surface, session, mb, scale, visuals.snip, &mut texts);
         }
     }
     if redraw[LAYER_RULER] && session.show_ruler {
@@ -2203,5 +2311,88 @@ mod tests {
             &glass_cache,
         );
         assert_ne!(inc, no_glass, "glass enabled should change toolbar pixels");
+    }
+
+    #[test]
+    fn qb_lens_and_entrance_incremental_matches_full_render() {
+        let bounds = PhysicalRect::new(0, 0, 1280, 800);
+        let mut pixels = vec![0u8; 1280 * 800 * 4];
+        for y in 0..800usize {
+            for x in 0..1280usize {
+                let i = (y * 1280 + x) * 4;
+                pixels[i] = (x.wrapping_mul(3) % 251) as u8;
+                pixels[i + 1] = (y.wrapping_mul(7) % 239) as u8;
+                pixels[i + 2] = ((x + y) % 233) as u8;
+                pixels[i + 3] = 255;
+            }
+        }
+        let frame = CapturedFrame::new(bounds, pixels).unwrap();
+        let monitor = MonitorInfo {
+            id: 0,
+            name: "QB".into(),
+            bounds,
+            dpi: 120,
+            is_primary: true,
+        };
+        let mut session = CaptureSession::new(
+            frame,
+            vec![monitor.clone()],
+            Vec::new(),
+            PhysicalPoint::new(420, 36),
+        );
+        session.begin_system_snip();
+        let bar = session.system_snip_layout().unwrap();
+        let theme = ToolbarTheme::for_scale(120.0 / 96.0);
+        let base = crate::motion::SnipAnimator::new(true, &bar, &theme, session.cursor);
+        let mut animator = base;
+        let cache = MonitorCache::build(&session.snapshot, &monitor);
+        let glass_cache = GlassCache::default();
+        let mut inc = vec![0u8; 1280 * 800 * 4];
+        let mut full = vec![0u8; 1280 * 800 * 4];
+        let mut state = MonitorRenderState::default();
+
+        let ts = [0.03f64, 0.11, 0.35, 0.55];
+        for (idx, t) in ts.into_iter().enumerate() {
+            let cursor = PhysicalPoint::new(bar.buttons[3].1.x + 10, bar.rect.y + 10);
+            let (frame, _) = animator.sample_at(t, &bar, &theme, cursor, None);
+            let visuals = RenderVisuals {
+                glass: true,
+                motion: None,
+                snip: Some(frame),
+            };
+            let prev = inc.clone();
+            let out = render_monitor_incremental(
+                &session,
+                &monitor,
+                &cache,
+                &mut inc,
+                &mut state,
+                visuals,
+                &glass_cache,
+            );
+            let _ = render_monitor(&session, &monitor, &cache, &mut full, visuals, &glass_cache);
+            assert_eq!(inc, full, "qb pixel mismatch at step {idx}");
+            let mut checked_changes = 0usize;
+            for y in 0..240i32 {
+                for x in 0..1280i32 {
+                    let o = (y as usize * 1280 + x as usize) * 4;
+                    if inc[o..o + 4] != prev[o..o + 4] {
+                        checked_changes += 1;
+                        assert!(
+                            out.dirty_rects
+                                .iter()
+                                .any(|r| r.contains(PhysicalPoint::new(x, y))),
+                            "step {idx}: changed pixel ({x},{y}) outside dirty_rects"
+                        );
+                    }
+                }
+            }
+            if idx > 0 {
+                assert!(
+                    checked_changes > 100,
+                    "expected visible qb changes at step {idx}"
+                );
+            }
+        }
     }
 }

@@ -26,6 +26,11 @@ impl Spring {
     pub const POP: Spring = POP;
     pub const SNAPPY: Spring = SNAPPY;
     pub const GENTLE: Spring = GENTLE;
+    pub const FOLLOW: Spring = FOLLOW;
+    pub const JELLY: Spring = JELLY;
+    pub const DROP: Spring = DROP;
+    pub const PRESS: Spring = PRESS;
+    pub const LAND: Spring = LAND;
 
     /// 从起点 `(x0, v0)` 向 `target` 运动 `t` 秒后的 `(位置, 速度)` 解析解。
     pub fn sample(&self, x0: f64, v0: f64, target: f64, t: f64) -> (f64, f64) {
@@ -117,6 +122,15 @@ impl Animated {
         self.start_time = now;
     }
 
+    pub fn retarget_with(&mut self, new_target: f64, now: f64, spring: Spring) {
+        let (x, v) = self.sample(now);
+        self.spring = spring;
+        self.x0 = x;
+        self.v0 = v;
+        self.target = new_target;
+        self.start_time = now;
+    }
+
     pub fn settled(&self, now: f64) -> bool {
         self.settled_with(now, 0.001, 0.01)
     }
@@ -180,6 +194,29 @@ mod tests {
                 let (x, v) = s.sample(-20.0, 300.0, 80.0, t);
                 assert!(x.is_finite() && v.is_finite(), "zeta={zeta} t={t}");
             }
+        }
+    }
+
+    #[test]
+    fn jelly_and_follow_overshoot_profiles() {
+        let peak = |sp: Spring| {
+            (1..2000)
+                .map(|i| sp.sample(0.0, 0.0, 1.0, i as f64 * 0.0005).0)
+                .fold(0.0f64, f64::max)
+                - 1.0
+        };
+        let jelly = peak(JELLY);
+        let follow = peak(FOLLOW);
+        assert!((0.15..=0.30).contains(&jelly), "jelly overshoot {jelly:.4}");
+        assert!(follow < 0.08, "follow overshoot {follow:.4}");
+        let all = [POP, SNAPPY, GENTLE, FOLLOW, JELLY, DROP, PRESS, LAND];
+        for sp in all {
+            let mut a = Animated::new(0.0, 100.0, sp, 0.0);
+            assert!(
+                a.settled_with(1.2, 0.01, 0.05),
+                "{sp:?} not settled by 1.2s: {:?}",
+                a.sample(1.2)
+            );
         }
     }
 }

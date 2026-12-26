@@ -129,3 +129,247 @@ impl ToolbarAnimator {
         (visible, true)
     }
 }
+
+use rustpin_core::PhysicalPoint;
+use rustpin_motion::{DROP, FOLLOW, JELLY, PRESS};
+
+use crate::session::SystemSnipLayout;
+use crate::theme::ToolbarTheme;
+
+pub(crate) const LENS_MAX: f32 = 1.55;
+pub(crate) const LENS_SIGMA: f32 = 1.1;
+pub(crate) const LENS_HYSTERESIS_DP: f32 = 24.0;
+pub(crate) const PRESS_SCALE_MUL: f64 = 0.86;
+pub(crate) const WAVE_DELAY_PER_INDEX_S: f64 = 0.018;
+pub(crate) const WAVE_START_SCALE: f64 = 0.4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SnipRenderFrame {
+    pub scales_milli: [u16; 9],
+    pub alpha: [u8; 9],
+    pub bar_dy: i32,
+    pub sel_x: i32,
+    pub sel_w: i32,
+}
+
+pub(crate) struct SnipAnimator {
+    enabled: bool,
+    start: Instant,
+    drop_top: Animated,
+    lens_x: Animated,
+    scales: [Animated; 9],
+    sel_x: Animated,
+    sel_w: Animated,
+    delays: [f64; 9],
+    press_until: [f64; 9],
+    lens_inside: bool,
+    last_pressed: Option<crate::session::SystemSnipAction>,
+}
+
+impl SnipAnimator {
+    pub fn new(
+        enabled: bool,
+        base: &SystemSnipLayout,
+        theme: &ToolbarTheme,
+        cursor: PhysicalPoint,
+    ) -> Self {
+        let cursor_idx = base
+            .buttons
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let ca = (a.1.x as f64 + a.1.width as f64 * 0.5 - f64::from(cursor.x)).abs();
+                let cb = (b.1.x as f64 + b.1.width as f64 * 0.5 - f64::from(cursor.x)).abs();
+                ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let delays =
+            std::array::from_fn(|i| WAVE_DELAY_PER_INDEX_S * (i as f64 - cursor_idx as f64).abs());
+        let scales =
+            std::array::from_fn(|i| Animated::new(WAVE_START_SCALE, 1.0, JELLY, delays[i]));
+        let sel_rect = base
+            .buttons
+            .iter()
+            .find(|(a, _)| *a == base.selected)
+            .map(|(_, r)| *r)
+            .unwrap_or(base.buttons[0].1);
+        Self {
+            enabled,
+            start: Instant::now(),
+            drop_top: Animated::new(
+                -f64::from(theme.bar_h + theme.margin),
+                f64::from(theme.margin),
+                DROP,
+                0.0,
+            ),
+            lens_x: Animated::new(f64::from(cursor.x), f64::from(cursor.x), FOLLOW, 0.0),
+            scales,
+            sel_x: Animated::new(f64::from(sel_rect.x), f64::from(sel_rect.x), FOLLOW, 0.0),
+            sel_w: Animated::new(
+                f64::from(sel_rect.width),
+                f64::from(sel_rect.width),
+                FOLLOW,
+                0.0,
+            ),
+            delays,
+            press_until: [0.0; 9],
+            lens_inside: base.rect.contains(cursor),
+            last_pressed: None,
+        }
+    }
+
+    pub fn sample_live(
+        &mut self,
+        base: &SystemSnipLayout,
+        theme: &ToolbarTheme,
+        cursor: PhysicalPoint,
+        pressed: Option<crate::session::SystemSnipAction>,
+    ) -> (SnipRenderFrame, bool) {
+        let now = self.start.elapsed().as_secs_f64();
+        self.sample_at(now, base, theme, cursor, pressed)
+    }
+
+    pub fn sample_at(
+        &mut self,
+        now: f64,
+        base: &SystemSnipLayout,
+        theme: &ToolbarTheme,
+        cursor: PhysicalPoint,
+        pressed: Option<crate::session::SystemSnipAction>,
+    ) -> (SnipRenderFrame, bool) {
+        let bar_y_local = f64::from(theme.margin);
+        if !self.enabled {
+            let mut scales_milli = [1000u16; 9];
+            for (i, (a, r)) in base.buttons.iter().enumerate() {
+                let inside = base.rect.contains(cursor);
+                let s = if inside {
+                    let cx = f64::from(r.x) + f64::from(r.width) * 0.5;
+                    let d = (f64::from(cursor.x) - cx) / f64::from(r.width).max(1.0);
+                    let mut target = 1.0
+                        + f64::from(LENS_MAX - 1.0)
+                            * (-(d / f64::from(LENS_SIGMA)).powi(2) * 0.5).exp();
+                    if pressed == Some(*a) {
+                        target *= PRESS_SCALE_MUL;
+                    }
+                    target
+                } else {
+                    1.0
+                };
+                scales_milli[i] = (s * 1000.0).round() as u16;
+            }
+            let sel_rect = base
+                .buttons
+                .iter()
+                .find(|(a, _)| *a == base.selected)
+                .map(|(_, r)| *r)
+                .unwrap_or(base.buttons[0].1);
+            return (
+                SnipRenderFrame {
+                    scales_milli,
+                    alpha: [255; 9],
+                    bar_dy: 0,
+                    sel_x: sel_rect.x,
+                    sel_w: sel_rect.width as i32,
+                },
+                false,
+            );
+        }
+
+        // 滞回：在栏内时外扩 24dp 才判定离开；在栏外需回到静止栏内才进入透镜。
+        let hyst = (f64::from(LENS_HYSTERESIS_DP) * f64::from(theme.scale)).round() as i32;
+        self.lens_inside = if self.lens_inside {
+            cursor.x >= base.rect.x - hyst
+                && cursor.x <= base.rect.right() + hyst
+                && cursor.y >= base.rect.y - hyst
+                && cursor.y <= base.rect.bottom() + hyst
+        } else {
+            base.rect.contains(cursor)
+        };
+
+        if self.lens_inside {
+            if (self.lens_x.target() - f64::from(cursor.x)).abs() > 1e-3 {
+                self.lens_x.retarget(f64::from(cursor.x), now);
+            }
+        }
+
+        let sel_rect = base
+            .buttons
+            .iter()
+            .find(|(a, _)| *a == base.selected)
+            .map(|(_, r)| *r)
+            .unwrap_or(base.buttons[0].1);
+        if (self.sel_x.target() - f64::from(sel_rect.x)).abs() > 1e-3 {
+            self.sel_x.retarget(f64::from(sel_rect.x), now);
+        }
+        if (self.sel_w.target() - f64::from(sel_rect.width)).abs() > 1e-3 {
+            self.sel_w.retarget(f64::from(sel_rect.width), now);
+        }
+
+        let press_changed = pressed != self.last_pressed;
+        self.last_pressed = pressed;
+        if press_changed {
+            for p in &mut self.press_until {
+                *p = now + 0.25;
+            }
+        }
+
+        let lx = self.lens_x.value(now);
+        let mut alpha = [255u8; 9];
+        let mut running = false;
+        let mut scales_milli = [1000u16; 9];
+        for i in 0..9 {
+            let r = base.buttons[i].1;
+            let cx = f64::from(r.x) + f64::from(r.width) * 0.5;
+            let mut target = 1.0;
+            if self.lens_inside {
+                let d = (lx - cx) / f64::from(r.width).max(1.0);
+                target = 1.0
+                    + f64::from(LENS_MAX - 1.0)
+                        * (-(d / f64::from(LENS_SIGMA)).powi(2) * 0.5).exp();
+            }
+            if pressed == Some(base.buttons[i].0) {
+                target *= PRESS_SCALE_MUL;
+            }
+            if (self.scales[i].target() - target).abs() > 1e-4 {
+                let spring = if now < self.press_until[i] {
+                    PRESS
+                } else {
+                    JELLY
+                };
+                self.scales[i].retarget_with(target, now, spring);
+            }
+            let s = self.scales[i].value(now).clamp(0.1, 2.5);
+            scales_milli[i] = (s * 1000.0).round() as u16;
+            if !self.scales[i].settled_with(now, 0.0005, 0.01) {
+                running = true;
+            }
+            let local_t = (now - self.delays[i]).max(0.0);
+            alpha[i] =
+                (JELLY.sample(0.0, 0.0, 1.0, local_t).0.clamp(0.0, 1.0) * 255.0).round() as u8;
+            if local_t < 0.6 {
+                running = true;
+            }
+        }
+
+        let drop_top = self.drop_top.value(now);
+        if !self.drop_top.settled_with(now, 0.05, 1.0)
+            || !self.sel_x.settled_with(now, 0.25, 2.0)
+            || !self.sel_w.settled_with(now, 0.25, 2.0)
+            || !self.lens_x.settled_with(now, 0.05, 0.5)
+        {
+            running = true;
+        }
+
+        (
+            SnipRenderFrame {
+                scales_milli,
+                alpha,
+                bar_dy: (drop_top - bar_y_local).round() as i32,
+                sel_x: self.sel_x.value(now).round() as i32,
+                sel_w: self.sel_w.value(now).round().max(1.0) as i32,
+            },
+            running,
+        )
+    }
+}

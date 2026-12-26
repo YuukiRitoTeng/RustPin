@@ -56,9 +56,52 @@ impl<'a> Surface<'a> {
         if r.width == 0 || r.height == 0 {
             return;
         }
-        let sigma_px = sigma_px.max(1.0);
-        let patch = glass.patch(r, sigma_px.round() as u32);
-        let pw = r.width as usize;
+        let patch = glass.patch(r, sigma_px.max(1.0).round() as u32);
+        self.blit_patch_rounded(r, radius, &patch, r.width as usize, r.height as usize, 0, 0);
+    }
+
+    /// 从已缓存的最大毛玻璃面板裁切一块圆角区域（裁切偏移越界时钳制，绝不触发重新模糊）。
+    pub(crate) fn fill_panel_bg_cropped(
+        &mut self,
+        r: PhysicalRect,
+        max_local_rect: PhysicalRect,
+        radius: f32,
+        sigma_px: f32,
+        fallback: Rgba,
+    ) {
+        let Some(glass) = self.glass else {
+            self.fill_rounded_rect(r, radius, fallback);
+            return;
+        };
+        if r.width == 0 || r.height == 0 {
+            return;
+        }
+        let pw = max_local_rect.width as usize;
+        let ph = max_local_rect.height as usize;
+        let patch = glass.patch(max_local_rect, sigma_px.max(1.0).round() as u32);
+        let ox = (r.x - max_local_rect.x).max(0) as usize;
+        let oy = (r.y - max_local_rect.y).max(0) as usize;
+        self.blit_patch_rounded(
+            r,
+            radius,
+            &patch,
+            pw,
+            ph,
+            ox.min(pw.saturating_sub(1)),
+            oy.min(ph.saturating_sub(1)),
+        );
+    }
+
+    fn blit_patch_rounded(
+        &mut self,
+        r: PhysicalRect,
+        radius: f32,
+        patch: &[u8],
+        pw: usize,
+        ph: usize,
+        patch_x0: usize,
+        patch_y0: usize,
+    ) {
         let corner = (radius.ceil() as i32)
             .min(r.width as i32 / 2)
             .min(r.height as i32 / 2);
@@ -73,9 +116,9 @@ impl<'a> Surface<'a> {
         for py in y0..y1 {
             let dy = (py as f32 + 0.5 - cy).abs() - hy;
             for px in x0..x1 {
-                let local_x = (px - r.x) as usize;
-                let local_y = (py - r.y) as usize;
-                let i = (local_y * pw + local_x) * 4;
+                let lx = (patch_x0 + (px - r.x).max(0) as usize).min(pw.saturating_sub(1));
+                let ly = (patch_y0 + (py - r.y).max(0) as usize).min(ph.saturating_sub(1));
+                let i = (ly * pw + lx) * 4;
                 let in_corner_x = px < r.x + corner || px >= r.right() - corner;
                 let in_corner_y = py < r.y + corner || py >= r.bottom() - corner;
                 if !in_corner_x || !in_corner_y || corner <= 0 {
