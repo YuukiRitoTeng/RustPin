@@ -171,6 +171,27 @@ pub(crate) fn draw_toolbar_divider(surface: &mut Surface<'_>, x: i32, bar_h: i32
 
 /// 使用 DirectWrite 精确测量白底圆角按键提示气泡的物理像素尺寸。
 pub(crate) fn measure_tooltip(label: &str, keys: &[&str], scale: f32) -> (i32, i32, i32, [i32; 3]) {
+    type TipKey = (String, String, u32);
+    type TipVal = (i32, i32, i32, [i32; 3]);
+    thread_local! {
+        static TIP_MEASURE_CACHE: RefCell<HashMap<TipKey, TipVal>> = RefCell::new(HashMap::new());
+    }
+    let key = (label.to_owned(), keys.join("\u{1}"), scale.to_bits());
+    if let Some(hit) = TIP_MEASURE_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return hit;
+    }
+    let val = measure_tooltip_uncached(label, keys, scale);
+    TIP_MEASURE_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 128 {
+            map.clear();
+        }
+        map.insert(key, val);
+    });
+    val
+}
+
+fn measure_tooltip_uncached(label: &str, keys: &[&str], scale: f32) -> (i32, i32, i32, [i32; 3]) {
     let t = ToolbarTheme::for_scale(scale);
     let pad_x = t.tooltip_pad_x;
     let gap = (5.0 * t.scale).round() as i32;
