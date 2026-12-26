@@ -24,14 +24,6 @@
 
 ---
 
-<div align="center">
-
-<img src="docs/media/demo.gif" alt="RustPin 截图、标注与贴图演示" width="900" />
-
-<sub>截图、标注、贴图、OCR、长截图与录屏，一套工具完成。</sub>
-
-</div>
-
 ## 💎 亮点
 
 | | |
@@ -124,9 +116,7 @@
 - **如何退出 RustPin？**<br>
   右键托盘图标并选择 **退出**。直接关闭截图框或贴图窗口只会结束当前操作，不会退出后台程序。
 
-还有其他问题？欢迎加入 **RustPin 问题反馈群**，交流使用心得、反馈问题或提出建议：
-
-- 微信群：请扫描 [腾讯文档 - RustPin 问题反馈群](https://docs.qq.com/doc/DSmdNaGpNaGxtaHJR) 中的二维码加入。
+问题和建议请提交到 [GitHub Issues](https://github.com/YuukiRitoTeng/RustPin/issues)。
 
 ## 🔨 构建
 
@@ -150,9 +140,7 @@ cargo build --release
 
 ## 📄 许可证
 
-[MIT License](https://opensource.org/licenses/MIT)（`Cargo.toml` 中声明 `license = "MIT"`，仓库暂未附带独立的 `LICENSE` 文件）。
-
-欢迎提交 Issue 与 Pull Request，参与贡献前请先阅读 [贡献指南（CONTRIBUTING.md）](CONTRIBUTING.md)。
+[MIT](https://opensource.org/licenses/MIT)
 
 <div align="center">
 <br>
