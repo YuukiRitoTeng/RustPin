@@ -280,6 +280,8 @@ pub(super) enum ControlId {
     CheckStartupNotification,
     CheckAutoSave,
     CheckShowGuide,
+    CheckUiAnimation,
+    CheckGlassEffect,
     CheckPinTopmost,
     CheckTextOutline,
     CheckOcrFallback,
@@ -1462,6 +1464,16 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.open_dropdown = None;
                             st.config.show_shortcut_guide = !st.config.show_shortcut_guide;
                             persist_config(st, "设置已自动保存", false);
+                        }
+                        Some((ControlId::CheckUiAnimation, _)) => {
+                            st.open_dropdown = None;
+                            st.config.ui_animation = !st.config.ui_animation;
+                            persist_config(st, "界面动画设置已保存", false);
+                        }
+                        Some((ControlId::CheckGlassEffect, _)) => {
+                            st.open_dropdown = None;
+                            st.config.glass_effect = !st.config.glass_effect;
+                            persist_config(st, "毛玻璃效果设置已保存", false);
                         }
                         Some((ControlId::CheckPinTopmost, _)) => {
                             st.open_dropdown = None;

@@ -3,11 +3,13 @@
 //! 提供矩形、圆角矩形（四角局部 SDF + 平直段整行填充）、空心圆角描边（跳过内部像素）、
 //! 3 层轻量柔和投影、抗锯齿圆/圆环/彩虹描边以及胶囊线段等基础渲染能力。
 
+use super::glass::GlassSource;
 use rustpin_core::{PhysicalRect, Rgba};
 pub(crate) struct Surface<'a> {
     pub(super) width: usize,
     pub(super) height: usize,
     pub(super) bgra: &'a mut [u8],
+    pub(crate) glass: Option<GlassSource<'a>>,
 }
 
 impl<'a> Surface<'a> {
@@ -16,6 +18,7 @@ impl<'a> Surface<'a> {
             width,
             height,
             bgra,
+            glass: None,
         }
     }
 
@@ -32,6 +35,70 @@ impl<'a> Surface<'a> {
     #[inline]
     pub(crate) fn pixels_mut(&mut self) -> &mut [u8] {
         self.bgra
+    }
+
+    pub(crate) fn glass_enabled(&self) -> bool {
+        self.glass.is_some()
+    }
+
+    /// 毛玻璃开启时铺圆角模糊底板，否则回退到原实色/半透明底色。
+    pub(crate) fn fill_panel_bg(
+        &mut self,
+        r: PhysicalRect,
+        radius: f32,
+        sigma_px: f32,
+        fallback: Rgba,
+    ) {
+        let Some(glass) = self.glass else {
+            self.fill_rounded_rect(r, radius, fallback);
+            return;
+        };
+        if r.width == 0 || r.height == 0 {
+            return;
+        }
+        let sigma_px = sigma_px.max(1.0);
+        let patch = glass.patch(r, sigma_px.round() as u32);
+        let pw = r.width as usize;
+        let corner = (radius.ceil() as i32)
+            .min(r.width as i32 / 2)
+            .min(r.height as i32 / 2);
+        let cx = r.x as f32 + r.width as f32 * 0.5;
+        let cy = r.y as f32 + r.height as f32 * 0.5;
+        let hx = r.width as f32 * 0.5 - radius;
+        let hy = r.height as f32 * 0.5 - radius;
+        let x0 = r.x.max(0);
+        let x1 = r.right().min(self.width as i32);
+        let y0 = r.y.max(0);
+        let y1 = r.bottom().min(self.height as i32);
+        for py in y0..y1 {
+            let dy = (py as f32 + 0.5 - cy).abs() - hy;
+            for px in x0..x1 {
+                let local_x = (px - r.x) as usize;
+                let local_y = (py - r.y) as usize;
+                let i = (local_y * pw + local_x) * 4;
+                let in_corner_x = px < r.x + corner || px >= r.right() - corner;
+                let in_corner_y = py < r.y + corner || py >= r.bottom() - corner;
+                if !in_corner_x || !in_corner_y || corner <= 0 {
+                    self.blend_pixel(
+                        px,
+                        py,
+                        Rgba::new(patch[i], patch[i + 1], patch[i + 2], 255),
+                        1.0,
+                    );
+                    continue;
+                }
+                let dx = (px as f32 + 0.5 - cx).abs() - hx;
+                let cov = (0.5 - sd_rounded_box(dx, dy, radius)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(
+                        px,
+                        py,
+                        Rgba::new(patch[i], patch[i + 1], patch[i + 2], 255),
+                        cov,
+                    );
+                }
+            }
+        }
     }
 
     #[inline]

@@ -84,7 +84,7 @@ pub(super) fn draw_color_picker(
 
     // 1. 主窗口投影、白底与浅灰标题栏
     surface.draw_soft_shadow(panel, radius, (4.0 * s).round() as i32);
-    surface.fill_rounded_rect(panel, radius, WHITE);
+    surface.fill_panel_bg(panel, radius, 12.0 * s, WHITE);
     draw_top_rounded_header(surface, header, radius, PANEL_CANVAS_BG);
     surface.stroke_rounded_rect(panel, radius, 1.0, TOOLBAR_BORDER);
 

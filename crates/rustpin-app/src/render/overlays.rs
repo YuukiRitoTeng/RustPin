@@ -244,13 +244,16 @@ pub(super) fn draw_region_frame(
         if let Some(pill_rect) = compute_region_pill_local_rect(sel, mb, scale, label) {
             let radius = 6.0 * scale;
             surface.draw_soft_shadow(pill_rect, radius, (2.0 * scale).round() as i32);
-            surface.fill_rounded_rect(pill_rect, radius, GLASS_BG);
+            let frosted = surface.glass_enabled();
+            surface.fill_panel_bg(pill_rect, radius, 10.0 * scale, GLASS_BG);
             surface.stroke_rounded_rect(
                 pill_rect,
                 radius,
                 if badge_highlighted { 1.5 } else { 1.0 },
                 if badge_highlighted {
                     ACCENT
+                } else if frosted {
+                    crate::theme::TOOLBAR_BORDER
                 } else {
                     GLASS_BORDER
                 },
@@ -264,7 +267,11 @@ pub(super) fn draw_region_frame(
                 text: label.to_owned(),
                 style: TextStyle::UiSemibold,
                 align: TextAlign::Center,
-                color: TEXT_PRIMARY,
+                color: if frosted {
+                    crate::theme::TOOLBAR_ICON
+                } else {
+                    TEXT_PRIMARY
+                },
             });
         }
     }

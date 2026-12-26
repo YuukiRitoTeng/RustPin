@@ -11,6 +11,7 @@ mod icons;
 mod image_editor;
 mod logging;
 mod memory;
+mod motion;
 mod overlay;
 mod pin;
 mod record_result;
@@ -312,6 +313,7 @@ impl AppController {
             &next.pin_double_click,
             next.pin_default_topmost,
         );
+        motion::set_ui_animation_enabled(next.ui_animation);
         self.config = next;
         if update_source_changed {
             self.config.update_etag.clear();
@@ -451,6 +453,8 @@ impl AppController {
                 initial_selection: None,
                 annotation_prefs: self.config.annotation.clone(),
                 pin_viewport: None,
+                ui_animation: self.config.ui_animation,
+                glass_effect: self.config.glass_effect,
             },
         ) {
             Ok(overlay) => {
@@ -519,6 +523,8 @@ impl AppController {
                 initial_selection,
                 annotation_prefs: self.config.annotation.clone(),
                 pin_viewport,
+                ui_animation: self.config.ui_animation,
+                glass_effect: self.config.glass_effect,
             },
         ) {
             Ok(overlay) => {
@@ -732,6 +738,7 @@ fn run_app() -> Result<(), PlatformError> {
         &config.pin_double_click,
         config.pin_default_topmost,
     );
+    motion::set_ui_animation_enabled(config.ui_animation);
     let capture_hotkey = HotKeyRegistration::register_capture(hwnd, &config.hotkey_capture)
         .ok()
         .flatten();

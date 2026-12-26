@@ -122,8 +122,12 @@ pub(crate) fn draw_toolbar_shell(
     t: ToolbarTheme,
 ) {
     let full = PhysicalRect::new(0, 0, width as u32, height as u32);
-    surface.fill_rect(0, 0, width, height, WHITE);
-    surface.fill_rounded_rect(full, t.bar_radius, TOOLBAR_BG);
+    if surface.glass_enabled() {
+        surface.fill_panel_bg(full, t.bar_radius, 12.0 * t.scale, TOOLBAR_BG);
+    } else {
+        surface.fill_rect(0, 0, width, height, WHITE);
+        surface.fill_rounded_rect(full, t.bar_radius, TOOLBAR_BG);
+    }
     surface.stroke_rounded_rect(full, t.bar_radius, t.border_width, TOOLBAR_BORDER);
 
     let grip_cx = grip_rect.x as f32 + grip_rect.width as f32 * 0.5;
@@ -207,7 +211,7 @@ pub(crate) fn draw_tooltip_card(
     if with_shadow {
         surface.draw_soft_shadow(tip_rect, tip_radius, (2.5 * t.scale).round() as i32);
     }
-    surface.fill_rounded_rect(tip_rect, tip_radius, TOOLBAR_BG);
+    surface.fill_panel_bg(tip_rect, tip_radius, 12.0 * scale, TOOLBAR_BG);
     surface.stroke_rounded_rect(tip_rect, tip_radius, t.border_width, TOOLBAR_BORDER);
 
     let mut cx = tip_rect.x + pad_x;

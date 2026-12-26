@@ -30,20 +30,24 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
-    PostMessageW, RegisterClassW, SetCursor, SetCursorPos, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, CS_DBLCLKS, GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_HIDE, SW_SHOW, WM_CHAR, WM_ERASEBKGND,
-    WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassW, SetCursor, SetCursorPos, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, ShowWindow, CS_DBLCLKS, GWLP_USERDATA, IDC_ARROW, IDC_CROSS,
+    IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_HIDE,
+    SW_SHOW, WM_CHAR, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_USER,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::canvas::ToolKind;
 use crate::color_picker::PickerHit;
 use crate::config::AnnotationPrefs;
 
-use crate::render::{render_monitor_incremental, MonitorCache, MonitorRenderState};
+use crate::motion::{ToolbarAnimator, ToolbarMotionFrame};
+use crate::render::{
+    render_monitor_incremental, GlassCache, MonitorCache, MonitorRenderState, RenderVisuals,
+};
 use crate::session::{
     ArrowHit, CaptureOutcome, CaptureSession, DragMode, HitTarget, PolylineHit, ResizeHandle,
     ShapeHit, SizeEditorClickResult, StyleAction, StylePopover, StyleWidget, SystemSnipAction,
@@ -56,6 +60,7 @@ pub const WM_CAPTURE_DONE: u32 = WM_USER + 201;
 const WM_SNAP_READY: u32 = WM_USER + 202;
 const WM_QR_READY: u32 = WM_USER + 207;
 const HOTKEY_ESC_OVERLAY: i32 = 0x5100;
+const TIMER_UI_ANIM: usize = 77;
 
 const OVERLAY_CLASS: PCWSTR = w!("RustPin.OverlayWindow");
 static REGISTER_CLASS: Once = Once::new();
@@ -135,6 +140,9 @@ struct SharedState {
     pending_elements: Arc<Mutex<Option<Vec<Vec<PhysicalRect>>>>>,
     qr_epoch: u64,
     pending_qr: PendingQrResult,
+    animator: ToolbarAnimator,
+    glass_effect: bool,
+    anim_timer_running: bool,
 }
 
 pub struct PinViewport {
@@ -204,6 +212,79 @@ impl SharedState {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 self.self_invalidated[i] = true;
+            }
+        }
+    }
+
+    fn bar_origin(&self) -> Option<(i32, i32)> {
+        bar_origin_of(&self.session)
+    }
+
+    fn current_visuals(&mut self) -> (RenderVisuals, bool) {
+        let origin = self.bar_origin();
+        let (motion, running) = self.animator.sample(origin);
+        (
+            RenderVisuals {
+                glass: self.glass_effect,
+                motion,
+            },
+            running,
+        )
+    }
+
+    /// 动画 tick 只标记工具栏簇（旧位置与新位置并集）为待重绘，不触发整屏 BitBlt。
+    fn invalidate_anim_frame(&mut self, motion: Option<ToolbarMotionFrame>) {
+        self.render_epoch = self.render_epoch.wrapping_add(1);
+        let (dx, dy) = motion.map(|m| (m.dx, m.dy)).unwrap_or((0, 0));
+        for (i, &win_hwnd) in self.windows.iter().enumerate() {
+            let mb = self.session.monitors[i].bounds;
+            let mon_local = PhysicalRect::new(0, 0, mb.width, mb.height);
+            let mut base: Vec<PhysicalRect> = Vec::new();
+            let mut push_bar = |r: PhysicalRect| {
+                if let Some(inter) = r.intersect(&mb) {
+                    let local = PhysicalRect::new(
+                        inter.x - mb.x,
+                        inter.y - mb.y,
+                        inter.width,
+                        inter.height,
+                    );
+                    base.push(PhysicalRect::new(
+                        local.x - 56,
+                        local.y - 56,
+                        local.width + 112,
+                        local.height + 112,
+                    ));
+                }
+            };
+            if let Some(bar) = self.session.system_snip_layout() {
+                push_bar(bar.rect);
+            } else if let Some(l) = self.session.toolbar_layout() {
+                push_bar(l.bar_rect);
+            }
+            if let Some(l) = self.session.style_bar_layout() {
+                push_bar(l.bar_rect);
+            }
+            let mut union: Option<PhysicalRect> = None;
+            for r in base {
+                for cand in [r, PhysicalRect::new(r.x + dx, r.y + dy, r.width, r.height)] {
+                    if let Some(c) = cand.intersect(&mon_local) {
+                        union = Some(match union {
+                            Some(u) => u.union(&c),
+                            None => c,
+                        });
+                    }
+                }
+            }
+            if let Some(u) = union {
+                let rc = RECT {
+                    left: u.x,
+                    top: u.y,
+                    right: u.right(),
+                    bottom: u.bottom(),
+                };
+                unsafe {
+                    let _ = InvalidateRect(win_hwnd, Some(&rc), false);
+                }
             }
         }
     }
@@ -303,6 +384,7 @@ struct WindowCtx {
     last_monitor_bounds: PhysicalRect,
     last_rendered_epoch: u64,
     presented_once: bool,
+    glass_cache: GlassCache,
 }
 
 struct OverlayInner {
@@ -320,6 +402,7 @@ impl OverlayInner {
         let hwnds = std::mem::take(&mut self.shared.borrow_mut().windows);
         for hwnd in hwnds {
             unsafe {
+                let _ = KillTimer(hwnd, TIMER_UI_ANIM);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ESC_OVERLAY);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 // 先立即隐藏再销毁，协助 Win10 DWM 尽快移除全屏蒙层，避免后续长截图首帧抓到残影。
@@ -340,9 +423,22 @@ pub struct OverlayOptions {
     pub initial_selection: Option<PhysicalRect>,
     pub annotation_prefs: AnnotationPrefs,
     pub pin_viewport: Option<PinViewport>,
+    pub ui_animation: bool,
+    pub glass_effect: bool,
 }
 
 /// 为每块显示器独立创建物理像素 1:1 贴合的全屏无边框 Overlay，规避混合 DPI 跨屏模糊与错位。
+fn bar_origin_of(session: &CaptureSession) -> Option<(i32, i32)> {
+    session
+        .system_snip_layout()
+        .map(|b| (b.rect.x, b.rect.y))
+        .or_else(|| {
+            session
+                .toolbar_layout()
+                .map(|l| (l.bar_rect.x, l.bar_rect.y))
+        })
+}
+
 pub struct ActiveOverlay {
     inner: Option<OverlayInner>,
 }
@@ -393,6 +489,15 @@ impl ActiveOverlay {
             viewport.copy_visible_pixels(&mut session.snapshot, viewport.screen_rect);
         }
 
+        let scale0 = monitors
+            .first()
+            .map(|m| m.scale_factor().clamp(1.0, 3.0))
+            .unwrap_or(1.0);
+        let anim_on = options.ui_animation && crate::motion::animations_enabled();
+        let mut animator = ToolbarAnimator::new(anim_on, scale0);
+        let (init_motion, init_running) = animator.sample(bar_origin_of(&session));
+        let glass_effect = options.glass_effect;
+
         let shared = Rc::new(RefCell::new(SharedState {
             controller,
             session,
@@ -406,6 +511,9 @@ impl ActiveOverlay {
             pending_elements: Arc::clone(&pending_elements),
             qr_epoch: 0,
             pending_qr: Arc::new(Mutex::new(None)),
+            animator,
+            glass_effect,
+            anim_timer_running: false,
         }));
 
         let mut ctx_vec = Vec::with_capacity(monitors.len());
@@ -415,12 +523,18 @@ impl ActiveOverlay {
             let cache = MonitorCache::build(&shared.borrow().session.snapshot, monitor);
             let fonts = FontSet::new(monitor.scale_factor().clamp(1.0, 3.0));
             let mut render_state = MonitorRenderState::default();
+            let glass_cache = GlassCache::default();
             let output = render_monitor_incremental(
                 &shared.borrow().session,
                 monitor,
                 &cache,
                 backbuffer.pixels_mut(),
                 &mut render_state,
+                RenderVisuals {
+                    glass: glass_effect,
+                    motion: init_motion,
+                },
+                &glass_cache,
             );
             fonts.draw_runs(backbuffer.mem_dc, &output.texts);
             ctx_vec.push(WindowCtx {
@@ -433,6 +547,7 @@ impl ActiveOverlay {
                 last_monitor_bounds: b,
                 last_rendered_epoch: 0,
                 presented_once: false,
+                glass_cache,
             });
         }
         let mut ctxs = ctx_vec.into_boxed_slice();
@@ -507,6 +622,14 @@ impl ActiveOverlay {
                         );
                     }
                 });
+            }
+        }
+
+        if init_running && !focus_hwnd.0.is_null() {
+            unsafe {
+                if SetTimer(focus_hwnd, TIMER_UI_ANIM, 8, None) != 0 {
+                    shared.borrow_mut().anim_timer_running = true;
+                }
             }
         }
 
@@ -710,6 +833,20 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_UI_ANIM => {
+            let mut shared = ctx.shared.borrow_mut();
+            let (visuals, running) = shared.current_visuals();
+            if running {
+                shared.invalidate_anim_frame(visuals.motion);
+            } else {
+                if shared.anim_timer_running {
+                    let _ = KillTimer(hwnd, TIMER_UI_ANIM);
+                    shared.anim_timer_running = false;
+                }
+                shared.invalidate_all();
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             let (was_self, force_full, dirty_rects, full_redraw) = {
                 let mut shared = ctx.shared.borrow_mut();
@@ -724,6 +861,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
                 let epoch = shared.render_epoch;
                 if ctx.last_rendered_epoch != epoch {
+                    let (visuals, _) = shared.current_visuals();
                     let monitor = &shared.session.monitors[idx];
                     if ctx.last_monitor_bounds != monitor.bounds {
                         ctx.render_state = MonitorRenderState::default();
@@ -735,6 +873,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                         &ctx.cache,
                         ctx.backbuffer.pixels_mut(),
                         &mut ctx.render_state,
+                        visuals,
+                        &ctx.glass_cache,
                     );
                     ctx.fonts.draw_runs(ctx.backbuffer.mem_dc, &output.texts);
                     ctx.last_rendered_epoch = epoch;
