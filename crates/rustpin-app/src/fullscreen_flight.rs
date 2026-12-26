@@ -691,6 +691,33 @@ mod tests {
             let src = HalfSource::from_frame(&frame).unwrap();
             let half_build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
             let mut canvas = FlightCanvas::new(3840 + 40, 2160 + 40).unwrap();
+            let sdc0 = GetDC(HWND::default());
+            let fdc = CreateCompatibleDC(sdc0);
+            let mut fbits = null_mut();
+            let fbmp = CreateDIBSection(
+                fdc,
+                &bmp_info(3840, 2160),
+                DIB_RGB_COLORS,
+                &mut fbits,
+                None,
+                0,
+            )
+            .unwrap();
+            let fprev = SelectObject(fdc, fbmp);
+            std::ptr::copy_nonoverlapping(frame.bgra.as_ptr(), fbits as *mut u8, frame.bgra.len());
+            SetStretchBltMode(canvas.dc, COLORONCOLOR);
+            let t_full = Instant::now();
+            for _ in 0..20 {
+                StretchBlt(
+                    canvas.dc, 10, 10, 3840, 2160, fdc, 0, 0, 3840, 2160, SRCCOPY,
+                );
+            }
+            let full11_ms = t_full.elapsed().as_secs_f64() * 1000.0 / 20.0;
+            println!("FULL_1TO1 StretchBlt COLORONCOLOR 3840x2160: {full11_ms:.3} ms");
+            SelectObject(fdc, fprev);
+            let _ = DeleteObject(fbmp);
+            let _ = DeleteDC(fdc);
+            let _ = ReleaseDC(HWND::default(), sdc0);
             let cases = [
                 ("start_4k", 3840, 2160, false, 0.0f32, 0u8),
                 ("mid_flight", 2100, 1181, false, 5.0, 35u8),
