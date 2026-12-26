@@ -232,7 +232,7 @@ mod tests {
         assert!(follow < 0.08, "follow overshoot {follow:.4}");
         let all = [POP, SNAPPY, GENTLE, FOLLOW, JELLY, DROP, PRESS, LAND];
         for sp in all {
-            let mut a = Animated::new(0.0, 100.0, sp, 0.0);
+            let a = Animated::new(0.0, 100.0, sp, 0.0);
             assert!(
                 a.settled_with(1.2, 0.01, 0.05),
                 "{sp:?} not settled by 1.2s: {:?}",
