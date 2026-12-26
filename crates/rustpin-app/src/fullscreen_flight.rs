@@ -65,9 +65,18 @@ impl HalfSource {
         let hw = (fw / 2).max(1);
         let hh = (fh / 2).max(1);
         let screen_dc = GetDC(HWND::default());
+        let full_dc = CreateCompatibleDC(screen_dc);
         let half_dc = CreateCompatibleDC(screen_dc);
-        let _ = ReleaseDC(HWND::default(), screen_dc);
+        let mut full_bits = null_mut();
         let mut half_bits = null_mut();
+        let full_bmp = CreateDIBSection(
+            full_dc,
+            &bmp_info(fw, fh),
+            DIB_RGB_COLORS,
+            &mut full_bits,
+            None,
+            0,
+        )?;
         let half_bmp = CreateDIBSection(
             half_dc,
             &bmp_info(hw, hh),
@@ -76,33 +85,21 @@ impl HalfSource {
             None,
             0,
         )?;
+        let full_prev = SelectObject(full_dc, full_bmp);
         let half_prev = SelectObject(half_dc, half_bmp);
+        std::ptr::copy_nonoverlapping(frame.bgra.as_ptr(), full_bits as *mut u8, frame.bgra.len());
+        // 一次性 GDI COLORONCOLOR 降到半分辨率 HBITMAP（比逐像素循环快一个量级）。
+        SetStretchBltMode(half_dc, COLORONCOLOR);
+        let _ = StretchBlt(half_dc, 0, 0, hw, hh, full_dc, 0, 0, fw, fh, SRCCOPY);
         let half_slice =
             std::slice::from_raw_parts_mut(half_bits as *mut u8, hw as usize * hh as usize * 4);
-        // 纯 Rust 2×2 盒式降采样到半分辨率 HBITMAP，一次性完成，截图 alpha 均为 255。
-        let sw = fw as usize;
-        for y in 0..hh as usize {
-            let sy = (y * 2).min(fh as usize - 1);
-            let sy1 = (sy + 1).min(fh as usize - 1);
-            for x in 0..hw as usize {
-                let sx = (x * 2).min(fw as usize - 1);
-                let sx1 = (sx + 1).min(fw as usize - 1);
-                let i00 = (sy * sw + sx) * 4;
-                let i10 = (sy * sw + sx1) * 4;
-                let i01 = (sy1 * sw + sx) * 4;
-                let i11 = (sy1 * sw + sx1) * 4;
-                let o = (y * hw as usize + x) * 4;
-                for c in 0..3 {
-                    half_slice[o + c] = ((u32::from(frame.bgra[i00 + c])
-                        + u32::from(frame.bgra[i10 + c])
-                        + u32::from(frame.bgra[i01 + c])
-                        + u32::from(frame.bgra[i11 + c])
-                        + 2)
-                        / 4) as u8;
-                }
-                half_slice[o + 3] = 255;
-            }
+        for px in half_slice.as_chunks_mut::<4>().0 {
+            px[3] = 255;
         }
+        SelectObject(full_dc, full_prev);
+        let _ = DeleteObject(full_bmp);
+        let _ = DeleteDC(full_dc);
+        let _ = ReleaseDC(HWND::default(), screen_dc);
         Ok(Self {
             dc: half_dc,
             bmp: half_bmp,
