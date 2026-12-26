@@ -195,6 +195,7 @@ dependencies = [
  "png",
  "rustpin-capture",
  "rustpin-core",
+ "rustpin-motion",
  "rustpin-ocr",
  "rustpin-platform",
  "rustpin-recorder",
@@ -220,6 +221,10 @@ dependencies = [
  "png",
  "thiserror",
 ]
+
+[[package]]
+name = "rustpin-motion"
+version = "0.4.1"
 
 [[package]]
 name = "rustpin-ocr"

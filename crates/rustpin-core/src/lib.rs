@@ -1,3 +1,4 @@
+pub mod blur;
 pub mod color;
 pub mod error;
 pub mod frame;
