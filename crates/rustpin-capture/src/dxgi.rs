@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use rustpin_core::color::{f16_hdr_to_srgb_u8, SdrWhiteMapper};
 use rustpin_core::{CapturedFrame, PhysicalRect};
 use tracing::{debug, warn};
@@ -25,11 +27,21 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutput5,
-    IDXGIOutput6, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_NOT_FOUND,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    IDXGIOutput6, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
+    DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 
 use crate::error::CaptureError;
+
+/// 默认 SDR 白点倍率（2.5 × 80 nit = 200 nit）。
+/// 真机实测系统读到的白点为 272 nit，这次没有用到该默认值。
+const DEFAULT_SDR_WHITE_SCALE: f32 = 2.5;
+
+/// 每个输出最多尝试次数：每次都新建 duplication 会话以拿到完整桌面首帧。
+const MAX_OUTPUT_ATTEMPTS: u32 = 3;
+const FRAME_ACQUIRE_TIMEOUT_MS: u32 = 50;
+const FRAME_WAIT_BUDGET: Duration = Duration::from_millis(500);
+const OUTPUT_RETRY_BUDGET: Duration = Duration::from_millis(1500);
 
 /// SDR 输出只申请 8 位帧并原样直出，不做任何色调映射。
 const SDR_FORMATS: &[DXGI_FORMAT] = &[DXGI_FORMAT_B8G8R8A8_UNORM];
@@ -111,34 +123,124 @@ pub fn capture_dxgi(virtual_bounds: PhysicalRect) -> Result<CapturedFrame, Captu
             };
 
             let hdr = output_supports_hdr(&output);
-            let duplication = create_duplication(&output, device, hdr)?;
-            let format = unsafe { duplication.GetDesc() }.ModeDesc.Format;
-            let mapper = if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-                let mapper = query_sdr_white_scale(&desc.DeviceName).and_then(SdrWhiteMapper::new);
-                if mapper.is_none() {
-                    warn!("HDR SDR white level unavailable; using legacy tone mapping");
-                }
-                mapper
-            } else {
-                if hdr {
-                    warn!(
-                        format = format.0,
-                        "HDR output did not provide an FP16 frame"
-                    );
-                }
-                None
-            };
             let r = desc.DesktopCoordinates;
             let output_rect = PhysicalRect::from_ltrb(r.left, r.top, r.right, r.bottom);
-            capture_output_into(
-                device,
-                context,
-                &duplication,
-                output_rect,
-                virtual_bounds,
-                &mut canvas,
-                mapper.as_ref(),
-            )?;
+            let device_name = utf16_name(&desc.DeviceName);
+
+            let start = Instant::now();
+            let mut attempts = 0u32;
+            let mut last_err: Option<CaptureError> = None;
+            let mut outcome = None;
+
+            for attempt in 1..=MAX_OUTPUT_ATTEMPTS {
+                if attempt > 1 && start.elapsed() >= OUTPUT_RETRY_BUDGET {
+                    warn!(
+                        device = device_name.as_str(),
+                        attempt, "output retry budget exhausted"
+                    );
+                    break;
+                }
+                attempts = attempt;
+                let last_attempt = attempt == MAX_OUTPUT_ATTEMPTS;
+
+                let duplication = match create_duplication(&output, device, hdr, last_attempt) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        warn!(
+                            device = device_name.as_str(),
+                            attempt,
+                            err = %err,
+                            "failed to create duplication session; retrying"
+                        );
+                        last_err = Some(err);
+                        continue;
+                    }
+                };
+
+                let mode_format = unsafe { duplication.GetDesc() }.ModeDesc.Format;
+                if hdr && !frame_format_acceptable(hdr, mode_format) && !last_attempt {
+                    warn!(
+                        device = device_name.as_str(),
+                        attempt,
+                        format = mode_format.0,
+                        "duplication ModeDesc is not FP16 on HDR output; recreating session"
+                    );
+                    last_err = Some(CaptureError::DxgiUnavailable(format!(
+                        "HDR output negotiated non-FP16 ModeDesc format {}",
+                        mode_format.0
+                    )));
+                    continue;
+                }
+
+                match capture_output_into(
+                    device,
+                    context,
+                    &duplication,
+                    output_rect,
+                    virtual_bounds,
+                    &mut canvas,
+                    OutputCaptureOptions {
+                        device_name: &desc.DeviceName,
+                        hdr,
+                        allow_8bit_fallback: last_attempt,
+                    },
+                ) {
+                    Ok(res) => {
+                        outcome = Some(res);
+                        break;
+                    }
+                    Err(err) => {
+                        warn!(
+                            device = device_name.as_str(),
+                            attempt,
+                            err = %err,
+                            "DXGI frame capture attempt failed; retrying"
+                        );
+                        last_err = Some(err);
+                    }
+                }
+            }
+
+            let Some(outcome) = outcome else {
+                return Err(last_err.unwrap_or_else(|| {
+                    CaptureError::DxgiUnavailable(format!(
+                        "DXGI capture failed for output {device_name}"
+                    ))
+                }));
+            };
+
+            let white_nits_text = match outcome.white_scale {
+                Some(scale) if outcome.white_is_default => {
+                    format!("{:.1}(default)", scale * 80.0)
+                }
+                Some(scale) => format!("{:.1}(measured)", scale * 80.0),
+                None => "n/a".to_string(),
+            };
+            let summary_abnormal = attempts > 1
+                || (hdr && outcome.format != DXGI_FORMAT_R16G16B16A16_FLOAT)
+                || outcome.white_is_default;
+            if summary_abnormal {
+                warn!(
+                    device = device_name.as_str(),
+                    hdr,
+                    format = outcome.format.0,
+                    white_nits = white_nits_text.as_str(),
+                    attempts,
+                    backend = "dxgi",
+                    "DXGI output capture summary"
+                );
+            } else {
+                debug!(
+                    device = device_name.as_str(),
+                    hdr,
+                    format = outcome.format.0,
+                    white_nits = white_nits_text.as_str(),
+                    attempts,
+                    backend = "dxgi",
+                    "DXGI output capture summary"
+                );
+            }
+
             captured_outputs += 1;
         }
     }
@@ -183,6 +285,7 @@ fn create_duplication(
     output: &IDXGIOutput,
     device: &ID3D11Device,
     hdr: bool,
+    allow_legacy_fallback: bool,
 ) -> Result<IDXGIOutputDuplication, CaptureError> {
     // 优先使用 DuplicateOutput1 按输出色彩空间申请帧格式。
     // 向 DuplicateOutput1 声明支持 FP16 时，即便是 SDR 显示器，DWM 也会把画面
@@ -191,13 +294,69 @@ fn create_duplication(
     // 申请 FP16，SDR 输出只申请 8 位帧原样直出。
     let formats = if hdr { HDR_FORMATS } else { SDR_FORMATS };
     if let Ok(output5) = output.cast::<IDXGIOutput5>() {
-        if let Ok(dupl) = unsafe { output5.DuplicateOutput1(device, 0, formats) } {
-            return Ok(dupl);
+        match unsafe { output5.DuplicateOutput1(device, 0, formats) } {
+            Ok(dupl) => return Ok(dupl),
+            Err(err) if hdr && !allow_legacy_fallback => {
+                return Err(CaptureError::DxgiUnavailable(format!(
+                    "DuplicateOutput1 failed on HDR output: {err}"
+                )));
+            }
+            Err(_) => {}
         }
+    } else if hdr && !allow_legacy_fallback {
+        return Err(CaptureError::DxgiUnavailable(
+            "IDXGIOutput5 unavailable on HDR output".into(),
+        ));
     }
     let output1: IDXGIOutput1 = output.cast()?;
     let dupl = unsafe { output1.DuplicateOutput(device)? };
     Ok(dupl)
+}
+
+/// 是否存在处于 HDR 色彩空间的已连接桌面输出，用于 GDI 回退日志标记。
+pub fn has_hdr_outputs() -> bool {
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return false;
+    };
+    let mut adapter_idx = 0u32;
+    loop {
+        let adapter = match unsafe { factory.EnumAdapters1(adapter_idx) } {
+            Ok(a) => a,
+            Err(_) => return false,
+        };
+        adapter_idx += 1;
+        let mut output_idx = 0u32;
+        while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
+            output_idx += 1;
+            let Ok(desc) = (unsafe { output.GetDesc() }) else {
+                continue;
+            };
+            if desc.AttachedToDesktop.as_bool() && output_supports_hdr(&output) {
+                return true;
+            }
+        }
+    }
+}
+
+/// HDR 输出正常只接受 FP16；最后一次尝试由调用方决定是否容忍 8 位兜底。
+fn frame_format_acceptable(hdr: bool, format: DXGI_FORMAT) -> bool {
+    if hdr {
+        format == DXGI_FORMAT_R16G16B16A16_FLOAT
+    } else {
+        format == DXGI_FORMAT_B8G8R8A8_UNORM
+    }
+}
+
+fn white_scale_or_default(queried: Option<f32>) -> f32 {
+    match queried {
+        Some(v) if v.is_finite() && v > 0.0 => v,
+        _ => DEFAULT_SDR_WHITE_SCALE,
+    }
+}
+
+fn utf16_name(name: &[u16]) -> String {
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    String::from_utf16_lossy(&name[..end])
 }
 
 /// 判断单个输出当前是否处于 HDR 色彩空间。
@@ -291,6 +450,18 @@ fn query_sdr_white_scale(device_name: &[u16]) -> Option<f32> {
     None
 }
 
+struct OutputCaptureOutcome {
+    format: DXGI_FORMAT,
+    white_scale: Option<f32>,
+    white_is_default: bool,
+}
+
+struct OutputCaptureOptions<'a> {
+    device_name: &'a [u16],
+    hdr: bool,
+    allow_8bit_fallback: bool,
+}
+
 fn capture_output_into(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
@@ -298,15 +469,28 @@ fn capture_output_into(
     output_rect: PhysicalRect,
     virtual_bounds: PhysicalRect,
     dst_bgra: &mut [u8],
-    mapper: Option<&SdrWhiteMapper>,
-) -> Result<(), CaptureError> {
+    options: OutputCaptureOptions<'_>,
+) -> Result<OutputCaptureOutcome, CaptureError> {
+    let OutputCaptureOptions {
+        device_name,
+        hdr,
+        allow_8bit_fallback,
+    } = options;
     // 新建的桌面复制对象在 DWM 未提交实际桌面画面前，可能返回 AccumulatedFrames == 0（仅光标更新）
-    // 或 LastPresentTime == 0（未初始化全黑纹理），必须跳过并在超时后回退到 GDI。
-    for _ in 0..3 {
+    // 或 LastPresentTime == 0（未初始化全黑纹理），在 500ms 总预算内跳过并继续等，单次 Acquire 50ms。
+    let deadline = Instant::now() + FRAME_WAIT_BUDGET;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(CaptureError::DxgiUnavailable(
+                "timed out acquiring initial DXGI frame within 500ms".into(),
+            ));
+        }
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
 
-        match unsafe { duplication.AcquireNextFrame(30, &mut frame_info, &mut resource) } {
+        match unsafe {
+            duplication.AcquireNextFrame(FRAME_ACQUIRE_TIMEOUT_MS, &mut frame_info, &mut resource)
+        } {
             Ok(()) => {
                 let _release = FrameReleaseGuard(duplication);
                 if frame_info.AccumulatedFrames == 0 || frame_info.LastPresentTime == 0 {
@@ -316,6 +500,41 @@ fn capture_output_into(
                     continue;
                 };
                 let gpu_tex: ID3D11Texture2D = res.cast()?;
+                let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { gpu_tex.GetDesc(&mut tex_desc) };
+                let tex_format = tex_desc.Format;
+
+                if !frame_format_acceptable(hdr, tex_format) && !allow_8bit_fallback {
+                    return Err(CaptureError::DxgiUnavailable(format!(
+                        "texture format {} is not FP16 on HDR output",
+                        tex_format.0
+                    )));
+                }
+                if hdr && !frame_format_acceptable(hdr, tex_format) {
+                    warn!(
+                        format = tex_format.0,
+                        "HDR output accepted non-FP16 texture on last attempt; expect 8-bit clipping"
+                    );
+                }
+
+                let mut white_scale = None;
+                let mut white_is_default = false;
+                let mapper = if tex_format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                    let queried = query_sdr_white_scale(device_name);
+                    let scale = white_scale_or_default(queried);
+                    white_is_default = !matches!(queried, Some(v) if v.is_finite() && v > 0.0);
+                    white_scale = Some(scale);
+                    if white_is_default {
+                        warn!(
+                            white_scale,
+                            "SDR white level unavailable; using default SDR white scale (200 nit, 待真机核对)"
+                        );
+                    }
+                    SdrWhiteMapper::new(scale)
+                } else {
+                    None
+                };
+
                 copy_texture_into(
                     device,
                     context,
@@ -323,18 +542,23 @@ fn capture_output_into(
                     output_rect,
                     virtual_bounds,
                     dst_bgra,
-                    mapper,
+                    mapper.as_ref(),
                 )?;
-                return Ok(());
+                return Ok(OutputCaptureOutcome {
+                    format: tex_format,
+                    white_scale,
+                    white_is_default,
+                });
             }
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
+            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                return Err(CaptureError::DxgiUnavailable(
+                    "DXGI_ERROR_ACCESS_LOST while acquiring initial frame (retryable)".into(),
+                ));
+            }
             Err(e) => return Err(e.into()),
         }
     }
-
-    Err(CaptureError::DxgiUnavailable(
-        "timed out acquiring initial DXGI frame".into(),
-    ))
 }
 
 fn copy_texture_into(
@@ -471,13 +695,45 @@ fn blit_mapped_to_virtual(
 
 #[cfg(test)]
 mod tests {
-    use super::is_hdr_color_space;
+    use super::{
+        frame_format_acceptable, is_hdr_color_space, white_scale_or_default,
+        DEFAULT_SDR_WHITE_SCALE,
+    };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
         DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709,
-        DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020,
+        DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020, DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
     };
+
+    #[test]
+    fn frame_format_acceptance_follows_hdr_policy() {
+        assert!(frame_format_acceptable(
+            true,
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        ));
+        assert!(!frame_format_acceptable(true, DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert!(frame_format_acceptable(false, DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert!(!frame_format_acceptable(
+            false,
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        ));
+    }
+
+    #[test]
+    fn white_scale_falls_back_to_default_only_when_missing_or_invalid() {
+        assert_eq!(white_scale_or_default(Some(1.6)), 1.6);
+        for bad in [
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(f32::NAN),
+            Some(f32::INFINITY),
+        ] {
+            assert_eq!(white_scale_or_default(bad), DEFAULT_SDR_WHITE_SCALE);
+        }
+    }
 
     #[test]
     fn hdr_transfer_functions_are_hdr() {

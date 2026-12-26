@@ -72,11 +72,23 @@ pub fn capture_desktop(monitors: &[MonitorInfo]) -> Result<CapturedFrame, Captur
             Ok(frame)
         }
         Ok(_) => {
-            warn!("DXGI returned an uninitialized black frame, falling back to GDI BitBlt");
+            let hdr_note = if dxgi::has_hdr_outputs() {
+                " (存在 HDR 输出)"
+            } else {
+                ""
+            };
+            warn!(
+                "DXGI returned an uninitialized black frame, falling back to GDI BitBlt{hdr_note}"
+            );
             gdi::capture_gdi(bounds)
         }
         Err(err) => {
-            warn!("DXGI capture unavailable ({err}), falling back to GDI BitBlt");
+            let hdr_note = if dxgi::has_hdr_outputs() {
+                " (存在 HDR 输出)"
+            } else {
+                ""
+            };
+            warn!("DXGI capture unavailable ({err}), falling back to GDI BitBlt{hdr_note}");
             gdi::capture_gdi(bounds)
         }
     }
