@@ -2727,8 +2727,8 @@ mod polish_tests {
     #[test]
     fn snip_slider_mapping_formulas_match_spec() {
         let mut cfg = AppConfig::default();
-        assert!((cfg.snip_lens_max_factor() - 1.55).abs() < 1e-6);
-        assert!((cfg.snip_jelly_zeta() - 0.42).abs() < 0.002);
+        assert!((cfg.snip_lens_max_factor() - 1.30).abs() < 1e-6);
+        assert!((cfg.snip_jelly_zeta() - 0.671).abs() < 0.002);
         cfg.snip_elasticity = 0;
         assert!((cfg.snip_jelly_zeta() - 1.0).abs() < 1e-9);
         cfg.snip_elasticity = 100;

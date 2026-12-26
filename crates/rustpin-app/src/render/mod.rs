@@ -673,12 +673,7 @@ fn draw_system_snip_toolbar(
     );
 
     let sel_local = match snip {
-        Some(f) => PhysicalRect::new(
-            f.sel_x - mb.x,
-            rect.y + theme.pad_y,
-            f.sel_w.max(1) as u32,
-            theme.btn_size as u32,
-        ),
+        Some(f) => local(f.sel_rect),
         None => local(
             bar.buttons
                 .iter()
