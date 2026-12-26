@@ -87,8 +87,9 @@ jobs:
           latest_tag=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 \
             --exclude-drafts --exclude-pre-releases --json tagName --jq '.[0].tagName // ""')
           if [[ -n "$latest_tag" ]]; then
-            if [[ ! "$latest_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\+fork\.[1-9][0-9]*$ ]]; then
-              echo "::error::Latest fork release has an unexpected tag; review manually."
+            if [[ ! "$latest_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\+fork\.[1-9][0-9]*$ \
+              && ! "$latest_tag" =~ ^v[1-9][0-9]*\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Latest release has an unexpected tag format: $latest_tag"
               exit 1
             fi
             latest_sha=$(git rev-parse "refs/tags/${latest_tag}^{commit}")
@@ -97,19 +98,19 @@ jobs:
               echo "Already published $latest_tag at $candidate_sha." >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
-            latest_version=${latest_tag#v}
-            latest_version=${latest_version%%+*}
-            if [[ $(printf '%s\n%s\n' "$latest_version" "$base_version" | sort -V | tail -1) != "$base_version" ]]; then
-              echo "::error::Refusing to publish a lower upstream version."
-              exit 1
-            fi
-            if [[ "$latest_version" == "$base_version" ]] && (( ${latest_tag##*.} >= GITHUB_RUN_NUMBER )); then
-              echo "::error::Refusing to publish a non-increasing fork revision."
-              exit 1
-            fi
           fi
 
-          version="${base_version}+fork.${GITHUB_RUN_NUMBER}"
+          # 独立语义化版本：取全部非草稿非预发布 Release 中最大的纯 vX.Y.Z（major >= 1）并递增 patch；
+          # 还没有这种标签时从 1.0.0 开始。jq 的 select 在无匹配时退出码仍为 0，兼容 pipefail。
+          max_pure=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 \
+            --exclude-drafts --exclude-pre-releases --json tagName \
+            --jq '.[].tagName | select(test("^v[1-9][0-9]*[.][0-9]+[.][0-9]+$"))' | sort -V | tail -1)
+          if [[ -z "$max_pure" ]]; then
+            version="1.0.0"
+          else
+            IFS='.' read -r vmaj vmin vpatch <<< "${max_pure#v}"
+            version="${vmaj}.${vmin}.$((vpatch + 1))"
+          fi
           {
             echo "needed=true"
             echo "base_sha=$base_sha"
@@ -220,8 +221,10 @@ jobs:
           # A normal, atomic push: no force update, no replacement of an existing tag.
           git push --atomic origin "$CANDIDATE_SHA:refs/heads/dev" \
             "$CANDIDATE_SHA:refs/tags/$RELEASE_TAG"
+          notes=$(printf '基于上游 RustPin %s（%s）\n\n本仓库 commit：`%s`\n\nWindows fmt、Clippy、单元测试与 Release 构建检查均已通过。' \
+            "$UPSTREAM_TAG" "${UPSTREAM_SHA:0:7}" "$CANDIDATE_SHA")
           gh release create "$RELEASE_TAG" dist/rustpin.exe dist/rustpin.exe.sha256 \
             --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
             --title "RustPin $RELEASE_TAG" \
-            --notes "Upstream: $UPSTREAM_TAG ($UPSTREAM_SHA). Fork commit: $CANDIDATE_SHA. Windows fmt, Clippy, tests and release build passed."
+            --notes "$notes"
           echo "Published $RELEASE_TAG from $CANDIDATE_SHA." >> "$GITHUB_STEP_SUMMARY"

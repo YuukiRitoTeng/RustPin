@@ -168,6 +168,7 @@ struct HttpResponse {
 // ---------------------------------------------------------------------------
 
 /// 解析形如 `v0.2.1` 或 `0.2.1-beta` 的语义化版本号。
+#[cfg(test)]
 pub fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
     let cleaned = tag.trim().trim_start_matches(['v', 'V']);
     let core = cleaned.split(['-', '+']).next()?;
@@ -178,24 +179,68 @@ pub fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
-/// Fork 发布号使用 +fork.N，N 为独立发布序号；同一上游版本也能正常升级。
-pub fn version_key(tag: &str) -> Option<((u32, u32, u32), u64)> {
-    let revision = match tag.split_once("+fork.") {
-        Some((base, revision)) => {
-            if base.contains(['-', '+'])
-                || base.trim_start_matches(['v', 'V']).split('.').count() != 3
-            {
-                return None;
-            }
-            revision.parse().ok()?
+fn parse_exact_triplet(core: &str) -> Option<(u32, u32, u32)> {
+    if core.is_empty() || core.contains(['-', '+']) {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let parse_part = |s: &str| -> Option<u32> {
+        if s.is_empty()
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return None;
         }
-        None => 0,
+        s.parse().ok()
     };
-    Some((parse_semver(tag)?, revision))
+    let major = parse_part(parts.next()?)?;
+    let minor = parse_part(parts.next()?)?;
+    let patch = parse_part(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn parse_fork_revision(rev: &str) -> Option<u64> {
+    if rev.is_empty()
+        || !rev.bytes().all(|b| b.is_ascii_digit())
+        || (rev.len() > 1 && rev.starts_with('0'))
+    {
+        return None;
+    }
+    let n = rev.parse::<u64>().ok()?;
+    (n > 0).then_some(n)
+}
+
+/// 版本排序键：(格式层级, 三元版本号, 旧 fork 序号)。
+/// 层级 1 为独立纯版本（含应用内 CURRENT_VERSION 不带 v 的三元版本），
+/// 层级 0 为旧版 vX.Y.Z+fork.N，保证任何独立版本都排在所有 +fork.N 旧版本之后。
+pub fn version_key(tag: &str) -> Option<(u8, (u32, u32, u32), u64)> {
+    let tag = tag.trim();
+    if !is_safe_tag(tag) {
+        return None;
+    }
+    if let Some((base, rev)) = tag.split_once("+fork.") {
+        let core = base.strip_prefix(['v', 'V']).unwrap_or(base);
+        return Some((0, parse_exact_triplet(core)?, parse_fork_revision(rev)?));
+    }
+    let core = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
+    Some((1, parse_exact_triplet(core)?, 0))
 }
 
 fn is_fork_release_tag(tag: &str) -> bool {
-    is_safe_tag(tag) && version_key(tag).is_some_and(|(_, revision)| revision > 0)
+    if !is_safe_tag(tag) {
+        return false;
+    }
+    if let Some((base, rev)) = tag.split_once("+fork.") {
+        return base.strip_prefix('v').is_some_and(|core| {
+            parse_exact_triplet(core).is_some() && parse_fork_revision(rev).is_some()
+        });
+    }
+    tag.strip_prefix('v')
+        .and_then(parse_exact_triplet)
+        .is_some_and(|(major, _, _)| major >= 1)
 }
 
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
@@ -1048,10 +1093,34 @@ mod tests {
         assert!(!is_fork_release_tag("v0.4.1"));
         assert!(!is_fork_release_tag("v0.4.1+fork.0"));
         assert!(!is_fork_release_tag("v0.4.1+fork.bad"));
-        assert!(is_newer_version("0.4.1", "v0.4.1+fork.1"));
+        assert!(is_newer_version("0.4.1", "1.0.0"));
         assert!(is_newer_version("0.4.1+fork.2", "v0.4.1+fork.10"));
         assert!(is_newer_version("0.4.1+fork.10", "v0.4.2+fork.11"));
         assert!(!is_newer_version("0.4.1+fork.10", "v0.4.1+fork.2"));
+    }
+
+    #[test]
+    fn independent_semver_tags_and_ordering_follow_new_rules() {
+        assert!(is_fork_release_tag("v1.0.0"));
+        assert!(is_fork_release_tag("v1.0.10"));
+        for bad in [
+            "v1.0.0-beta",
+            "v0.4.1",
+            "v1.0",
+            "1.0.0",
+            "v0.9.9",
+            "v1.0.0+meta",
+            "V1.0.0",
+        ] {
+            assert!(!is_fork_release_tag(bad), "should reject {bad}");
+        }
+
+        assert!(is_newer_version("0.4.1+fork.12", "v1.0.0"));
+        assert!(is_newer_version("0.4.1+fork.12", "1.0.0"));
+        assert!(is_newer_version("1.0.9", "v1.0.10"));
+        assert!(!is_newer_version("1.0.10", "v1.0.9"));
+        assert!(!is_newer_version("1.0.0", "v1.0.0"));
+        assert!(is_newer_version("v1.0.0", "v1.1.0"));
     }
 
     #[test]

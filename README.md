@@ -74,9 +74,9 @@
 
 ### Fork 独立更新
 
-本 Fork 保留 Win+Shift+S 接管、原工具栏样式和 HDR 色彩修复。默认分支 `dev` 每天检查上游正式 Release，在无合并冲突、工作流变更风险且 Windows 检查全部通过时发布 `v<上游版本>+fork.<发布序号>`；否则保持现有 Release。应用内更新仅从本 Fork 获取，不再从上游 GitHub 或 CNB 下载。
+本 Fork 保留 Win+Shift+S 接管、原工具栏样式和 HDR 色彩修复。默认分支 `dev` 每天检查上游正式 Release，在无合并冲突、工作流变更风险且 Windows 检查全部通过时发布新版本；否则保持现有 Release。版本号采用独立的 `vX.Y.Z`（从 `v1.0.0` 开始，每次发布自动把 patch 加一，如 `v1.0.0`、`v1.0.1`），上游版本号只记录在发布说明里。应用内更新仅从本 Fork 获取，不再从上游 GitHub 或 CNB 下载。
 
-首次迁移须手动下载本 Fork 的新版，之后可沿用应用内更新。同步失败时查看 [Actions](https://github.com/YuukiRitoTeng/RustPin/actions/workflows/fork-release.yml)，处理冲突后重新运行，不使用强制同步。
+从 `vX.Y.Z+fork.N`（`fork.N`）旧版升级到 `v1.0.0` 需要手动下载一次，之后即可继续沿用应用内更新。同步失败时查看 [Actions](https://github.com/YuukiRitoTeng/RustPin/actions/workflows/fork-release.yml)，处理冲突后重新运行，不使用强制同步。
 
 ## ⌨️ 快捷键
 
