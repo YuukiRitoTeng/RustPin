@@ -143,7 +143,6 @@ pub(crate) const PRESS_SCALE_MUL: f64 = 0.86;
 pub(crate) const WAVE_DELAY_PER_INDEX_S: f64 = 0.018;
 pub(crate) const WAVE_START_SCALE: f64 = 0.4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) const FOLLOW_SPRING: Spring = Spring {
     omega: 24.0,
     zeta: 0.72,
@@ -161,6 +160,7 @@ pub(crate) const PRESS_SPRING: Spring = Spring {
     zeta: 0.35,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SnipRenderFrame {
     pub scales_milli: [u16; 9],
     pub alpha: [u8; 9],
