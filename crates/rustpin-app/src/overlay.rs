@@ -512,6 +512,8 @@ pub struct OverlayOptions {
     pub pin_viewport: Option<PinViewport>,
     pub ui_animation: bool,
     pub glass_effect: bool,
+    pub snip_lens_max: f32,
+    pub snip_jelly_zeta: f32,
 }
 
 /// 为每块显示器独立创建物理像素 1:1 贴合的全屏无边框 Overlay，规避混合 DPI 跨屏模糊与错位。
@@ -605,6 +607,8 @@ impl ActiveOverlay {
                 &bar,
                 &ToolbarTheme::for_scale(scale),
                 session.cursor,
+                options.snip_lens_max,
+                options.snip_jelly_zeta,
             ))
         } else {
             None

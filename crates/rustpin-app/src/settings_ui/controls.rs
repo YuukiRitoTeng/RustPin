@@ -92,6 +92,81 @@ impl PageCtx<'_, '_> {
             + (12.0 * s).round() as i32
     }
 
+    pub fn slider_row(
+        &mut self,
+        row_y: i32,
+        label: &str,
+        value_text: String,
+        frac: f32,
+        enabled: bool,
+        id: ControlId,
+    ) {
+        let s = self.scale();
+        let ix = self.inner_x();
+        let iw = self.inner_w();
+        let row_h = self.pt.row_h;
+        let track_pad = (10.0 * s).round() as i32;
+        let label_w = (205.0 * s).round() as i32;
+        let value_w = (64.0 * s).round() as i32;
+        let track_x = ix + label_w;
+        let track_w = (iw - label_w - value_w - (12.0 * s).round() as i32).max(40);
+        let cy = row_y + row_h / 2;
+        let track_h = (5.0 * s).round().max(3.0) as i32;
+
+        self.texts.push(TextRun {
+            x: ix,
+            y: row_y,
+            width: label_w - (10.0 * s).round() as i32,
+            height: row_h,
+            text: label.into(),
+            style: TextStyle::UiBody,
+            align: TextAlign::Left,
+            color: if enabled { TOOLBAR_ICON } else { TEXT_HINT },
+        });
+        self.texts.push(TextRun {
+            x: ix + iw - value_w,
+            y: row_y,
+            width: value_w,
+            height: row_h,
+            text: value_text,
+            style: TextStyle::UiBodySemibold,
+            align: TextAlign::Left,
+            color: if enabled { TOOLBAR_ICON } else { TEXT_HINT },
+        });
+
+        let clamped = frac.clamp(0.0, 1.0);
+        let fill_w = (clamped * track_w as f32).round() as i32;
+        self.surface.fill_rounded_rect(
+            PhysicalRect::new(track_x, cy - track_h / 2, track_w as u32, track_h as u32),
+            track_h as f32 * 0.5,
+            TOOLBAR_HOVER,
+        );
+        if fill_w > 0 {
+            self.surface.fill_rounded_rect(
+                PhysicalRect::new(track_x, cy - track_h / 2, fill_w as u32, track_h as u32),
+                track_h as f32 * 0.5,
+                if enabled { self.pt.accent } else { TEXT_HINT },
+            );
+        }
+        let thumb_x = track_x as f32 + clamped * track_w as f32;
+        self.surface.fill_circle(thumb_x, cy as f32, 8.0 * s, WHITE);
+        self.surface.stroke_circle(
+            thumb_x,
+            cy as f32,
+            7.2 * s,
+            2.2 * s,
+            if enabled { self.pt.accent } else { TEXT_HINT },
+        );
+        let hit_rect = PhysicalRect::new(
+            track_x - track_pad,
+            row_y,
+            (track_w + track_pad * 2) as u32,
+            row_h as u32,
+        );
+        self.hits.push(HitItem { id, rect: hit_rect });
+        self.draw_row_divider(row_y, row_h);
+    }
+
     pub fn draw_row_divider(&mut self, row_y: i32, row_h: i32) {
         self.surface.fill_rect(
             self.inner_x(),
@@ -110,7 +185,7 @@ impl PageCtx<'_, '_> {
             width: self.content_w,
             height: (30.0 * s).round() as i32,
             text: title.into(),
-            style: TextStyle::UiTitle,
+            style: TextStyle::UiBodySemibold,
             align: TextAlign::Left,
             color: TOOLBAR_ICON,
         });
@@ -490,6 +565,7 @@ pub(super) struct OverlaySnapshot<'a> {
     pub content_w: i32,
     pub scale: f32,
     pub tab_label: &'static str,
+    pub acrylic: bool,
     pub scroll_y: i32,
     pub saved_notice: Option<(NoticeKind, String)>,
     pub scrollbar_track: Option<PhysicalRect>,
@@ -515,13 +591,15 @@ pub(super) fn draw_overlay_layer(
     };
 
     // 1. 吸顶标题栏（含页面标题、分色自动淡出胶囊、滚动底部分隔线）
-    overlay_surface.fill_rect(
-        snap.side_w + 1,
-        0,
-        (snap.width - snap.side_w - 1).max(0),
-        snap.header_h,
-        PANEL_CANVAS_BG,
-    );
+    if !snap.acrylic {
+        overlay_surface.fill_rect(
+            snap.side_w + 1,
+            0,
+            (snap.width - snap.side_w - 1).max(0),
+            snap.header_h,
+            PANEL_CANVAS_BG,
+        );
+    }
     if snap.scroll_y > 0 {
         overlay_surface.fill_rect(
             snap.side_w + 1,

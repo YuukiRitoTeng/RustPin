@@ -10,6 +10,7 @@ mod controls;
 mod pages;
 
 use std::cell::RefCell;
+use std::mem::size_of;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
@@ -23,12 +24,19 @@ use rustpin_platform::{
 use tracing::{error, info};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
+    DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE, DWM_SYSTEMBACKDROP_TYPE,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, DeleteObject, EndPaint, GetStockObject, InvalidateRect, SetBkColor,
     SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
     FF_DONTCARE, FW_NORMAL, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, WHITE_BRUSH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{
+    BeginBufferedPaint, BufferedPaintSetAlpha, EndBufferedPaint, BPBF_TOPDOWNDIB, MARGINS,
+};
 use windows::Win32::UI::Input::Ime::ImmGetVirtualKey;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus, MAPVK_VSC_TO_VK, VK_CONTROL,
@@ -183,32 +191,29 @@ pub(super) enum SettingsTab {
     Save,
     Ocr,
     Shortcuts,
-    ConfigMigration,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 7] = [
         Self::System,
         Self::Capture,
         Self::Annotation,
         Self::Save,
         Self::Ocr,
         Self::Shortcuts,
-        Self::ConfigMigration,
         Self::About,
     ];
 
     pub(super) const fn label(self) -> &'static str {
         match self {
-            Self::System => "系统",
+            Self::System => "通用",
             Self::Capture => "截图与贴图",
             Self::Annotation => "标注",
-            Self::Save => "保存",
+            Self::Save => "保存与数据",
             Self::Ocr => "文字识别",
             Self::Shortcuts => "快捷键",
-            Self::ConfigMigration => "配置迁移",
-            Self::About => "关于",
+            Self::About => "关于与更新",
         }
     }
 }
@@ -273,6 +278,12 @@ pub(super) enum HotkeyTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SliderId {
+    LensMax,
+    Elasticity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ControlId {
     Tab(SettingsTab),
     ResetDefaults,
@@ -282,6 +293,7 @@ pub(super) enum ControlId {
     CheckShowGuide,
     CheckUiAnimation,
     CheckGlassEffect,
+    Slider(SliderId),
     CheckPinTopmost,
     CheckTextOutline,
     CheckOcrFallback,
@@ -406,6 +418,9 @@ struct SettingsState {
     scrollbar_track: Option<PhysicalRect>,
     scrollbar_thumb: Option<PhysicalRect>,
     dragging_scrollbar: Option<(i32, i32)>,
+    dragging_slider: Option<(SliderId, i32, i32)>,
+    acrylic_active: bool,
+    acrylic_synced_cfg: Option<bool>,
     hovered: Option<ControlId>,
     open_dropdown: Option<(DropdownId, PhysicalRect)>,
     focused_input: Option<InputId>,
@@ -693,6 +708,9 @@ fn open_settings_window_inner(
             scrollbar_track: None,
             scrollbar_thumb: None,
             dragging_scrollbar: None,
+            dragging_slider: None,
+            acrylic_active: false,
+            acrylic_synced_cfg: None,
             hovered: None,
             open_dropdown: None,
             focused_input: None,
@@ -856,17 +874,186 @@ fn draw_tab_icon(surface: &mut Surface<'_>, tab: SettingsTab, cx: f32, cy: f32, 
         SettingsTab::Save => SettingsIconKind::Save,
         SettingsTab::Ocr => SettingsIconKind::Ocr,
         SettingsTab::Shortcuts => SettingsIconKind::Shortcuts,
-        SettingsTab::ConfigMigration => SettingsIconKind::ConfigMigration,
         SettingsTab::About => SettingsIconKind::About,
     };
     draw_settings_icon(surface, kind, cx, cy, s, c);
 }
 
+fn apply_settings_acrylic(hwnd: HWND, active: bool) {
+    if !crate::floating_ui::supports_acrylic_backdrop() || hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let margins = if active {
+            MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            }
+        } else {
+            MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            }
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let backdrop: DWM_SYSTEMBACKDROP_TYPE = if active {
+            DWMSBT_TRANSIENTWINDOW
+        } else {
+            DWMSBT_NONE
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&backdrop as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+            size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        );
+        // DWMWA_COLOR_DEFAULT：去掉写死/自定义 caption 色，让标题栏随系统背景融合。
+        let caption_default: u32 = 0xFFFF_FFFF;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption_default as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
+    }
+}
+
+fn sync_acrylic(st: &mut SettingsState) {
+    let want = st.config.glass_effect && crate::floating_ui::supports_acrylic_backdrop();
+    if st.acrylic_synced_cfg != Some(st.config.glass_effect) {
+        apply_settings_acrylic(st.hwnd, want);
+        st.acrylic_active = want;
+        st.acrylic_synced_cfg = Some(st.config.glass_effect);
+        unsafe {
+            let _ = InvalidateRect(st.inline_edit, None, false);
+            let _ = InvalidateRect(st.hwnd, None, false);
+        }
+    }
+}
+
+fn fill_premul_region(buf: &mut [u8], width: i32, height: i32, r: PhysicalRect, color: Rgba) {
+    let x0 = r.x.max(0);
+    let y0 = r.y.max(0);
+    let x1 = r.right().min(width);
+    let y1 = r.bottom().min(height);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let a = u32::from(color.a);
+    let pb = ((u32::from(color.b) * a + 127) / 255) as u8;
+    let pg = ((u32::from(color.g) * a + 127) / 255) as u8;
+    let pr = ((u32::from(color.r) * a + 127) / 255) as u8;
+    for py in y0..y1 {
+        let row = &mut buf[(py as usize * width as usize + x0 as usize) * 4
+            ..(py as usize * width as usize + x1 as usize) * 4];
+        for px in row.as_chunks_mut::<4>().0 {
+            *px = [pb, pg, pr, color.a];
+        }
+    }
+}
+
+fn slider_value_from_x(
+    st: &mut SettingsState,
+    id: SliderId,
+    tx: i32,
+    tw: i32,
+    px: i32,
+) -> (i32, i32, i32) {
+    let frac = ((px - tx) as f32 / tw.max(1) as f32).clamp(0.0, 1.0);
+    match id {
+        SliderId::LensMax => {
+            let pct = (100.0 + frac * 100.0).round() as u32;
+            st.config.snip_lens_max_pct = pct.clamp(100, 200);
+            (100, 200, st.config.snip_lens_max_pct as i32)
+        }
+        SliderId::Elasticity => {
+            let pct = (frac * 100.0).round() as u32;
+            st.config.snip_elasticity = pct.min(100);
+            (0, 100, st.config.snip_elasticity as i32)
+        }
+    }
+}
+
 fn render_settings(st: &mut SettingsState, hdc: HDC) {
+    sync_acrylic(st);
+    render_settings_inner(st, hdc);
+}
+
+struct SettingsBaseFrame {
+    w: i32,
+    h: i32,
+    s: f32,
+    side_w: i32,
+    header_h: i32,
+    content_x: i32,
+    content_w: i32,
+    texts: Vec<TextRun>,
+}
+
+fn render_settings_inner(st: &mut SettingsState, hdc: HDC) {
+    let frame = render_settings_base(st);
+    let SettingsBaseFrame {
+        w,
+        h,
+        s,
+        side_w,
+        header_h,
+        content_x,
+        content_w,
+        texts,
+    } = frame;
+    let snap = OverlaySnapshot {
+        width: w,
+        height: h,
+        side_w,
+        header_h,
+        content_x,
+        content_w,
+        scale: s,
+        tab_label: st.tab.label(),
+        acrylic: st.acrylic_active,
+        scroll_y: st.scroll_y,
+        saved_notice: st.saved_notice.clone(),
+        scrollbar_track: st.scrollbar_track,
+        scrollbar_thumb: st.scrollbar_thumb,
+        dragging_sb: st.dragging_scrollbar.is_some(),
+        open_dropdown: st.open_dropdown,
+        hovered: st.hovered,
+        config: &st.config,
+    };
+    let mut overlay_hits: Vec<HitItem> = Vec::new();
+    blit_surface_with_overlay(
+        hdc,
+        w,
+        h,
+        &st.bgra,
+        &st.fonts,
+        &texts,
+        |overlay_surface, overlay_texts| {
+            draw_overlay_layer(&snap, overlay_surface, overlay_texts, &mut overlay_hits);
+        },
+    );
+    st.hits.extend(overlay_hits);
+}
+
+fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
     let w = st.width;
     let h = st.height;
     if w <= 0 || h <= 0 {
-        return;
+        return SettingsBaseFrame {
+            w,
+            h,
+            s: st.scale,
+            side_w: 0,
+            header_h: 0,
+            content_x: 0,
+            content_w: 0,
+            texts: Vec::new(),
+        };
     }
     let need_bytes = (w as usize) * (h as usize) * 4;
     if st.bgra.len() != need_bytes {
@@ -887,9 +1074,26 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
 
-        // 1. 左右两栏底色与分隔线
-        surface.fill_rect(0, 0, side_w, h, WHITE);
-        surface.fill_rect(side_w, 0, w - side_w, h, PANEL_CANVAS_BG);
+        // 1. 左右两栏底色与分隔线（Acrylic 时铺预乘半透明底色让模糊透出）
+        if st.acrylic_active {
+            fill_premul_region(
+                surface.pixels_mut(),
+                w,
+                h,
+                PhysicalRect::new(0, 0, side_w as u32, h as u32),
+                Rgba::new(0xFF, 0xFF, 0xFF, 152),
+            );
+            fill_premul_region(
+                surface.pixels_mut(),
+                w,
+                h,
+                PhysicalRect::new(side_w, 0, (w - side_w).max(0) as u32, h as u32),
+                Rgba::new(0xF5, 0xF6, 0xF8, 152),
+            );
+        } else {
+            surface.fill_rect(0, 0, side_w, h, WHITE);
+            surface.fill_rect(side_w, 0, w - side_w, h, PANEL_CANVAS_BG);
+        }
         surface.fill_rect(side_w, 0, 1, h, pt.border);
 
         // 2. 左侧导航菜单项
@@ -961,12 +1165,17 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
         } else {
             "恢复所有默认设置"
         };
+        let reset_variant = if st.confirm_reset || st.hovered == Some(ControlId::ResetDefaults) {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Secondary
+        };
         draw_modern_button(
             &mut surface,
             reset_rect,
             reset_label,
             ButtonStyle {
-                variant: ButtonVariant::Danger,
+                variant: reset_variant,
                 hovered: st.hovered == Some(ControlId::ResetDefaults) || st.confirm_reset,
                 disabled: false,
             },
@@ -1066,40 +1275,16 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
         }
     }
 
-    // 4. 第二阶段顶层合成：吸顶标题栏 + 可视化滚动条 + 悬浮下拉选项菜单
-    let snap = OverlaySnapshot {
-        width: w,
-        height: h,
+    SettingsBaseFrame {
+        w,
+        h,
+        s,
         side_w,
         header_h,
         content_x,
         content_w,
-        scale: s,
-        tab_label: st.tab.label(),
-        scroll_y: st.scroll_y,
-        saved_notice: st.saved_notice.clone(),
-        scrollbar_track: st.scrollbar_track,
-        scrollbar_thumb: st.scrollbar_thumb,
-        dragging_sb: st.dragging_scrollbar.is_some(),
-        open_dropdown: st.open_dropdown,
-        hovered: st.hovered,
-        config: &st.config,
-    };
-    let mut overlay_hits: Vec<HitItem> = Vec::new();
-
-    blit_surface_with_overlay(
-        hdc,
-        w,
-        h,
-        &st.bgra,
-        &st.fonts,
-        &texts,
-        |overlay_surface, overlay_texts| {
-            draw_overlay_layer(&snap, overlay_surface, overlay_texts, &mut overlay_hits);
-        },
-    );
-
-    st.hits.extend(overlay_hits);
+        texts,
+    }
 }
 
 fn hit_control(hits: &[HitItem], pt: PhysicalPoint) -> Option<ControlId> {
@@ -1240,6 +1425,11 @@ unsafe extern "system" fn settings_wnd_proc(
                         track_mouse_leave(hwnd);
                         st.tracking = true;
                     }
+                    if let Some((sid, tx, tw)) = st.dragging_slider {
+                        slider_value_from_x(st, sid, tx, tw, pt.x);
+                        let _ = InvalidateRect(hwnd, None, false);
+                        return;
+                    }
                     if let Some((grab_y, start_scroll)) = st.dragging_scrollbar {
                         if let (Some(track), Some(thumb)) = (st.scrollbar_track, st.scrollbar_thumb)
                         {
@@ -1266,14 +1456,27 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_LBUTTONUP => {
             let mut released = false;
+            let mut persist_slider = false;
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
+                    if st.dragging_slider.take().is_some() {
+                        released = true;
+                        persist_slider = true;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                     if st.dragging_scrollbar.take().is_some() {
                         released = true;
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
             });
+            if persist_slider {
+                SETTINGS_WIN.with(|slot| {
+                    if let Some(st) = slot.borrow_mut().as_mut() {
+                        persist_config(st, "顶栏手感已保存（下次 Win+Shift+S 生效）", false);
+                    }
+                });
+            }
             if released {
                 let _ = ReleaseCapture();
             }
@@ -1408,6 +1611,17 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
 
                     match hit.map(|h| (h.id, h.rect)) {
+                        Some((ControlId::Slider(sid), rect)) => {
+                            st.open_dropdown = None;
+                            if st.config.ui_animation {
+                                let pad = (10.0 * st.scale).round() as i32;
+                                let tx = rect.x + pad;
+                                let tw = (rect.width as i32 - pad * 2).max(1);
+                                slider_value_from_x(st, sid, tx, tw, pt.x);
+                                st.dragging_slider = Some((sid, tx, tw));
+                                start_sb_capture = true;
+                            }
+                        }
                         Some((ControlId::ScrollbarThumb, _)) => {
                             st.open_dropdown = None;
                             st.dragging_scrollbar = Some((pt.y, st.scroll_y));
@@ -1473,6 +1687,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         Some((ControlId::CheckGlassEffect, _)) => {
                             st.open_dropdown = None;
                             st.config.glass_effect = !st.config.glass_effect;
+                            sync_acrylic(st);
                             persist_config(st, "毛玻璃效果设置已保存", false);
                         }
                         Some((ControlId::CheckPinTopmost, _)) => {
@@ -2431,6 +2646,35 @@ unsafe extern "system" fn inline_edit_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_PAINT
+            if SETTINGS_WIN.with(|s| s.borrow().as_ref().is_some_and(|st| st.acrylic_active)) =>
+        {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            rc.left = 0;
+            rc.top = 0;
+            let orig_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            let orig_proc: WNDPROC = std::mem::transmute::<isize, WNDPROC>(orig_ptr);
+            let mut target_dc = HDC::default();
+            let hbp = BeginBufferedPaint(hdc, &rc, BPBF_TOPDOWNDIB, None, &mut target_dc);
+            if hbp != 0 {
+                CallWindowProcW(
+                    orig_proc,
+                    hwnd,
+                    WM_PAINT,
+                    WPARAM(target_dc.0 as usize),
+                    LPARAM(0),
+                );
+                let _ = BufferedPaintSetAlpha(hbp, Some(&rc), 255);
+                let _ = EndBufferedPaint(hbp, true);
+            } else {
+                CallWindowProcW(orig_proc, hwnd, WM_PAINT, wparam, lparam);
+            }
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             if vk == b'A' as u16 && GetKeyState(VK_CONTROL.0 as i32) < 0 {
@@ -2454,6 +2698,163 @@ unsafe extern "system" fn inline_edit_proc(
     let orig_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     let orig_proc: WNDPROC = std::mem::transmute::<isize, WNDPROC>(orig_ptr);
     CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod polish_tests {
+    use super::*;
+    use std::time::Instant;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+
+    #[test]
+    fn seven_settings_tabs_render_without_panic() {
+        assert_eq!(SettingsTab::ALL.len(), 7);
+        for tab in SettingsTab::ALL {
+            let mut st = bench_state(1.5, 1350, 975);
+            st.tab = tab;
+            let frame = render_settings_base(&mut st);
+            assert!(
+                !frame.texts.is_empty(),
+                "{:?} produced no text",
+                tab.label()
+            );
+        }
+    }
+
+    #[test]
+    fn snip_slider_mapping_formulas_match_spec() {
+        let mut cfg = AppConfig::default();
+        assert!((cfg.snip_lens_max_factor() - 1.55).abs() < 1e-6);
+        assert!((cfg.snip_jelly_zeta() - 0.42).abs() < 0.002);
+        cfg.snip_elasticity = 0;
+        assert!((cfg.snip_jelly_zeta() - 1.0).abs() < 1e-9);
+        cfg.snip_elasticity = 100;
+        assert!((cfg.snip_jelly_zeta() - 0.30).abs() < 1e-9);
+        cfg.snip_lens_max_pct = 175;
+        assert!((cfg.snip_lens_max_factor() - 1.75).abs() < 1e-6);
+    }
+
+    fn bench_state(scale: f32, w: i32, h: i32) -> SettingsState {
+        let cfg = AppConfig::default();
+        SettingsState {
+            hwnd: HWND::default(),
+            inline_edit: HWND::default(),
+            inline_edit_font: windows::Win32::Graphics::Gdi::HFONT::default(),
+            syncing_edit: false,
+            scale,
+            width: w,
+            height: h,
+            fonts: FontSet::new(scale),
+            bgra: vec![0u8; (w as usize) * (h as usize) * 4],
+            config: cfg,
+            active_hotkeys: ActiveHotkeys {
+                system_snip: true,
+                capture: "F1".into(),
+                capture_extra: Vec::new(),
+                quick_copy: None,
+                delayed_capture: None,
+                pin: None,
+                toggle_pins: None,
+            },
+            recording_hotkey: None,
+            tab: SettingsTab::Save,
+            scroll_y: 0,
+            max_scroll: 400,
+            scrollbar_track: None,
+            scrollbar_thumb: None,
+            dragging_scrollbar: None,
+            dragging_slider: None,
+            acrylic_active: true,
+            acrylic_synced_cfg: Some(true),
+            hovered: None,
+            open_dropdown: None,
+            focused_input: None,
+            tracking: false,
+            confirm_reset: false,
+            show_ai_api_key: false,
+            saved_notice: None,
+            ai_testing: false,
+            ai_test_status: None,
+            update_checking: false,
+            update_status: None,
+            update_available: None,
+            update_installing: false,
+            download_progress: None,
+            update_events: None,
+            hits: Vec::new(),
+            on_saved: Box::new(|_| {
+                (
+                    ActiveHotkeys {
+                        system_snip: true,
+                        capture: String::new(),
+                        capture_extra: Vec::new(),
+                        quick_copy: None,
+                        delayed_capture: None,
+                        pin: None,
+                        toggle_pins: None,
+                    },
+                    None,
+                )
+            }),
+        }
+    }
+
+    #[test]
+    #[ignore = "settings draw benchmark run explicitly"]
+    fn settings_acrylic_draw_benchmark() {
+        unsafe {
+            let screen_dc = windows::Win32::Graphics::Gdi::GetDC(HWND::default());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let mut bits = std::ptr::null_mut();
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 1600,
+                    biHeight: -1200,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let prev = SelectObject(mem_dc, bmp);
+            let mut st = bench_state(1.5, 1350, 975);
+            for acrylic in [true, false] {
+                st.acrylic_active = acrylic;
+                let _ = render_settings_base(&mut st);
+                let iters = 60usize;
+                let t0 = Instant::now();
+                for i in 0..iters {
+                    st.scroll_y = (i as i32 * 13) % st.max_scroll.max(1);
+                    st.width = if i % 2 == 0 { 1350 } else { 1344 };
+                    let _ = render_settings_base(&mut st);
+                }
+                let base_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                let t1 = Instant::now();
+                for i in 0..iters {
+                    st.scroll_y = (i as i32 * 13) % st.max_scroll.max(1);
+                    render_settings_inner(&mut st, mem_dc);
+                }
+                let full_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                println!("SETTINGS_BENCH acrylic={acrylic} 1350x975@1.5x: base_pixels {base_ms:.3} ms, with_wine_d2d_text_and_blit {full_ms:.3} ms");
+                if !cfg!(debug_assertions) {
+                    assert!(
+                        base_ms < 8.0,
+                        "settings base pixel frame too slow: {base_ms:.3}ms"
+                    );
+                }
+            }
+            SelectObject(mem_dc, prev);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(mem_dc);
+            let _ = windows::Win32::Graphics::Gdi::ReleaseDC(HWND::default(), screen_dc);
+        }
+    }
 }
 
 #[cfg(test)]

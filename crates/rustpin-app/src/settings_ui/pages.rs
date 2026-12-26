@@ -30,7 +30,7 @@ use crate::updater::CURRENT_VERSION;
 use super::controls::{draw_mini_checkerboard, InputAccessory, PageCtx, PathAction, PathKind};
 use super::{
     ActiveHotkeys, ControlId, DropdownId, HitItem, HotkeyTarget, InputId, PathField, SettingsTab,
-    AI_PROTOCOL_OPTIONS, ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS,
+    SliderId, AI_PROTOCOL_OPTIONS, ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS,
     ANNO_THICKNESS_OPTIONS, HISTORY_LIMIT_OPTIONS, OCR_OPTIONS, PIN_CARD_STYLE_OPTIONS,
     PIN_DBLCLK_OPTIONS, SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS, UPDATE_INTERVAL_OPTIONS,
     UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS, WATERMARK_OPACITY_OPTIONS,
@@ -65,138 +65,170 @@ pub(super) fn render_active_tab(
         SettingsTab::Save => render_save_tab(ctx, view, start_y),
         SettingsTab::Ocr => render_ocr_tab(ctx, view, start_y),
         SettingsTab::Shortcuts => render_shortcuts_tab(ctx, view, start_y),
-        SettingsTab::ConfigMigration => render_config_migration_tab(ctx, start_y),
         SettingsTab::About => render_about_tab(ctx, view, start_y),
     }
 }
 
-fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i32 {
-    let pt = ctx.pt;
-    let cfg = view.config;
-    let path_h = ctx.path_row_height();
+fn hint_h_px(s: f32) -> i32 {
+    (20.0 * s).round() as i32
+}
 
-    let card_h = pt.card_pad_y * 2 + pt.row_h * 3 + path_h;
+fn hint_line(ctx: &mut PageCtx<'_, '_>, y: i32, text: &str) {
+    let s = ctx.scale();
+    ctx.texts.push(TextRun {
+        x: ctx.inner_x(),
+        y,
+        width: ctx.inner_w(),
+        height: (18.0 * s).round() as i32,
+        text: text.into(),
+        style: TextStyle::UiCaption,
+        align: TextAlign::LeftEllipsis,
+        color: TEXT_HINT,
+    });
+}
+
+fn group_hdr(ctx: &mut PageCtx<'_, '_>, cy: i32, title: &str, sub: Option<&str>) -> i32 {
+    let s = ctx.scale();
+    ctx.draw_section_title(cy, title);
+    let mut next = cy + (30.0 * s).round() as i32;
+    if let Some(sub) = sub {
+        ctx.texts.push(TextRun {
+            x: ctx.content_x,
+            y: next - (3.0 * s).round() as i32,
+            width: ctx.content_w,
+            height: (20.0 * s).round() as i32,
+            text: sub.into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::LeftEllipsis,
+            color: TEXT_HINT,
+        });
+        next += (22.0 * s).round() as i32;
+    }
+    next
+}
+
+fn draw_card(ctx: &mut PageCtx<'_, '_>, cy: i32, h: i32) {
     draw_panel_card(
         ctx.surface,
-        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card_h as u32),
-        pt,
+        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, h as u32),
+        ctx.pt,
     );
-    let mut ry = cy + pt.card_pad_y;
+}
 
+fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -> i32 {
+    let pt = ctx.pt;
+    let cfg = view.config;
+    let s = pt.scale;
+    let rh = pt.row_h;
+    let hh = (20.0 * s).round() as i32;
+    let pad = pt.card_pad_y;
+    let gap = (22.0 * s).round() as i32;
+
+    cy = group_hdr(ctx, cy, "启动与通知", None);
+    let hs = [rh + hh; 2];
+    let card1_h = pad * 2 + hs.iter().sum::<i32>();
+    draw_card(ctx, cy, card1_h);
+    let mut ry = cy + pad;
     ctx.checkbox_row(
         ry,
-        "开机后自动启动 RustPin（当前用户）",
-        true,
+        "开机自动启动",
+        false,
         cfg.auto_start,
         ControlId::CheckAutoStart,
         true,
     );
-    ry += pt.row_h;
-
+    hint_line(
+        ctx,
+        ry + rh,
+        "登录当前 Windows 账户后在后台自动运行 RustPin",
+    );
+    ry += hs[0];
     ctx.checkbox_row(
         ry,
         "启动时显示通知",
-        true,
+        false,
         cfg.notify_on_startup,
         ControlId::CheckStartupNotification,
-        true,
-    );
-    ry += pt.row_h;
-
-    let limit_label = HISTORY_LIMIT_OPTIONS
-        .iter()
-        .find(|(v, _)| *v == cfg.history_limit)
-        .map(|(_, l)| *l)
-        .unwrap_or("保留 50 条（推荐）");
-    ctx.dropdown_row(
-        ry,
-        "截图历史保留条数",
-        limit_label,
-        DropdownId::HistoryLimit,
-        true,
-    );
-    ry += pt.row_h;
-
-    let is_custom_dir = AppConfig::is_custom_data_dir();
-    let data_dir = AppConfig::app_data_dir().to_string_lossy().into_owned();
-    let actions = [
-        PathAction {
-            label: "更改...",
-            id: ControlId::BrowseDataDir,
-            variant: ButtonVariant::Secondary,
-            disabled: false,
-            width_dp: 68.0,
-        },
-        PathAction {
-            label: "打开",
-            id: ControlId::OpenConfigDir,
-            variant: ButtonVariant::Primary,
-            disabled: false,
-            width_dp: 58.0,
-        },
-        PathAction {
-            label: "恢复默认",
-            id: ControlId::ResetDataDir,
-            variant: ButtonVariant::Secondary,
-            disabled: !is_custom_dir,
-            width_dp: 80.0,
-        },
-    ];
-    ctx.path_preview_row(
-        ry,
-        "配置与数据目录",
-        PathKind::Folder,
-        &data_dir,
-        "",
-        &actions,
         false,
     );
+    hint_line(ctx, ry + rh, "启动完成后在系统托盘弹出就绪提示");
+    cy += card1_h + gap;
 
-    cy + card_h
-}
-
-fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -> i32 {
-    let pt = ctx.pt;
-    let s = ctx.scale();
-    let cfg = view.config;
-
-    // 卡片 1：截图检测、动画与毛玻璃引导
-    let card1_h = pt.card_pad_y * 2 + pt.row_h * 4;
-    draw_panel_card(
-        ctx.surface,
-        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card1_h as u32),
-        pt,
-    );
-    let mut ry = cy + pt.card_pad_y;
-
+    cy = group_hdr(ctx, cy, "外观与动效", None);
+    let hs = [rh + hh; 4];
+    let card2_h = pad * 2 + hs.iter().sum::<i32>();
+    draw_card(ctx, cy, card2_h);
+    let mut r2 = cy + pad;
     ctx.checkbox_row(
-        ry,
-        "唤起截图时在屏幕角落显示自动避让的全局快捷键提示卡",
-        true,
-        cfg.show_shortcut_guide,
-        ControlId::CheckShowGuide,
-        true,
-    );
-    ry += pt.row_h;
-    ctx.checkbox_row(
-        ry,
-        "启用界面弹簧动画（工具栏弹入、贴图缩放与通知滑入滑出）",
-        false,
-        cfg.ui_animation,
-        ControlId::CheckUiAnimation,
-        true,
-    );
-    ry += pt.row_h;
-    ctx.checkbox_row(
-        ry,
-        "启用截图界面毛玻璃背景（工具栏、样式条与提示气泡）",
+        r2,
+        "毛玻璃背景",
         false,
         cfg.glass_effect,
         ControlId::CheckGlassEffect,
         true,
     );
-    ry += pt.row_h;
+    hint_line(
+        ctx,
+        r2 + rh,
+        "为截图工具栏、提示气泡及 Win11 设置窗口启用模糊半透明效果",
+    );
+    r2 += hs[0];
+    ctx.checkbox_row(
+        r2,
+        "界面弹簧动画",
+        false,
+        cfg.ui_animation,
+        ControlId::CheckUiAnimation,
+        true,
+    );
+    hint_line(
+        ctx,
+        r2 + rh,
+        "为顶栏 Q 弹、工具栏与提示通知启用弹性过渡；贴图保持即时响应",
+    );
+    r2 += hs[1];
+    let max_pct = cfg.snip_lens_max_pct.clamp(100, 200);
+    ctx.slider_row(
+        r2,
+        "顶栏放大幅度",
+        format!("{:.2}", max_pct as f32 / 100.0),
+        (max_pct - 100) as f32 / 100.0,
+        cfg.ui_animation,
+        ControlId::Slider(SliderId::LensMax),
+    );
+    hint_line(
+        ctx,
+        r2 + rh,
+        "Win+Shift+S 顶栏指针滑过时图标的最大放大倍数（1.00–2.00）",
+    );
+    r2 += hs[2];
+    let el = cfg.snip_elasticity.min(100);
+    ctx.slider_row(
+        r2,
+        "顶栏弹性",
+        format!("{el}%"),
+        el as f32 / 100.0,
+        cfg.ui_animation,
+        ControlId::Slider(SliderId::Elasticity),
+    );
+    hint_line(ctx, r2 + rh, "数值越高回弹越明显（0% 无回弹，100% 最弹）");
+    cy + card2_h
+}
 
+fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -> i32 {
+    let pt = ctx.pt;
+    let s = pt.scale;
+    let cfg = view.config;
+    let rh = pt.row_h;
+    let hh = (20.0 * s).round() as i32;
+    let pad = pt.card_pad_y;
+    let gap = (22.0 * s).round() as i32;
+
+    cy = group_hdr(ctx, cy, "截图交互", None);
+    let hs = [rh + hh; 2];
+    let card1_h = pad * 2 + hs.iter().sum::<i32>();
+    draw_card(ctx, cy, card1_h);
+    let mut ry = cy + pad;
     let snap_label = SNAP_MODE_OPTIONS
         .iter()
         .find(|(v, _)| *v == cfg.default_window_snap)
@@ -207,58 +239,67 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
         "默认元素吸附模式",
         snap_label,
         DropdownId::SnapMode,
+        true,
+    );
+    hint_line(ctx, ry + rh, "截图时自动识别窗口内控件或仅吸附顶层窗口");
+    ry += hs[0];
+    ctx.checkbox_row(
+        ry,
+        "显示快捷键提示卡",
+        false,
+        cfg.show_shortcut_guide,
+        ControlId::CheckShowGuide,
         false,
     );
-    cy += card1_h + (24.0 * s).round() as i32;
-
-    // 卡片 2：桌面贴图行为与光晕边框外观
-    ctx.draw_section_title(cy, "桌面贴图");
-    cy += (42.0 * s).round() as i32;
-
-    let card2_h = pt.card_pad_y * 2 + pt.row_h * 3;
-    draw_panel_card(
-        ctx.surface,
-        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card2_h as u32),
-        pt,
+    hint_line(
+        ctx,
+        ry + rh,
+        "唤起截图时在屏幕角落展示常用操作提示，靠近鼠标时自动避让",
     );
-    let mut ry2 = cy + pt.card_pad_y;
+    cy += card1_h + gap;
 
+    cy = group_hdr(ctx, cy, "桌面贴图", None);
+    let hs = [rh + hh; 3];
+    let card2_h = pad * 2 + hs.iter().sum::<i32>();
+    draw_card(ctx, cy, card2_h);
+    let mut r2 = cy + pad;
     let pin_style_label = PIN_CARD_STYLE_OPTIONS
         .iter()
         .find(|(k, _)| *k == cfg.pin_card_style)
         .map(|(_, l)| *l)
         .unwrap_or("主题色光晕（推荐）");
     ctx.dropdown_row(
-        ry2,
+        r2,
         "贴图边框与光晕",
         pin_style_label,
         DropdownId::PinCardStyle,
         true,
     );
-    ry2 += pt.row_h;
-
+    hint_line(ctx, r2 + rh, "选择贴图窗口外围的阴影与高亮风格");
+    r2 += hs[0];
     let pin_dbl_label = PIN_DBLCLK_OPTIONS
         .iter()
         .find(|(k, _)| *k == cfg.pin_double_click)
         .map(|(_, l)| *l)
         .unwrap_or("关闭贴图（默认）");
     ctx.dropdown_row(
-        ry2,
+        r2,
         "双击贴图操作",
         pin_dbl_label,
         DropdownId::PinDoubleClick,
         true,
     );
-    ry2 += pt.row_h;
-
+    hint_line(ctx, r2 + rh, "鼠标左键双击桌面贴图时触发的快捷动作");
+    r2 += hs[1];
     ctx.checkbox_row(
-        ry2,
-        "新建贴图时默认窗口置顶",
+        r2,
+        "新建贴图默认置顶",
         false,
         cfg.pin_default_topmost,
         ControlId::CheckPinTopmost,
         false,
     );
+    hint_line(ctx, r2 + rh, "贴到桌面时自动保持在所有普通窗口最上层");
     cy + card2_h
 }
 
@@ -336,13 +377,7 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
         .find(|(v, _)| *v == anno.thickness)
         .map(|(_, l)| *l)
         .unwrap_or(thick_custom.as_str());
-    ctx.dropdown_row(
-        ry,
-        "默认画笔与图形线宽",
-        thick_label,
-        DropdownId::AnnoThickness,
-        true,
-    );
+    ctx.dropdown_row(ry, "默认线宽", thick_label, DropdownId::AnnoThickness, true);
     ry += pt.row_h;
 
     let tsize_custom = format!("{} px（自定义）", anno.text_size);
@@ -353,7 +388,7 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
         .unwrap_or(tsize_custom.as_str());
     ctx.dropdown_row(
         ry,
-        "默认文本标注字号",
+        "默认文本字号",
         tsize_label,
         DropdownId::AnnoTextSize,
         true,
@@ -368,7 +403,7 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
         .unwrap_or(cr_custom.as_str());
     ctx.dropdown_row(
         ry,
-        "矩形默认圆角半径",
+        "矩形默认圆角",
         cr_label,
         DropdownId::AnnoCornerRadius,
         true,
@@ -377,7 +412,7 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
 
     ctx.checkbox_row(
         ry,
-        "文本标注默认开启抗锯齿平滑描边",
+        "文本抗锯齿描边",
         false,
         anno.text_outline,
         ControlId::CheckTextOutline,
@@ -452,31 +487,32 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
     cy + card2_h
 }
 
-fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i32 {
+fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -> i32 {
     let pt = ctx.pt;
-    let s = ctx.scale();
+    let s = pt.scale;
     let cfg = view.config;
     let ix = ctx.inner_x();
+    let rh = pt.row_h;
+    let hh = (20.0 * s).round() as i32;
     let path_h = ctx.path_row_height();
+    let pad = pt.card_pad_y;
+    let gap = (22.0 * s).round() as i32;
 
-    let card1_h = pt.card_pad_y * 2 + pt.row_h * 3 + path_h;
-    draw_panel_card(
-        ctx.surface,
-        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card1_h as u32),
-        pt,
-    );
-    let mut ry = cy + pt.card_pad_y;
-
+    cy = group_hdr(ctx, cy, "截图保存", None);
+    let hs = [rh + hh, path_h + hh, rh + hh, rh + hh];
+    let card1_h = pad * 2 + hs.iter().sum::<i32>();
+    draw_card(ctx, cy, card1_h);
+    let mut ry = cy + pad;
     ctx.checkbox_row(
         ry,
-        "截图复制或贴图时自动保存 PNG 到下方目录",
-        true,
+        "自动保存截图",
+        false,
         cfg.auto_save,
         ControlId::CheckAutoSave,
         true,
     );
-    ry += pt.row_h;
-
+    hint_line(ctx, ry + rh, "复制或贴图时自动保存一份 PNG 到默认目录");
+    ry += hs[0];
     let save_actions = [
         PathAction {
             label: "更改...",
@@ -493,7 +529,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i3
             width_dp: 58.0,
         },
     ];
-    ry += ctx.path_preview_row(
+    let used_path = ctx.path_preview_row(
         ry,
         "默认保存目录",
         PathKind::Folder,
@@ -502,7 +538,8 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i3
         &save_actions,
         true,
     );
-
+    hint_line(ctx, ry + used_path, "自动保存 PNG 时写入此目录");
+    ry += used_path + hh;
     let fmt_label = SAVE_NAME_FORMAT_OPTIONS
         .iter()
         .find(|(k, _)| *k == cfg.save_name_format)
@@ -515,10 +552,10 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i3
         DropdownId::SaveNameFormat,
         true,
     );
-    ry += pt.row_h;
-
+    hint_line(ctx, ry + rh, "自动保存或另存时使用的文件名规则");
+    ry += hs[2];
     let lbl_w = (128.0 * s).round() as i32;
-    let gap = (8.0 * s).round() as i32;
+    let prefix_gap = (8.0 * s).round() as i32;
     ctx.texts.push(TextRun {
         x: ix,
         y: ry,
@@ -555,16 +592,105 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i3
         format!("{}_2026-12-12_01-32-00.png", cfg.file_prefix)
     };
     ctx.texts.push(TextRun {
-        x: prefix_rect.right() + gap,
+        x: prefix_rect.right() + prefix_gap,
         y: ry,
-        width: (ctx.content_x + ctx.content_w - pt.card_pad_x - prefix_rect.right() - gap).max(80),
+        width: (ctx.content_x + ctx.content_w - pt.card_pad_x - prefix_rect.right() - prefix_gap)
+            .max(80),
         height: pt.row_h,
         text: format!("示例：{sample_name}"),
         style: TextStyle::UiCaption,
         align: TextAlign::LeftEllipsis,
         color: TEXT_HINT,
     });
-    cy + card1_h
+
+    hint_line(ctx, ry + rh, "文件名开头的自定义前缀，右侧为示例文件名");
+    cy += card1_h + gap;
+
+    cy = group_hdr(ctx, cy, "历史与数据目录", None);
+    let hs = [rh + hh, path_h + hh];
+    let card2_h = pad * 2 + hs.iter().sum::<i32>();
+    draw_card(ctx, cy, card2_h);
+    let mut r2 = cy + pad;
+    let limit_label = HISTORY_LIMIT_OPTIONS
+        .iter()
+        .find(|(v, _)| *v == cfg.history_limit)
+        .map(|(_, l)| *l)
+        .unwrap_or("保留 50 条（推荐）");
+    ctx.dropdown_row(
+        r2,
+        "截图历史保留条数",
+        limit_label,
+        DropdownId::HistoryLimit,
+        true,
+    );
+    hint_line(ctx, r2 + rh, "超出上限后自动清理最早的本地历史记录");
+    r2 += hs[0];
+    let is_custom_dir = AppConfig::is_custom_data_dir();
+    let data_dir = AppConfig::app_data_dir().to_string_lossy().into_owned();
+    let actions = [
+        PathAction {
+            label: "更改...",
+            id: ControlId::BrowseDataDir,
+            variant: ButtonVariant::Secondary,
+            disabled: false,
+            width_dp: 68.0,
+        },
+        PathAction {
+            label: "打开",
+            id: ControlId::OpenConfigDir,
+            variant: ButtonVariant::Primary,
+            disabled: false,
+            width_dp: 58.0,
+        },
+        PathAction {
+            label: "恢复默认",
+            id: ControlId::ResetDataDir,
+            variant: ButtonVariant::Secondary,
+            disabled: !is_custom_dir,
+            width_dp: 80.0,
+        },
+    ];
+    let used_d = ctx.path_preview_row(
+        r2,
+        "配置与数据目录",
+        PathKind::Folder,
+        &data_dir,
+        "",
+        &actions,
+        false,
+    );
+    hint_line(ctx, r2 + used_d, "存放配置文件、截图历史与错误日志的位置");
+    cy += card2_h + gap;
+
+    cy = group_hdr(ctx, cy, "配置备份与迁移", None);
+    let hs = [rh + hh; 2];
+    let card3_h = pad * 2 + hs.iter().sum::<i32>();
+    draw_card(ctx, cy, card3_h);
+    let mut r3 = cy + pad;
+    ctx.action_row(
+        r3,
+        "导出当前配置",
+        "导出配置",
+        108.0,
+        ButtonVariant::Primary,
+        false,
+        ControlId::ExportConfig,
+        true,
+    );
+    hint_line(ctx, r3 + rh, "将当前全部偏好保存为配置文件，便于换机同步");
+    r3 += hs[0];
+    ctx.action_row(
+        r3,
+        "导入配置文件",
+        "导入配置",
+        108.0,
+        ButtonVariant::Secondary,
+        false,
+        ControlId::ImportConfig,
+        false,
+    );
+    hint_line(ctx, r3 + rh, "从已有配置文件恢复偏好并立即生效");
+    cy + card3_h
 }
 
 fn ocr_path_actions(field: PathField, is_folder: bool, has_value: bool) -> Vec<PathAction> {
@@ -613,18 +739,12 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
         .find(|(k, _)| *k == cfg.ocr_engine)
         .map(|(_, l)| *l)
         .unwrap_or("本地 OCR（默认）");
-    ctx.dropdown_row(
-        ry,
-        "默认文字识别引擎",
-        ocr_label,
-        DropdownId::OcrEngine,
-        true,
-    );
+    ctx.dropdown_row(ry, "默认识别引擎", ocr_label, DropdownId::OcrEngine, true);
     ry += pt.row_h;
 
     ctx.checkbox_row(
         ry,
-        "首选引擎未配置或不可用时，自动回退至 Windows 原生 OCR",
+        "不可用时回退系统 OCR",
         false,
         cfg.ocr_fallback_windows,
         ControlId::CheckOcrFallback,
@@ -698,32 +818,37 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
     }
 
     // 卡片 2：当前引擎专属参数配置（Windows 原生 OCR 无需参数，不展示空说明卡片）
-    cy += (22.0 * s).round() as i32;
-    ctx.draw_section_title(cy, "引擎参数配置");
-    cy += (40.0 * s).round() as i32;
 
     match cfg.ocr_engine.as_str() {
         "local" => {
-            let c2_h = pt.card_pad_y * 2 + pt.row_h + path_h * 3;
-            draw_panel_card(
-                ctx.surface,
-                PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, c2_h as u32),
-                pt,
-            );
-            let mut r2 = cy + pt.card_pad_y;
-
+            let top = group_hdr(ctx, cy, "快速检测", None);
+            let c1_h = pt.card_pad_y * 2 + pt.row_h + hint_h_px(s);
+            draw_card(ctx, top, c1_h);
+            let r = top + pt.card_pad_y;
             ctx.action_row(
-                r2,
-                "扫描本机 OCR 组件与运行库",
+                r,
+                "扫描本机 OCR 组件",
                 "自动检测路径",
                 124.0,
                 ButtonVariant::Primary,
                 false,
                 ControlId::AutoDetectLocalOcr,
-                true,
+                false,
             );
-            r2 += pt.row_h;
-
+            hint_line(
+                ctx,
+                r + pt.row_h,
+                "自动查找本机已安装的本地 OCR 组件与运行库",
+            );
+            let top2 = group_hdr(
+                ctx,
+                top + c1_h + (22.0 * s).round() as i32,
+                "高级路径",
+                Some("通常无需手动填写，仅在自动检测失败或自定义组件位置时修改"),
+            );
+            let c2_h = pt.card_pad_y * 2 + path_h * 3;
+            draw_card(ctx, top2, c2_h);
+            let mut r2 = top2 + pt.card_pad_y;
             let bridge_actions = ocr_path_actions(
                 PathField::LocalOcrBridge,
                 false,
@@ -738,7 +863,6 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                 &bridge_actions,
                 true,
             );
-
             let exe_actions = ocr_path_actions(
                 PathField::LocalOcrExe,
                 false,
@@ -753,7 +877,6 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                 &exe_actions,
                 true,
             );
-
             let dir_actions = ocr_path_actions(
                 PathField::LocalOcrDir,
                 true,
@@ -768,17 +891,18 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                 &dir_actions,
                 false,
             );
-            cy + c2_h
+            top2 + c2_h
         }
         "pp_ocr" => {
-            let c2_h = pt.card_pad_y * 2 + path_h * 2;
-            draw_panel_card(
-                ctx.surface,
-                PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, c2_h as u32),
-                pt,
+            let top = group_hdr(
+                ctx,
+                cy,
+                "高级路径",
+                Some("通常无需手动填写，仅在自动检测失败或自定义组件位置时修改"),
             );
-            let mut r2 = cy + pt.card_pad_y;
-
+            let c2_h = pt.card_pad_y * 2 + path_h * 2;
+            draw_card(ctx, top, c2_h);
+            let mut r2 = top + pt.card_pad_y;
             let worker_actions = ocr_path_actions(
                 PathField::PpOcrWorker,
                 false,
@@ -793,7 +917,6 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                 &worker_actions,
                 true,
             );
-
             let models_actions = ocr_path_actions(
                 PathField::PpOcrModels,
                 true,
@@ -808,9 +931,10 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                 &models_actions,
                 false,
             );
-            cy + c2_h
+            top + c2_h
         }
         "ai" => {
+            let cy = group_hdr(ctx, cy, "AI 接口配置", None);
             let c2_h = pt.card_pad_y * 2 + pt.row_h * 5;
             draw_panel_card(
                 ctx.surface,
@@ -993,7 +1117,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
     let mut hk_rows = Vec::with_capacity(4 + cfg.hotkey_capture_extra.len());
     hk_rows.push(ShortcutRowKind::Hotkey {
         target: HotkeyTarget::Capture,
-        label: "全局唤起截图（主）".into(),
+        label: "唤起截图（主）".into(),
         display: if cfg.hotkey_capture.is_empty() {
             "未绑定".into()
         } else if view.active_hotkeys.capture == "未绑定" {
@@ -1026,7 +1150,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
     }
     hk_rows.push(ShortcutRowKind::Hotkey {
         target: HotkeyTarget::QuickCopy,
-        label: "一键框选复制到剪贴板".into(),
+        label: "一键框选并复制".into(),
         display: if cfg.hotkey_quick_copy.is_empty() {
             "未绑定".into()
         } else {
@@ -1271,12 +1395,12 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
             "Ctrl+Z / Y",
             "撤销或重做矢量标注（点击已选色块可弹出自定义调色板）",
         ),
-        ("R / Shift+R", "恢复上次截图选区 / 立即重复复制上次选区"),
-        (", / .", "打开截图历史中心查看并复用历史截图"),
         (
             "Shift / C",
             "切换 HEX / RGB 色值格式 / 复制色值（记录最近 10 个）",
         ),
+        ("R / Shift+R", "恢复上次截图选区 / 立即重复复制上次选区"),
+        (", / .", "打开截图历史中心查看并复用历史截图"),
         ("L / G", "对选区或悬停区域启动长截图 / 区域 MP4·GIF 录屏"),
         (
             "T / E / F2",
@@ -1288,81 +1412,52 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
         ),
     ];
     let row_h = (42.0 * s).round() as i32;
-    let card_h = pt.card_pad_y * 2 + row_h * items.len() as i32;
-    draw_panel_card(
-        ctx.surface,
-        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card_h as u32),
-        pt,
-    );
-    let mut ry = cy + pt.card_pad_y;
     let key_w = (146.0 * s).round() as i32;
     let pill_h = (28.0 * s).round() as i32;
-    for (idx, &(k, d)) in items.iter().enumerate() {
-        let pill = PhysicalRect::new(ix, ry + (row_h - pill_h) / 2, key_w as u32, pill_h as u32);
-        ctx.surface.fill_rounded_rect(pill, 6.0 * s, TOOLTIP_KEY_BG);
-        ctx.texts.push(TextRun {
-            x: pill.x,
-            y: pill.y,
-            width: key_w,
-            height: pill_h,
-            text: k.into(),
-            style: TextStyle::UiSemibold,
-            align: TextAlign::Center,
-            color: TOOLBAR_ICON,
-        });
-        ctx.texts.push(TextRun {
-            x: pill.right() + (16.0 * s).round() as i32,
-            y: ry,
-            width: (ctx.inner_w() - key_w - (16.0 * s).round() as i32).max(100),
-            height: row_h,
-            text: d.into(),
-            style: TextStyle::UiBody,
-            align: TextAlign::LeftEllipsis,
-            color: TOOLBAR_ICON,
-        });
-        if idx + 1 < items.len() {
-            ctx.surface
-                .fill_rect(ix, ry + row_h - 1, ctx.inner_w(), 1, PANEL_DIVIDER);
+    for (title, start, end) in [
+        ("选区与精准对齐", 0usize, 5usize),
+        ("标注与取色", 5, 9),
+        ("快捷动作与历史", 9, 14),
+    ] {
+        ctx.draw_section_title(cy, title);
+        cy += (32.0 * s).round() as i32;
+        let slice = &items[start..end];
+        let card_h = pt.card_pad_y * 2 + row_h * slice.len() as i32;
+        draw_card(ctx, cy, card_h);
+        let mut ry = cy + pt.card_pad_y;
+        for (idx, &(k, d)) in slice.iter().enumerate() {
+            let pill =
+                PhysicalRect::new(ix, ry + (row_h - pill_h) / 2, key_w as u32, pill_h as u32);
+            ctx.surface.fill_rounded_rect(pill, 6.0 * s, TOOLTIP_KEY_BG);
+            ctx.texts.push(TextRun {
+                x: pill.x,
+                y: pill.y,
+                width: key_w,
+                height: pill_h,
+                text: k.into(),
+                style: TextStyle::UiSemibold,
+                align: TextAlign::Center,
+                color: TOOLBAR_ICON,
+            });
+            ctx.texts.push(TextRun {
+                x: pill.right() + (16.0 * s).round() as i32,
+                y: ry,
+                width: (ctx.inner_w() - key_w - (16.0 * s).round() as i32).max(100),
+                height: row_h,
+                text: d.into(),
+                style: TextStyle::UiBody,
+                align: TextAlign::LeftEllipsis,
+                color: TOOLBAR_ICON,
+            });
+            if idx + 1 < slice.len() {
+                ctx.surface
+                    .fill_rect(ix, ry + row_h - 1, ctx.inner_w(), 1, PANEL_DIVIDER);
+            }
+            ry += row_h;
         }
-        ry += row_h;
+        cy += card_h + (20.0 * s).round() as i32;
     }
-    cy + card_h
-}
-
-fn render_config_migration_tab(ctx: &mut PageCtx<'_, '_>, cy: i32) -> i32 {
-    let pt = ctx.pt;
-    let card_h = pt.card_pad_y * 2 + pt.row_h * 2;
-    draw_panel_card(
-        ctx.surface,
-        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card_h as u32),
-        pt,
-    );
-    let mut ry = cy + pt.card_pad_y;
-
-    ctx.action_row(
-        ry,
-        "导出当前配置",
-        "导出配置",
-        108.0,
-        ButtonVariant::Primary,
-        false,
-        ControlId::ExportConfig,
-        true,
-    );
-    ry += pt.row_h;
-
-    ctx.action_row(
-        ry,
-        "导入配置文件",
-        "导入配置",
-        108.0,
-        ButtonVariant::Secondary,
-        false,
-        ControlId::ImportConfig,
-        false,
-    );
-
-    cy + card_h
+    cy
 }
 
 fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i32 {
@@ -1582,17 +1677,9 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         }
     }
 
-    // 底部由状态、更新源与配置动作组成，保留功能但降低视觉权重。
-    let footer_y = cy
-        + if compact_buttons {
-            (270.0 * s).round() as i32 + button_h * 2 + button_gap + (12.0 * s).round() as i32
-        } else {
-            (325.0 * s).round() as i32
-        };
-    let footer_x = card_x + (24.0 * s).round() as i32;
+    let footer_y = cy + hero_h - (64.0 * s).round() as i32;
+    let footer_x = inner_x;
     let footer_w = inner_w;
-    ctx.surface
-        .fill_rect(footer_x, footer_y, footer_w, 1, PANEL_DIVIDER);
     let status = if let Some((ok, msg, _)) = view.update_status {
         (msg.clone(), if *ok { SUCCESS_TEXT } else { DANGER })
     } else if view.update_installing {
@@ -1604,101 +1691,25 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
     };
     ctx.texts.push(TextRun {
         x: footer_x,
-        y: footer_y + (9.0 * s).round() as i32,
-        width: if compact_footer {
-            footer_w
-        } else {
-            (footer_w * 55 / 100).max(120)
-        },
+        y: footer_y,
+        width: footer_w,
         height: (24.0 * s).round() as i32,
         text: status.0,
         style: TextStyle::UiCaption,
         align: TextAlign::LeftEllipsis,
         color: status.1,
     });
-    let source = UPDATE_SOURCE_OPTIONS
-        .iter()
-        .find(|(key, _)| *key == view.config.update_source)
-        .map(|(_, label)| *label)
-        .unwrap_or(UPDATE_SOURCE_OPTIONS[0].1);
-    let dropdown_w = if compact_footer {
-        ((footer_w - (8.0 * s).round() as i32) / 2).max(1)
-    } else {
-        (104.0 * s).round() as i32
-    };
-    let dropdown_h = (30.0 * s).round() as i32;
-    let dropdown = PhysicalRect::new(
-        footer_x + footer_w - dropdown_w,
-        footer_y + (if compact_footer { 31.0 } else { 6.0 } * s).round() as i32,
-        dropdown_w as u32,
-        dropdown_h as u32,
-    );
-    draw_modern_button(
-        ctx.surface,
-        dropdown,
-        &format!("{source} ▾"),
-        ButtonStyle {
-            variant: ButtonVariant::Secondary,
-            hovered: ctx.hovered == Some(ControlId::Dropdown(DropdownId::UpdateSource)),
-            disabled: view.update_checking || view.update_installing,
-        },
-        pt,
-        ctx.texts,
-    );
-    if !view.update_checking && !view.update_installing {
-        ctx.hits.push(HitItem {
-            id: ControlId::Dropdown(DropdownId::UpdateSource),
-            rect: dropdown,
-        });
-    }
-    let auto_w = if compact_footer {
-        dropdown_w
-    } else {
-        (92.0 * s).round() as i32
-    };
-    let auto_rect = PhysicalRect::new(
-        if compact_footer {
-            footer_x
-        } else {
-            dropdown.x - auto_w - (8.0 * s).round() as i32
-        },
-        dropdown.y,
-        auto_w as u32,
-        dropdown_h as u32,
-    );
-    let interval_label = UPDATE_INTERVAL_OPTIONS
-        .iter()
-        .find(|(key, _)| *key == view.config.update_check_interval)
-        .map(|(_, label)| *label)
-        .unwrap_or("每天");
-    draw_modern_button(
-        ctx.surface,
-        auto_rect,
-        &format!("{interval_label} ▾"),
-        ButtonStyle {
-            variant: ButtonVariant::Secondary,
-            hovered: ctx.hovered == Some(ControlId::Dropdown(DropdownId::UpdateInterval)),
-            disabled: false,
-        },
-        pt,
-        ctx.texts,
-    );
-    ctx.hits.push(HitItem {
-        id: ControlId::Dropdown(DropdownId::UpdateInterval),
-        rect: auto_rect,
-    });
     if view.update_installing {
         if let Some(progress) = view.download_progress {
-            let bar_y = footer_y + (38.0 * s).round() as i32;
-            let bar_w = footer_w;
+            let bar_y = footer_y + (28.0 * s).round() as i32;
             let bar_h = (3.0 * s).round().max(2.0) as u32;
             ctx.surface.fill_rounded_rect(
-                PhysicalRect::new(footer_x, bar_y, bar_w as u32, bar_h),
+                PhysicalRect::new(footer_x, bar_y, footer_w as u32, bar_h),
                 bar_h as f32 / 2.0,
                 PANEL_DIVIDER,
             );
             if let Some(total) = progress.total {
-                let filled = (bar_w as u64 * progress.received.min(total) / total.max(1)) as u32;
+                let filled = (footer_w as u64 * progress.received.min(total) / total.max(1)) as u32;
                 if filled > 0 {
                     ctx.surface.fill_rounded_rect(
                         PhysicalRect::new(footer_x, bar_y, filled, bar_h),
@@ -1706,70 +1717,67 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
                         pt.accent,
                     );
                 }
-            } else {
-                let moving_w = (bar_w / 4).max(18) as u32;
-                let travel = (bar_w as u32 - moving_w).max(1) as u64;
-                let phase = progress.received / (64 * 1024) % (travel * 2);
-                let x = footer_x + phase.min(travel).min(travel * 2 - phase) as i32;
-                ctx.surface.fill_rounded_rect(
-                    PhysicalRect::new(x, bar_y, moving_w, bar_h),
-                    bar_h as f32 / 2.0,
-                    pt.accent,
-                );
             }
         }
     }
 
-    let links = [
-        ("打开目录", 88, ControlId::OpenConfigDir),
-        ("导出日志", 88, ControlId::ExportLog),
-    ];
-    let link_y = footer_y + (if compact_footer { 69.0 } else { 45.0 } * s).round() as i32;
-    let mut link_x = footer_x;
-    for (index, (label, width, id)) in links.into_iter().enumerate() {
-        let w = if compact_links {
-            ((footer_w - (10.0 * s).round() as i32) / 2).max(1)
-        } else {
-            (width as f32 * s).round() as i32
-        };
-        let link_rect = if compact_links {
-            let row = index as i32 / 2;
-            let col = index as i32 % 2;
-            PhysicalRect::new(
-                footer_x + col * (w + (10.0 * s).round() as i32),
-                link_y + row * (24.0 * s).round() as i32,
-                w as u32,
-                (24.0 * s).round() as u32,
-            )
-        } else {
-            PhysicalRect::new(link_x, link_y, w as u32, (24.0 * s).round() as u32)
-        };
-        ctx.texts.push(TextRun {
-            x: link_rect.x,
-            y: link_rect.y,
-            width: link_rect.width as i32,
-            height: link_rect.height as i32,
-            text: label.into(),
-            style: TextStyle::UiCaption,
-            align: TextAlign::Left,
-            color: TEXT_HINT,
-        });
-        ctx.hits.push(HitItem {
-            id,
-            rect: link_rect,
-        });
-        link_x += w + (10.0 * s).round() as i32;
-    }
+    let mut next_cy = card.bottom() + (20.0 * s).round() as i32;
+    next_cy = group_hdr(ctx, next_cy, "更新设置", None);
+    let uc1_h = pt.card_pad_y * 2 + (pt.row_h + (20.0 * s).round() as i32) * 2;
+    draw_card(ctx, next_cy, uc1_h);
+    let mut ry = next_cy + pt.card_pad_y;
+    let interval_label = UPDATE_INTERVAL_OPTIONS
+        .iter()
+        .find(|(key, _)| *key == view.config.update_check_interval)
+        .map(|(_, label)| *label)
+        .unwrap_or("每天");
+    ctx.dropdown_row(
+        ry,
+        "自动检查更新",
+        interval_label,
+        DropdownId::UpdateInterval,
+        true,
+    );
+    hint_line(ctx, ry + pt.row_h, "定期在后台静默检查新版本");
+    ry += pt.row_h + (20.0 * s).round() as i32;
+    let source_label = UPDATE_SOURCE_OPTIONS
+        .iter()
+        .find(|(key, _)| *key == view.config.update_source)
+        .map(|(_, label)| *label)
+        .unwrap_or(UPDATE_SOURCE_OPTIONS[0].1);
+    ctx.dropdown_row(ry, "更新源", source_label, DropdownId::UpdateSource, false);
+    next_cy += uc1_h + (20.0 * s).round() as i32;
 
-    let footer_bottom = footer_y
-        + (if compact_footer { 98.0 } else { 74.0 } * s).round() as i32
-        + if compact_links {
-            (24.0 * s).round() as i32
-        } else {
-            0
-        };
-    if footer_bottom > card.bottom() {
-        return footer_bottom + (10.0 * s).round() as i32;
-    }
-    card.bottom() + (20.0 * s).round() as i32
+    next_cy = group_hdr(ctx, next_cy, "诊断与支持", None);
+    let uc2_h = pt.card_pad_y * 2 + (pt.row_h + (20.0 * s).round() as i32) * 2;
+    draw_card(ctx, next_cy, uc2_h);
+    let mut r2 = next_cy + pt.card_pad_y;
+    ctx.action_row(
+        r2,
+        "配置与数据目录",
+        "打开目录",
+        96.0,
+        ButtonVariant::Secondary,
+        false,
+        ControlId::OpenConfigDir,
+        true,
+    );
+    hint_line(ctx, r2 + pt.row_h, "快速查看配置文件、历史缓存与日志文件");
+    r2 += pt.row_h + (20.0 * s).round() as i32;
+    ctx.action_row(
+        r2,
+        "导出诊断日志",
+        "导出日志",
+        96.0,
+        ButtonVariant::Secondary,
+        false,
+        ControlId::ExportLog,
+        false,
+    );
+    hint_line(
+        ctx,
+        r2 + pt.row_h,
+        "打包系统环境与最近错误日志，方便反馈问题",
+    );
+    next_cy + uc2_h
 }

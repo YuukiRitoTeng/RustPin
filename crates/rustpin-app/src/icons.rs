@@ -1061,7 +1061,6 @@ pub(crate) enum SettingsIconKind {
     Save,
     Ocr,
     Shortcuts,
-    ConfigMigration,
     About,
 }
 
@@ -1121,18 +1120,6 @@ pub(crate) fn draw_settings_icon(
         }
         SettingsIconKind::Shortcuts => {
             draw_keyboard_icon(surface, cx, cy, box_px, color);
-        }
-        SettingsIconKind::ConfigMigration => {
-            // 双向配置导入/导出箭头（上向右、下向左），视觉体量与侧栏其余图标统一。
-            rasterize_sdf(surface, cx, cy, box_px, color, |p| {
-                let mut d = sd_segment(p, Vec2::new(4.8, 7.8), Vec2::new(19.2, 7.8));
-                d = d.min(sd_segment(p, Vec2::new(15.6, 4.8), Vec2::new(19.2, 7.8)));
-                d = d.min(sd_segment(p, Vec2::new(15.6, 10.8), Vec2::new(19.2, 7.8)));
-                d = d.min(sd_segment(p, Vec2::new(4.8, 16.2), Vec2::new(19.2, 16.2)));
-                d = d.min(sd_segment(p, Vec2::new(8.4, 13.2), Vec2::new(4.8, 16.2)));
-                d = d.min(sd_segment(p, Vec2::new(8.4, 19.2), Vec2::new(4.8, 16.2)));
-                d - hs
-            });
         }
         SettingsIconKind::About => {
             rasterize_sdf(surface, cx, cy, box_px, color, |p| {
@@ -2009,16 +1996,6 @@ mod tests {
                 draw_settings_icon(
                     s,
                     SettingsIconKind::Annotation,
-                    24.0,
-                    24.0,
-                    1.5,
-                    TOOLBAR_ICON,
-                )
-            }),
-            ("settings_config_migration", |s| {
-                draw_settings_icon(
-                    s,
-                    SettingsIconKind::ConfigMigration,
                     24.0,
                     24.0,
                     1.5,

@@ -456,6 +456,8 @@ impl AppController {
                 pin_viewport: None,
                 ui_animation: self.config.ui_animation,
                 glass_effect: self.config.glass_effect,
+                snip_lens_max: self.config.snip_lens_max_factor(),
+                snip_jelly_zeta: self.config.snip_jelly_zeta() as f32,
             },
         ) {
             Ok(overlay) => {
@@ -526,6 +528,8 @@ impl AppController {
                 pin_viewport,
                 ui_animation: self.config.ui_animation,
                 glass_effect: self.config.glass_effect,
+                snip_lens_max: self.config.snip_lens_max_factor(),
+                snip_jelly_zeta: self.config.snip_jelly_zeta() as f32,
             },
         ) {
             Ok(overlay) => {
