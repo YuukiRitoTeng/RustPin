@@ -1365,6 +1365,7 @@ fn pin_chrome_colors() -> PinChromeColors {
     }
 }
 
+#[cfg(test)]
 fn compose_pin_card_premul(
     frame: &CapturedFrame,
     img_w: i32,
