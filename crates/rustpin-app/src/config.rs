@@ -153,6 +153,7 @@ pub struct AppConfig {
     pub glass_effect: bool,
     pub snip_lens_max_pct: u32,
     pub snip_elasticity: u32,
+    pub settings_theme: String,
     pub default_window_snap: bool,
     pub history_limit: usize,
     /// 所有可配置全局快捷键默认不绑定；Win+Shift+S 由独立系统截图钩子处理。
@@ -215,6 +216,7 @@ impl Default for AppConfig {
             glass_effect: true,
             snip_lens_max_pct: 130,
             snip_elasticity: 47,
+            settings_theme: "dark".into(),
             default_window_snap: false,
             history_limit: 50,
             hotkey_capture: String::new(),
@@ -626,6 +628,7 @@ impl AppConfig {
         out.push_str(&format!("ui_animation = {}\n", self.ui_animation));
         out.push_str(&format!("snip_lens_max_pct = {}\n", self.snip_lens_max_pct));
         out.push_str(&format!("snip_elasticity = {}\n", self.snip_elasticity));
+        out.push_str(&format!("settings_theme = \"{}\"\n", self.settings_theme));
         out.push_str(&format!("glass_effect = {}\n", self.glass_effect));
         out.push_str(&format!(
             "default_window_snap = {}\n",
@@ -811,6 +814,12 @@ impl AppConfig {
                 "snip_elasticity" => {
                     if let Ok(v) = val.parse::<u32>() {
                         cfg.snip_elasticity = v.clamp(0, 100);
+                    }
+                }
+                "settings_theme" => {
+                    let s = unescape_toml(val);
+                    if matches!(s.as_str(), "dark" | "light" | "system") {
+                        cfg.settings_theme = s;
                     }
                 }
                 "default_window_snap" => {
@@ -1589,6 +1598,7 @@ mod tests {
             glass_effect: false,
             snip_lens_max_pct: 155,
             snip_elasticity: 83,
+            settings_theme: "light".into(),
             default_window_snap: true,
             history_limit: 80,
             hotkey_capture: "Ctrl+Alt+A".into(),

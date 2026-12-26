@@ -935,49 +935,65 @@ fn cluster_run_bounds(runs: &[TextRun], dc_size: Option<(i32, i32)>) -> Vec<(REC
 pub struct FontSet {
     dwrite_formats: Option<[[IDWriteTextFormat; 3]; TextStyle::COUNT]>,
     gdi_fallback: Option<[HFONT; TextStyle::COUNT]>,
+    prefer_gdi: bool,
 }
 
 impl FontSet {
     pub fn new(scale: f32) -> Self {
+        Self::new_ui_family(scale, FONT_UI_FAMILY)
+    }
+
+    pub fn new_ui_family(scale: f32, ui_family: &str) -> Self {
         let s = scale.clamp(1.0, 3.0);
+        let family_for = |style: TextStyle, default: &'static str| match style {
+            TextStyle::MonoSemibold | TextStyle::MonoRegular => default,
+            _ => ui_family,
+        };
         let dwrite_formats = with_dwrite(|eng| {
             let mut matrix: Vec<[IDWriteTextFormat; 3]> = Vec::with_capacity(TextStyle::COUNT);
             for style in TextStyle::ALL {
                 let (family, size, weight) = style.spec(s);
-                let f_left =
-                    eng.create_format(family, size, weight, false, TextAlign::Left, false)?;
+                let fam = family_for(style, family);
+                let f_left = eng.create_format(fam, size, weight, false, TextAlign::Left, false)?;
                 let f_ellip =
-                    eng.create_format(family, size, weight, false, TextAlign::LeftEllipsis, false)?;
+                    eng.create_format(fam, size, weight, false, TextAlign::LeftEllipsis, false)?;
                 let f_center =
-                    eng.create_format(family, size, weight, false, TextAlign::Center, false)?;
+                    eng.create_format(fam, size, weight, false, TextAlign::Center, false)?;
                 matrix.push([f_left, f_ellip, f_center]);
             }
             matrix.try_into().ok()
         })
         .flatten();
 
-        let gdi_fallback = if dwrite_formats.is_none() {
-            Some(std::array::from_fn(|i| {
-                let (family, size, weight) = TextStyle::ALL[i].spec(s);
-                let gdi_weight = if weight == DWRITE_FONT_WEIGHT_SEMI_BOLD {
-                    FW_SEMIBOLD.0 as i32
-                } else {
-                    FW_NORMAL.0 as i32
-                };
-                create_gdi_font(family, size.round() as i32, gdi_weight)
-            }))
-        } else {
-            None
-        };
+        let gdi_fallback = Some(std::array::from_fn(|i| {
+            let (family, size, weight) = TextStyle::ALL[i].spec(s);
+            let fam = family_for(TextStyle::ALL[i], family);
+            let gdi_weight = if weight == DWRITE_FONT_WEIGHT_SEMI_BOLD {
+                FW_SEMIBOLD.0 as i32
+            } else {
+                FW_NORMAL.0 as i32
+            };
+            create_gdi_font(fam, size.round() as i32, gdi_weight)
+        }));
 
         Self {
             dwrite_formats,
             gdi_fallback,
+            prefer_gdi: false,
         }
     }
 
+    #[cfg(test)]
+    pub fn with_gdi_only(mut self) -> Self {
+        self.prefer_gdi = true;
+        self
+    }
+
     pub fn draw_runs(&self, hdc: HDC, runs: &[TextRun]) {
-        if runs.is_empty() {
+        if runs.is_empty() || self.prefer_gdi {
+            if let Some(fonts) = &self.gdi_fallback {
+                draw_runs_gdi(hdc, fonts, runs);
+            }
             return;
         }
         if let Some(formats) = &self.dwrite_formats {

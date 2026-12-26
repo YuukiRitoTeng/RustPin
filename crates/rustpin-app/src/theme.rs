@@ -146,6 +146,7 @@ pub struct PanelTheme {
     pub btn_h: i32,
     pub dropdown_w: i32,
     pub dropdown_h: i32,
+    #[allow(dead_code)]
     pub checkbox_sz: i32,
     /// 主按钮和选中态颜色。
     pub accent: Rgba,
@@ -155,6 +156,17 @@ pub struct PanelTheme {
     pub border: Rgba,
     /// 输入框、次级按钮和复选框边界色。
     pub control_border: Rgba,
+    pub card_bg: Rgba,
+    pub canvas_bg: Rgba,
+    pub input_bg: Rgba,
+    pub text_primary: Rgba,
+    pub text_muted: Rgba,
+    pub text_hint: Rgba,
+    pub divider: Rgba,
+    pub hover_bg: Rgba,
+    pub nav_active_bg: Rgba,
+    pub toggle_off_bg: Rgba,
+    pub key_bg: Rgba,
 }
 
 impl PanelTheme {
@@ -177,6 +189,17 @@ impl PanelTheme {
             accent_hover: ACCENT_HOVER,
             border: TOOLBAR_BORDER,
             control_border: CONTROL_BORDER,
+            card_bg: WHITE,
+            canvas_bg: PANEL_CANVAS_BG,
+            input_bg: WHITE,
+            text_primary: TOOLBAR_ICON,
+            text_muted: TEXT_MUTED,
+            text_hint: TEXT_HINT,
+            divider: PANEL_DIVIDER,
+            hover_bg: TOOLBAR_HOVER,
+            nav_active_bg: ACCENT,
+            toggle_off_bg: TOOLBAR_ICON_DISABLED,
+            key_bg: TOOLTIP_KEY_BG,
         }
     }
 }

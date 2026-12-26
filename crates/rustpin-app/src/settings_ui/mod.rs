@@ -14,6 +14,8 @@ use std::mem::size_of;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use rustpin_core::{PhysicalPoint, PhysicalRect, Rgba};
 use rustpin_ocr::{detect_local_ocr_paths, AiVisionOcrEngine};
@@ -22,18 +24,20 @@ use rustpin_platform::{
     PlatformError, MAX_EXTRA_CAPTURE_HOTKEYS,
 };
 use tracing::{error, info};
-use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, ERROR_SUCCESS, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
     DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE, DWM_SYSTEMBACKDROP_TYPE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DeleteObject, EndPaint, GetStockObject, InvalidateRect, SetBkColor,
-    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    FF_DONTCARE, FW_NORMAL, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, WHITE_BRUSH,
+    BeginPaint, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject,
+    EndPaint, GetTextFaceW, InvalidateRect, SelectObject, SetBkColor, SetTextColor,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL,
+    HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Controls::{
     BeginBufferedPaint, BufferedPaintSetAlpha, EndBufferedPaint, BPBF_TOPDOWNDIB, MARGINS,
 };
@@ -59,13 +63,13 @@ use crate::canvas::COLOR_PALETTE;
 use crate::config::{apply_auto_start, AnnotationPrefs, AppConfig, DataDirSwitchOutcome};
 use crate::floating_ui::{
     apply_cursor, apply_window_app_icon, blit_surface_with_overlay, draw_modern_button,
-    mouse_point, panel_theme_for_config, track_mouse_leave, window_scale_factor, ButtonStyle,
-    ButtonVariant, CursorKind, WM_MOUSELEAVE,
+    mouse_point, track_mouse_leave, window_scale_factor, ButtonStyle, ButtonVariant, CursorKind,
+    WM_MOUSELEAVE,
 };
 use crate::icons::{draw_settings_icon, SettingsIconKind};
 use crate::render::Surface;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
-use crate::theme::{PANEL_CANVAS_BG, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE};
+use crate::theme::{PanelTheme, WHITE};
 use crate::updater::{
     cached_available_update, check_latest_release, download_and_install,
     set_cached_available_update, sync_cached_from_check_result, DownloadProgress, ReleaseCheck,
@@ -81,9 +85,12 @@ const WM_AI_TEST_DONE: u32 = WM_USER + 61;
 pub const WM_UPDATE_STATE_CHANGED: u32 = WM_USER + 142;
 const TIMER_UPDATE: usize = 103;
 const EM_SETSEL: u32 = 0x00B1;
+const EM_SETCUEBANNER: u32 = WM_USER + 1;
 const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 const TIMER_NOTICE_HIDE: usize = 101;
 const TIMER_RESET_CONFIRM: usize = 102;
+const TIMER_SEARCH_HIGHLIGHT: usize = 104;
+const TIMER_TOGGLE_ANIM: usize = 105;
 const NOTICE_DURATION_MS: u32 = 3500;
 const RESET_CONFIRM_DURATION_MS: u32 = 3500;
 const UPDATE_BADGE_RED: Rgba = Rgba::new(0xEF, 0x44, 0x44, 0xFF);
@@ -92,6 +99,9 @@ pub(super) const UPDATE_INTERVAL_OPTIONS: [(&str, &str); 3] =
     [("daily", "每天"), ("weekly", "每周"), ("manual", "仅手动")];
 
 pub(super) const UPDATE_SOURCE_OPTIONS: [(&str, &str); 1] = [("fork", "GitHub（Fork）")];
+
+pub(super) const SETTINGS_THEME_OPTIONS: [(&str, &str); 3] =
+    [("dark", "深色"), ("light", "浅色"), ("system", "跟随系统")];
 
 enum UpdateEvent {
     Checked(ReleaseCheck),
@@ -220,6 +230,7 @@ impl SettingsTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DropdownId {
+    SettingsTheme,
     UpdateInterval,
     UpdateSource,
     HistoryLimit,
@@ -285,6 +296,7 @@ pub(super) enum SliderId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ControlId {
+    SearchResult(usize),
     Tab(SettingsTab),
     ResetDefaults,
     CheckAutoStart,
@@ -378,10 +390,62 @@ pub(super) struct HitItem {
     pub rect: PhysicalRect,
 }
 
+fn settings_font_family() -> &'static str {
+    static FAMILY: OnceLock<String> = OnceLock::new();
+    FAMILY.get_or_init(|| {
+        let wide: Vec<u16> = "Segoe UI Variable Text"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let hf = CreateFontW(
+                -18,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                CLEARTYPE_QUALITY.0 as u32,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                PCWSTR(wide.as_ptr()),
+            );
+            if hf.0.is_null() {
+                return "Segoe UI".to_string();
+            }
+            let hdc = CreateCompatibleDC(HDC::default());
+            if hdc.0.is_null() {
+                let _ = DeleteObject(hf);
+                return "Segoe UI".to_string();
+            }
+            let prev = SelectObject(hdc, hf);
+            let mut buf = [0u16; 64];
+            let n = GetTextFaceW(hdc, Some(&mut buf));
+            SelectObject(hdc, prev);
+            let _ = DeleteObject(hf);
+            let _ = DeleteDC(hdc);
+            let face = String::from_utf16_lossy(&buf[..n as usize]);
+            if face.contains("Segoe UI Variable") {
+                "Segoe UI Variable Text".to_string()
+            } else {
+                "Segoe UI".to_string()
+            }
+        }
+    })
+}
+
 fn create_edit_font(scale: f32) -> HFONT {
+    let wide: Vec<u16> = settings_font_family()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     unsafe {
         CreateFontW(
-            -(14.5 * scale).round() as i32,
+            -(14.0 * scale).round() as i32,
             0,
             0,
             0,
@@ -394,14 +458,393 @@ fn create_edit_font(scale: f32) -> HFONT {
             CLIP_DEFAULT_PRECIS.0 as u32,
             CLEARTYPE_QUALITY.0 as u32,
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            w!("Microsoft YaHei UI"),
+            PCWSTR(wide.as_ptr()),
         )
     }
 }
 
+fn system_apps_light_theme() -> bool {
+    unsafe {
+        let mut val: u32 = 1;
+        let mut size: u32 = 4;
+        let st = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut val as *mut u32).cast()),
+            Some(&mut size),
+        );
+        if st == ERROR_SUCCESS {
+            val != 0
+        } else {
+            false
+        }
+    }
+}
+
+fn settings_dark_mode(mode: &str) -> bool {
+    match mode {
+        "light" => false,
+        "system" => !system_apps_light_theme(),
+        _ => true,
+    }
+}
+
+fn settings_panel_theme(scale: f32, cfg: &AppConfig) -> PanelTheme {
+    let s = scale.clamp(1.0, 3.0);
+    let dark = settings_dark_mode(&cfg.settings_theme);
+    let base = if dark {
+        PanelTheme::for_scale(s)
+    } else {
+        crate::floating_ui::panel_theme_for_config(s, cfg)
+    };
+    let mut pt = PanelTheme {
+        sidebar_w: (240.0 * s).round() as i32,
+        content_pad: (24.0 * s).round() as i32,
+        card_radius: 8.0 * s,
+        card_pad_x: (20.0 * s).round() as i32,
+        row_h: (50.0 * s).round() as i32,
+        accent: if dark {
+            Rgba::new(0x3D, 0x7B, 0xFD, 0xFF)
+        } else {
+            base.accent
+        },
+        accent_hover: if dark {
+            Rgba::new(0x2E, 0x6B, 0xEB, 0xFF)
+        } else {
+            base.accent_hover
+        },
+        ..base
+    };
+    if dark {
+        pt.card_bg = Rgba::new(0x2A, 0x2C, 0x31, 0xFF);
+        pt.canvas_bg = Rgba::new(0x1E, 0x1F, 0x22, 0xFF);
+        pt.input_bg = Rgba::new(0x33, 0x36, 0x3D, 0xFF);
+        pt.text_primary = Rgba::new(0xE6, 0xE8, 0xEB, 0xFF);
+        pt.text_muted = Rgba::new(0xB5, 0xB9, 0xC0, 0xFF);
+        pt.text_hint = Rgba::new(0x8B, 0x90, 0x99, 0xFF);
+        pt.divider = Rgba::new(0x34, 0x36, 0x3C, 0xFF);
+        pt.hover_bg = Rgba::new(0x33, 0x36, 0x3D, 0xFF);
+        pt.nav_active_bg = Rgba::new(0x33, 0x36, 0x3D, 0xFF);
+        pt.toggle_off_bg = Rgba::new(0x50, 0x53, 0x5C, 0xFF);
+        pt.key_bg = Rgba::new(0x38, 0x3B, 0x43, 0xFF);
+        pt.border = Rgba::new(0x34, 0x36, 0x3C, 0xFF);
+        pt.control_border = Rgba::new(0x40, 0x43, 0x4C, 0xFF);
+    } else {
+        pt.nav_active_bg = Rgba::new(0xE6, 0xF0, 0xFF, 0xFF);
+        pt.toggle_off_bg = Rgba::new(0xD8, 0xDE, 0xE8, 0xFF);
+    }
+    pt
+}
+
+fn sidebar_bg_color(dark: bool) -> Rgba {
+    if dark {
+        Rgba::new(0x23, 0x25, 0x2A, 0xFF)
+    } else {
+        WHITE
+    }
+}
+
+fn colorref_of(c: Rgba) -> COLORREF {
+    COLORREF(u32::from(c.r) | (u32::from(c.g) << 8) | (u32::from(c.b) << 16))
+}
+
+fn search_box_rect(scale: f32) -> PhysicalRect {
+    let s = scale.clamp(1.0, 3.0);
+    let nav_pad = (12.0 * s).round() as i32;
+    let side_w = (240.0 * s).round() as i32;
+    PhysicalRect::new(
+        nav_pad,
+        (12.0 * s).round() as i32,
+        (side_w - nav_pad * 2) as u32,
+        (34.0 * s).round() as u32,
+    )
+}
+
+fn search_edit_inner_rect(scale: f32) -> PhysicalRect {
+    let s = scale.clamp(1.0, 3.0);
+    let b = search_box_rect(s);
+    PhysicalRect::new(
+        b.x + (30.0 * s).round() as i32,
+        b.y + (5.0 * s).round() as i32,
+        (b.width as i32 - (38.0 * s).round() as i32).max(40) as u32,
+        (b.height as i32 - (10.0 * s).round() as i32).max(16) as u32,
+    )
+}
+
+pub(super) const SEARCH_CATALOG: &[(SettingsTab, &str, &str, ControlId)] = &[
+    (
+        SettingsTab::System,
+        "开机自动启动",
+        "登录后台自动运行 启动 自启",
+        ControlId::CheckAutoStart,
+    ),
+    (
+        SettingsTab::System,
+        "启动时显示通知",
+        "启动完成后托盘就绪提示 通知",
+        ControlId::CheckStartupNotification,
+    ),
+    (
+        SettingsTab::System,
+        "毛玻璃效果（截图工具栏与设置窗口）",
+        "模糊 半透明 Acrylic 毛玻璃 背景",
+        ControlId::CheckGlassEffect,
+    ),
+    (
+        SettingsTab::System,
+        "界面弹簧动画",
+        "Q 弹 弹性 动画 回弹 动效",
+        ControlId::CheckUiAnimation,
+    ),
+    (
+        SettingsTab::System,
+        "顶栏放大幅度",
+        "指针滑过图标放大 透镜 lens",
+        ControlId::Slider(SliderId::LensMax),
+    ),
+    (
+        SettingsTab::System,
+        "顶栏弹性",
+        "回弹 阻尼 Q 弹",
+        ControlId::Slider(SliderId::Elasticity),
+    ),
+    (
+        SettingsTab::System,
+        "设置窗口主题",
+        "深色 浅色 跟随系统 外观 配色 暗黑",
+        ControlId::Dropdown(DropdownId::SettingsTheme),
+    ),
+    (
+        SettingsTab::Capture,
+        "默认元素吸附模式",
+        "窗口 最小 UI 元素 吸附 截图",
+        ControlId::Dropdown(DropdownId::SnapMode),
+    ),
+    (
+        SettingsTab::Capture,
+        "显示快捷键提示卡",
+        "快捷键提示 说明卡 截图交互",
+        ControlId::CheckShowGuide,
+    ),
+    (
+        SettingsTab::Capture,
+        "贴图边框与光晕",
+        "主题色光晕 极简灰影 贴图边框",
+        ControlId::Dropdown(DropdownId::PinCardStyle),
+    ),
+    (
+        SettingsTab::Capture,
+        "双击贴图操作",
+        "关闭 还原 双击行为 贴图",
+        ControlId::Dropdown(DropdownId::PinDoubleClick),
+    ),
+    (
+        SettingsTab::Capture,
+        "新建贴图默认置顶",
+        "置顶 桌面贴图 总在最前",
+        ControlId::CheckPinTopmost,
+    ),
+    (
+        SettingsTab::Annotation,
+        "默认线宽",
+        "画笔 粗细 标注 线宽",
+        ControlId::Dropdown(DropdownId::AnnoThickness),
+    ),
+    (
+        SettingsTab::Annotation,
+        "默认文本字号",
+        "字号 文字大小 标注",
+        ControlId::Dropdown(DropdownId::AnnoTextSize),
+    ),
+    (
+        SettingsTab::Annotation,
+        "矩形默认圆角",
+        "圆角 直角 矩形",
+        ControlId::Dropdown(DropdownId::AnnoCornerRadius),
+    ),
+    (
+        SettingsTab::Annotation,
+        "文本抗锯齿描边",
+        "描边 文字抗锯齿 标注",
+        ControlId::CheckTextOutline,
+    ),
+    (
+        SettingsTab::Annotation,
+        "默认水印文案",
+        "平铺 水印 文字",
+        ControlId::Input(InputId::WatermarkText),
+    ),
+    (
+        SettingsTab::Annotation,
+        "水印倾斜角度",
+        "水印 角度 平铺",
+        ControlId::Dropdown(DropdownId::WatermarkAngle),
+    ),
+    (
+        SettingsTab::Annotation,
+        "水印不透明度",
+        "水印 透明度 浓度",
+        ControlId::Dropdown(DropdownId::WatermarkOpacity),
+    ),
+    (
+        SettingsTab::Annotation,
+        "恢复标注默认参数",
+        "重置 标注偏好 默认参数",
+        ControlId::ResetAnnotationPrefs,
+    ),
+    (
+        SettingsTab::Save,
+        "自动保存截图",
+        "截图自动保存 保存规则",
+        ControlId::CheckAutoSave,
+    ),
+    (
+        SettingsTab::Save,
+        "默认保存目录",
+        "截图目录 文件夹 保存位置",
+        ControlId::BrowseFolder(PathField::SaveDir),
+    ),
+    (
+        SettingsTab::Save,
+        "文件命名格式",
+        "日期时间 Unix 时间戳 文件名",
+        ControlId::Dropdown(DropdownId::SaveNameFormat),
+    ),
+    (
+        SettingsTab::Save,
+        "文件名前缀",
+        "前缀 命名",
+        ControlId::Input(InputId::FilePrefix),
+    ),
+    (
+        SettingsTab::Save,
+        "截图历史保留条数",
+        "历史记录 条数 保存历史",
+        ControlId::Dropdown(DropdownId::HistoryLimit),
+    ),
+    (
+        SettingsTab::Save,
+        "配置与数据目录",
+        "数据目录 迁移 存储位置",
+        ControlId::BrowseDataDir,
+    ),
+    (
+        SettingsTab::Save,
+        "导出当前配置",
+        "备份 配置导出",
+        ControlId::ExportConfig,
+    ),
+    (
+        SettingsTab::Save,
+        "导入配置文件",
+        "恢复 配置导入",
+        ControlId::ImportConfig,
+    ),
+    (
+        SettingsTab::Ocr,
+        "默认识别引擎",
+        "OCR 本地 微软 PP-OCR AI 引擎",
+        ControlId::Dropdown(DropdownId::OcrEngine),
+    ),
+    (
+        SettingsTab::Ocr,
+        "不可用时回退系统 OCR",
+        "回退 Windows OCR 识别失败",
+        ControlId::CheckOcrFallback,
+    ),
+    (
+        SettingsTab::Ocr,
+        "桥接程序路径",
+        "本地 OCR 路径 高级",
+        ControlId::BrowseFile(PathField::LocalOcrBridge),
+    ),
+    (
+        SettingsTab::Ocr,
+        "OCR 组件路径",
+        "本地 OCR 路径 高级",
+        ControlId::BrowseFile(PathField::LocalOcrExe),
+    ),
+    (
+        SettingsTab::Ocr,
+        "运行库目录",
+        "本地 OCR 目录 高级",
+        ControlId::BrowseFolder(PathField::LocalOcrDir),
+    ),
+    (
+        SettingsTab::Ocr,
+        "接口协议",
+        "OpenAI Ollama Anthropic 协议",
+        ControlId::Dropdown(DropdownId::AiProtocol),
+    ),
+    (
+        SettingsTab::Ocr,
+        "API Endpoint",
+        "接口地址 端点 AI OCR",
+        ControlId::Input(InputId::AiOcrEndpoint),
+    ),
+    (
+        SettingsTab::Ocr,
+        "视觉模型名称",
+        "模型 model AI",
+        ControlId::Input(InputId::AiOcrModel),
+    ),
+    (
+        SettingsTab::Ocr,
+        "API Key",
+        "密钥 令牌 token 秘钥",
+        ControlId::Input(InputId::AiOcrApiKey),
+    ),
+    (
+        SettingsTab::Shortcuts,
+        "全局截图快捷键",
+        "热键 快捷键 截图 录制 自定义",
+        ControlId::RecordHotkey(HotkeyTarget::Capture),
+    ),
+    (
+        SettingsTab::Shortcuts,
+        "贴图快捷键",
+        "快捷键 贴图 置顶切换 热键",
+        ControlId::RecordHotkey(HotkeyTarget::Pin),
+    ),
+    (
+        SettingsTab::About,
+        "自动检查更新",
+        "更新 检查频率 新版本",
+        ControlId::Dropdown(DropdownId::UpdateInterval),
+    ),
+    (
+        SettingsTab::About,
+        "更新源",
+        "GitHub 更新来源 版本",
+        ControlId::Dropdown(DropdownId::UpdateSource),
+    ),
+    (
+        SettingsTab::About,
+        "导出诊断日志",
+        "日志 诊断 反馈",
+        ControlId::ExportLog,
+    ),
+    (
+        SettingsTab::About,
+        "打开配置目录",
+        "目录 诊断 配置",
+        ControlId::OpenConfigDir,
+    ),
+];
+
 struct SettingsState {
     hwnd: HWND,
     inline_edit: HWND,
+    search_edit: HWND,
+    edit_brush: HBRUSH,
+    edit_brush_dark: Option<bool>,
+    search_query: String,
+    highlight_row: Option<(ControlId, Instant)>,
+    pending_scroll_to: Option<ControlId>,
+    toggle_anim: Option<(ControlId, bool, Instant)>,
     inline_edit_font: HFONT,
     syncing_edit: bool,
     scale: f32,
@@ -660,7 +1103,7 @@ fn open_settings_window_inner(
     let ch = (rc.bottom - rc.top).max(1);
 
     let inline_edit_font = create_edit_font(scale);
-    let inline_edit = unsafe {
+    let (inline_edit, _) = unsafe {
         let edit_style =
             WS_CHILD | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32);
         let ed = CreateWindowExW(
@@ -685,19 +1128,66 @@ fn open_settings_window_inner(
         );
         let orig_proc = SetWindowLongPtrW(ed, GWLP_WNDPROC, inline_edit_proc as *const () as isize);
         SetWindowLongPtrW(ed, GWLP_USERDATA, orig_proc);
-        ed
+        (ed, inline_edit_font)
+    };
+
+    let search_edit = unsafe {
+        let sb = search_edit_inner_rect(scale);
+        let edit_style =
+            WS_CHILD | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+        let sed = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            w!(""),
+            edit_style,
+            sb.x,
+            sb.y,
+            sb.width as i32,
+            sb.height as i32,
+            hwnd,
+            None,
+            hinst,
+            None,
+        )?;
+        SendMessageW(
+            sed,
+            WM_SETFONT,
+            WPARAM(inline_edit_font.0 as usize),
+            LPARAM(1),
+        );
+        let mut cue: Vec<u16> = "搜索设置"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let _ = SendMessageW(
+            sed,
+            EM_SETCUEBANNER,
+            WPARAM(1),
+            LPARAM(cue.as_mut_ptr() as isize),
+        );
+        let orig_sed = SetWindowLongPtrW(sed, GWLP_WNDPROC, inline_edit_proc as *const () as isize);
+        SetWindowLongPtrW(sed, GWLP_USERDATA, orig_sed);
+        let _ = ShowWindow(sed, SW_SHOW);
+        sed
     };
 
     SETTINGS_WIN.with(|slot| {
         *slot.borrow_mut() = Some(SettingsState {
             hwnd,
             inline_edit,
+            search_edit,
+            edit_brush: HBRUSH::default(),
+            edit_brush_dark: None,
+            search_query: String::new(),
+            highlight_row: None,
+            pending_scroll_to: None,
+            toggle_anim: None,
             inline_edit_font,
             syncing_edit: false,
             scale,
             width: cw,
             height: ch,
-            fonts: FontSet::new(scale),
+            fonts: FontSet::new_ui_family(scale, settings_font_family()),
             bgra: vec![0u8; (cw as usize) * (ch as usize) * 4],
             config: current.clone(),
             active_hotkeys,
@@ -930,6 +1420,7 @@ fn sync_acrylic(st: &mut SettingsState) {
         st.acrylic_synced_cfg = Some(st.config.glass_effect);
         unsafe {
             let _ = InvalidateRect(st.inline_edit, None, false);
+            let _ = InvalidateRect(st.search_edit, None, false);
             let _ = InvalidateRect(st.hwnd, None, false);
         }
     }
@@ -1006,6 +1497,12 @@ fn render_settings_inner(st: &mut SettingsState, hdc: HDC) {
         content_w,
         texts,
     } = frame;
+    let pt = settings_panel_theme(s, &st.config);
+    let breadcrumb = if st.search_query.trim().is_empty() {
+        format!("设置 › {}", st.tab.label())
+    } else {
+        format!("设置 › 搜索：{}", st.search_query.trim())
+    };
     let snap = OverlaySnapshot {
         width: w,
         height: h,
@@ -1014,8 +1511,8 @@ fn render_settings_inner(st: &mut SettingsState, hdc: HDC) {
         content_x,
         content_w,
         scale: s,
-        tab_label: st.tab.label(),
-        acrylic: st.acrylic_active,
+        breadcrumb,
+        pt,
         scroll_y: st.scroll_y,
         saved_notice: st.saved_notice.clone(),
         scrollbar_track: st.scrollbar_track,
@@ -1060,7 +1557,8 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
         st.bgra.resize(need_bytes, 0);
     }
 
-    let pt = panel_theme_for_config(st.scale, &st.config);
+    let dark = settings_dark_mode(&st.config.settings_theme);
+    let pt = settings_panel_theme(st.scale, &st.config);
     let s = pt.scale;
     let side_w = pt.sidebar_w;
     let header_h = (60.0 * s).round() as i32;
@@ -1070,38 +1568,60 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
 
     st.hits.clear();
     let mut texts = Vec::with_capacity(56);
+    let mut rescroll = false;
 
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
 
         // 1. 左右两栏底色与分隔线（Acrylic 时铺预乘半透明底色让模糊透出）
+        let bg_alpha = if dark { 216 } else { 204 };
         if st.acrylic_active {
+            let mut sc = sidebar_bg_color(dark);
+            sc.a = bg_alpha;
+            let mut cc = pt.canvas_bg;
+            cc.a = bg_alpha;
             fill_premul_region(
                 surface.pixels_mut(),
                 w,
                 h,
                 PhysicalRect::new(0, 0, side_w as u32, h as u32),
-                Rgba::new(0xFF, 0xFF, 0xFF, 152),
+                sc,
             );
             fill_premul_region(
                 surface.pixels_mut(),
                 w,
                 h,
                 PhysicalRect::new(side_w, 0, (w - side_w).max(0) as u32, h as u32),
-                Rgba::new(0xF5, 0xF6, 0xF8, 152),
+                cc,
             );
         } else {
-            surface.fill_rect(0, 0, side_w, h, WHITE);
-            surface.fill_rect(side_w, 0, w - side_w, h, PANEL_CANVAS_BG);
+            surface.fill_rect(0, 0, side_w, h, sidebar_bg_color(dark));
+            surface.fill_rect(side_w, 0, w - side_w, h, pt.canvas_bg);
         }
-        surface.fill_rect(side_w, 0, 1, h, pt.border);
+        surface.fill_rect(side_w, 0, 1, h, pt.divider);
+
+        // 搜索框外框（原生 EDIT 位于内部）
+        let sb = search_box_rect(s);
+        surface.fill_rounded_rect(sb, 7.0 * s, pt.input_bg);
+        surface.stroke_rounded_rect(sb, 7.0 * s, 1.0, pt.control_border);
+        let mg_cx = sb.x as f32 + 15.0 * s;
+        let mg_cy = sb.y as f32 + sb.height as f32 * 0.5 - 1.0 * s;
+        surface.stroke_circle(mg_cx, mg_cy, 5.0 * s, 1.5 * s, pt.text_hint);
+        surface.draw_line_aa(
+            mg_cx + 3.6 * s,
+            mg_cy + 3.6 * s,
+            mg_cx + 6.5 * s,
+            mg_cy + 6.5 * s,
+            1.5 * s,
+            pt.text_hint,
+        );
 
         // 2. 左侧导航菜单项
         let nav_pad = (12.0 * s).round() as i32;
-        let nav_h = (42.0 * s).round() as i32;
-        let nav_gap = (6.0 * s).round() as i32;
+        let nav_h = (36.0 * s).round() as i32;
+        let nav_gap = (4.0 * s).round() as i32;
         let nav_w = (side_w - nav_pad * 2).max(60);
-        let mut ny = (16.0 * s).round() as i32;
+        let mut ny = sb.bottom() + (12.0 * s).round() as i32;
         let has_update_badge = st.config.auto_check_update
             && (st.update_available.is_some() || cached_available_update().is_some());
         for tab in SettingsTab::ALL {
@@ -1109,30 +1629,30 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
             let active = st.tab == tab;
             let hovered = st.hovered == Some(ControlId::Tab(tab));
             if active {
-                surface.fill_rounded_rect(rect, 8.0 * s, pt.accent);
+                surface.fill_rounded_rect(rect, 6.0 * s, pt.nav_active_bg);
             } else if hovered {
-                surface.fill_rounded_rect(rect, 8.0 * s, TOOLBAR_HOVER);
+                surface.fill_rounded_rect(rect, 6.0 * s, pt.hover_bg);
             }
-            let fg = if active { WHITE } else { TOOLBAR_ICON };
+            let fg = if active {
+                pt.text_primary
+            } else {
+                pt.text_muted
+            };
             draw_tab_icon(
                 &mut surface,
                 tab,
-                rect.x as f32 + 22.0 * s,
+                rect.x as f32 + 20.0 * s,
                 rect.y as f32 + rect.height as f32 * 0.5,
                 s,
                 fg,
             );
             texts.push(TextRun {
-                x: rect.x + (40.0 * s).round() as i32,
+                x: rect.x + (38.0 * s).round() as i32,
                 y: rect.y,
-                width: (nav_w - (48.0 * s).round() as i32).max(40),
+                width: (nav_w - (46.0 * s).round() as i32).max(40),
                 height: nav_h,
                 text: tab.label().into(),
-                style: if active {
-                    TextStyle::UiBodySemibold
-                } else {
-                    TextStyle::UiBody
-                },
+                style: TextStyle::UiBody,
                 align: TextAlign::Left,
                 color: fg,
             });
@@ -1191,6 +1711,7 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
         let start_y = header_h + (10.0 * s).round() as i32 - st.scroll_y;
         let content_hit_start = st.hits.len();
         let tab = st.tab;
+        let search_q = st.search_query.trim().to_string();
         let view = TabView {
             config: &st.config,
             active_hotkeys: &st.active_hotkeys,
@@ -1215,14 +1736,46 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
                 hovered: st.hovered,
                 open_dropdown: st.open_dropdown,
                 focused_input: st.focused_input,
+                toggle_anim: st.toggle_anim.map(|(cid, target, start)| {
+                    let t = (start.elapsed().as_secs_f32() / 0.12).clamp(0.0, 1.0);
+                    let eased = 1.0 - (1.0 - t) * (1.0 - t);
+                    (cid, if target { eased } else { 1.0 - eased })
+                }),
             };
-            render_active_tab(tab, &mut ctx, &view, start_y)
+            if !search_q.is_empty() {
+                render_search_results(&mut ctx, &search_q, start_y)
+            } else {
+                render_active_tab(tab, &mut ctx, &view, start_y)
+            }
         };
 
         let total_content_h = cy + st.scroll_y + (28.0 * s).round() as i32;
         st.max_scroll = (total_content_h - h).max(0);
         if st.scroll_y > st.max_scroll {
             st.scroll_y = st.max_scroll;
+        }
+
+        if let Some(target) = st.pending_scroll_to.take() {
+            if let Some(hit) = st.hits[content_hit_start..]
+                .iter()
+                .find(|h| h.id == target)
+                .copied()
+            {
+                let unscrolled_y = hit.rect.y + st.scroll_y;
+                let want = (unscrolled_y - header_h - (12.0 * s).round() as i32).max(0);
+                let clamped = want.min(st.max_scroll);
+                if clamped != st.scroll_y {
+                    st.scroll_y = clamped;
+                    rescroll = true;
+                }
+            }
+        }
+        if let Some((target, start)) = st.highlight_row {
+            if start.elapsed().as_secs_f32() < 1.0 {
+                if let Some(hit) = st.hits[content_hit_start..].iter().find(|h| h.id == target) {
+                    surface.stroke_rounded_rect(hit.rect, 6.0 * s, 2.0 * s, pt.accent);
+                }
+            }
         }
 
         // 将可滚动内容区的命中矩形裁切至吸顶标题栏下方视口，防止滚出顶部的控件被误点。
@@ -1275,6 +1828,9 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
         }
     }
 
+    if rescroll {
+        return render_settings_base(st);
+    }
     SettingsBaseFrame {
         w,
         h,
@@ -1285,6 +1841,88 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
         content_w,
         texts,
     }
+}
+
+pub(super) fn search_settings(query: &str) -> Vec<(usize, SettingsTab, &'static str, ControlId)> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    SEARCH_CATALOG
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, label, desc, _))| {
+            label.to_lowercase().contains(&q) || desc.to_lowercase().contains(&q)
+        })
+        .map(|(i, (t, label, _, id))| (i, *t, *label, *id))
+        .collect()
+}
+
+fn render_search_results(ctx: &mut PageCtx<'_, '_>, query: &str, start_y: i32) -> i32 {
+    let s = ctx.scale();
+    let results = search_settings(query);
+    ctx.draw_section_title(start_y, &format!("搜索结果（{} 项）", results.len()));
+    let cy = start_y + (30.0 * s).round() as i32;
+    if results.is_empty() {
+        ctx.texts.push(TextRun {
+            x: ctx.content_x,
+            y: cy,
+            width: ctx.content_w,
+            height: (40.0 * s).round() as i32,
+            text: "未找到匹配的设置项，换个关键词试试".into(),
+            style: TextStyle::UiBody,
+            align: TextAlign::Left,
+            color: ctx.pt.text_hint,
+        });
+        return cy + (48.0 * s).round() as i32;
+    }
+    let pad = ctx.pt.card_pad_y;
+    let row_h = (66.0 * s).round() as i32;
+    let card_h = pad * 2 + row_h * results.len() as i32;
+    ctx.surface.fill_rounded_rect(
+        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card_h as u32),
+        ctx.pt.card_radius,
+        ctx.pt.card_bg,
+    );
+    let mut ry = cy + pad;
+    for (pos, (cat_idx, tab, label, _)) in results.iter().enumerate() {
+        let rect = PhysicalRect::new(ctx.inner_x(), ry, ctx.inner_w() as u32, row_h as u32);
+        ctx.texts.push(TextRun {
+            x: rect.x,
+            y: ry,
+            width: rect.width as i32,
+            height: (38.0 * s).round() as i32,
+            text: format!("{} › {}", tab.label(), label),
+            style: TextStyle::UiBody,
+            align: TextAlign::Left,
+            color: ctx.pt.text_primary,
+        });
+        ctx.texts.push(TextRun {
+            x: rect.x,
+            y: ry + (36.0 * s).round() as i32,
+            width: rect.width as i32,
+            height: (22.0 * s).round() as i32,
+            text: "点击跳转并定位到该项".into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::Left,
+            color: ctx.pt.text_hint,
+        });
+        if pos + 1 < results.len() {
+            ctx.surface
+                .fill_rect(rect.x, ry + row_h - 1, rect.width as i32, 1, ctx.pt.divider);
+        }
+        ctx.hits.push(HitItem {
+            id: ControlId::SearchResult(*cat_idx),
+            rect: PhysicalRect::new(
+                ctx.content_x,
+                ry - pad / 2,
+                ctx.content_w as u32,
+                (row_h + pad / 2) as u32,
+            ),
+        });
+        ry += row_h;
+    }
+    cy + card_h
 }
 
 fn hit_control(hits: &[HitItem], pt: PhysicalPoint) -> Option<ControlId> {
@@ -1318,13 +1956,20 @@ unsafe extern "system" fn settings_wnd_proc(
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     st.scale = window_scale_factor(hwnd);
-                    st.fonts = FontSet::new(st.scale);
+                    st.fonts = FontSet::new_ui_family(st.scale, settings_font_family());
                     let new_font = create_edit_font(st.scale);
-                    SendMessageW(
-                        st.inline_edit,
-                        WM_SETFONT,
-                        WPARAM(new_font.0 as usize),
-                        LPARAM(1),
+                    for ed in [st.inline_edit, st.search_edit] {
+                        SendMessageW(ed, WM_SETFONT, WPARAM(new_font.0 as usize), LPARAM(1));
+                        let _ = InvalidateRect(ed, None, false);
+                    }
+                    let sb = search_edit_inner_rect(st.scale);
+                    let _ = MoveWindow(
+                        st.search_edit,
+                        sb.x,
+                        sb.y,
+                        sb.width as i32,
+                        sb.height as i32,
+                        true,
                     );
                     let _ = DeleteObject(st.inline_edit_font);
                     st.inline_edit_font = new_font;
@@ -1333,6 +1978,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     st.width = (rc.right - rc.left).max(1);
                     st.height = (rc.bottom - rc.top).max(1);
                     st.open_dropdown = None;
+                    st.edit_brush_dark = None;
                 }
             });
             let _ = InvalidateRect(hwnd, None, false);
@@ -1340,9 +1986,29 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut _);
-            SetBkColor(hdc, COLORREF(0x00FF_FFFF));
-            SetTextColor(hdc, COLORREF(0x0029_231F));
-            LRESULT(GetStockObject(WHITE_BRUSH).0 as isize)
+            let mut brush = HBRUSH::default();
+            SETTINGS_WIN.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        let dark = settings_dark_mode(&st.config.settings_theme);
+                        let pt = settings_panel_theme(st.scale, &st.config);
+                        if st.edit_brush_dark != Some(dark) || st.edit_brush.0.is_null() {
+                            if !st.edit_brush.0.is_null() {
+                                let _ = DeleteObject(st.edit_brush);
+                            }
+                            st.edit_brush = CreateSolidBrush(colorref_of(pt.input_bg));
+                            st.edit_brush_dark = Some(dark);
+                        }
+                        SetBkColor(hdc, colorref_of(pt.input_bg));
+                        SetTextColor(hdc, colorref_of(pt.text_primary));
+                        brush = st.edit_brush;
+                    }
+                }
+            });
+            if brush.0.is_null() {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            LRESULT(brush.0 as isize)
         }
         WM_COMMAND => {
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
@@ -1366,6 +2032,10 @@ unsafe extern "system" fn settings_wnd_proc(
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
                         }
+                    } else if ctrl == st.search_edit && code == EN_CHANGE && !st.syncing_edit {
+                        st.search_query = read_edit_text(st.search_edit);
+                        st.scroll_y = 0;
+                        let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
             });
@@ -1500,6 +2170,19 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.confirm_reset = false;
                             let _ = InvalidateRect(hwnd, None, false);
                         }
+                    } else if timer_id == TIMER_SEARCH_HIGHLIGHT {
+                        let _ = KillTimer(hwnd, TIMER_SEARCH_HIGHLIGHT);
+                        st.highlight_row = None;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    } else if timer_id == TIMER_TOGGLE_ANIM {
+                        let keep = st
+                            .toggle_anim
+                            .is_some_and(|(_, _, start)| start.elapsed().as_secs_f32() < 0.12);
+                        if !keep {
+                            st.toggle_anim = None;
+                            let _ = KillTimer(hwnd, TIMER_TOGGLE_ANIM);
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
             });
@@ -1610,6 +2293,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         clear_reset_confirm(st);
                     }
 
+                    let pre_cfg = st.config.clone();
                     match hit.map(|h| (h.id, h.rect)) {
                         Some((ControlId::Slider(sid), rect)) => {
                             st.open_dropdown = None;
@@ -1650,6 +2334,21 @@ unsafe extern "system" fn settings_wnd_proc(
                                 st.open_dropdown = None;
                             } else {
                                 st.open_dropdown = Some((dd_id, rect));
+                            }
+                        }
+                        Some((ControlId::SearchResult(idx), _)) => {
+                            if let Some(&(tab, _, _, ctrl)) = SEARCH_CATALOG.get(idx) {
+                                st.open_dropdown = None;
+                                st.tab = tab;
+                                st.scroll_y = 0;
+                                st.search_query.clear();
+                                st.syncing_edit = true;
+                                let _ = SetWindowTextW(st.search_edit, &HSTRING::from(""));
+                                st.syncing_edit = false;
+                                st.highlight_row = Some((ctrl, Instant::now()));
+                                st.pending_scroll_to = Some(ctrl);
+                                let _ = SetTimer(hwnd, TIMER_SEARCH_HIGHLIGHT, 1000, None);
+                                let _ = SetFocus(hwnd);
                             }
                         }
                         Some((ControlId::Tab(tab), _)) => {
@@ -1991,6 +2690,61 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.open_dropdown = None;
                         }
                     }
+                    if st.config.ui_animation {
+                        let toggled = [
+                            (
+                                ControlId::CheckAutoStart,
+                                pre_cfg.auto_start,
+                                st.config.auto_start,
+                            ),
+                            (
+                                ControlId::CheckStartupNotification,
+                                pre_cfg.notify_on_startup,
+                                st.config.notify_on_startup,
+                            ),
+                            (
+                                ControlId::CheckAutoSave,
+                                pre_cfg.auto_save,
+                                st.config.auto_save,
+                            ),
+                            (
+                                ControlId::CheckShowGuide,
+                                pre_cfg.show_shortcut_guide,
+                                st.config.show_shortcut_guide,
+                            ),
+                            (
+                                ControlId::CheckUiAnimation,
+                                pre_cfg.ui_animation,
+                                st.config.ui_animation,
+                            ),
+                            (
+                                ControlId::CheckGlassEffect,
+                                pre_cfg.glass_effect,
+                                st.config.glass_effect,
+                            ),
+                            (
+                                ControlId::CheckPinTopmost,
+                                pre_cfg.pin_default_topmost,
+                                st.config.pin_default_topmost,
+                            ),
+                            (
+                                ControlId::CheckTextOutline,
+                                pre_cfg.annotation.text_outline,
+                                st.config.annotation.text_outline,
+                            ),
+                            (
+                                ControlId::CheckOcrFallback,
+                                pre_cfg.ocr_fallback_windows,
+                                st.config.ocr_fallback_windows,
+                            ),
+                        ]
+                        .into_iter()
+                        .find(|(cid, old, new)| old != new && hit.is_some_and(|h| h.id == *cid));
+                        if let Some((cid, _, new_v)) = toggled {
+                            st.toggle_anim = Some((cid, new_v, Instant::now()));
+                            let _ = SetTimer(hwnd, TIMER_TOGGLE_ANIM, 16, None);
+                        }
+                    }
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             });
@@ -2082,10 +2836,18 @@ unsafe extern "system" fn settings_wnd_proc(
             let _ = KillTimer(hwnd, TIMER_UPDATE);
             let _ = KillTimer(hwnd, TIMER_NOTICE_HIDE);
             let _ = KillTimer(hwnd, TIMER_RESET_CONFIRM);
-            let font =
-                SETTINGS_WIN.with(|slot| slot.borrow_mut().take().map(|st| st.inline_edit_font));
-            if let Some(f) = font {
+            let _ = KillTimer(hwnd, TIMER_SEARCH_HIGHLIGHT);
+            let _ = KillTimer(hwnd, TIMER_TOGGLE_ANIM);
+            let cleanup = SETTINGS_WIN.with(|slot| {
+                slot.borrow_mut()
+                    .take()
+                    .map(|st| (st.inline_edit_font, st.edit_brush))
+            });
+            if let Some((f, brush)) = cleanup {
                 let _ = DeleteObject(f);
+                if !brush.0.is_null() {
+                    let _ = DeleteObject(brush);
+                }
             }
             crate::memory::reclaim_after_transient_close();
             LRESULT(0)
@@ -2264,6 +3026,15 @@ unsafe fn poll_update_events(hwnd: HWND) -> LRESULT {
 
 fn apply_dropdown_choice(st: &mut SettingsState, dd_id: DropdownId, idx: usize) {
     match dd_id {
+        DropdownId::SettingsTheme => {
+            if let Some(&(key, _)) = SETTINGS_THEME_OPTIONS.get(idx) {
+                st.config.settings_theme = key.to_string();
+                st.edit_brush_dark = None;
+                persist_config(st, "设置窗口主题已保存", false);
+                let _ = unsafe { InvalidateRect(st.inline_edit, None, false) };
+                let _ = unsafe { InvalidateRect(st.search_edit, None, false) };
+            }
+        }
         DropdownId::HistoryLimit => {
             if let Some(&(v, _)) = HISTORY_LIMIT_OPTIONS.get(idx) {
                 st.config.history_limit = v;
@@ -2725,6 +3496,61 @@ mod polish_tests {
     }
 
     #[test]
+    fn settings_theme_and_three_modes_render_all_seven_tabs_across_dpi() {
+        assert_eq!(AppConfig::default().settings_theme, "dark");
+        for mode in ["dark", "light", "system"] {
+            for tab in SettingsTab::ALL {
+                let mut st = bench_state(1.5, 1350, 975);
+                st.config.settings_theme = mode.into();
+                st.tab = tab;
+                let f = render_settings_base(&mut st);
+                assert!(
+                    !f.texts.is_empty(),
+                    "{mode} {:?} produced no text",
+                    tab.label()
+                );
+                assert_eq!(f.side_w, 360);
+                for hit in &st.hits {
+                    assert!(hit.rect.right() <= st.width && hit.rect.bottom() <= st.height);
+                }
+            }
+        }
+        for scale in [1.0f32, 1.5, 2.0] {
+            for dark in [true, false] {
+                for tab in SettingsTab::ALL {
+                    let w = (1200.0 * scale) as i32;
+                    let h = (760.0 * scale) as i32;
+                    let mut st = bench_state(scale, w, h);
+                    st.acrylic_active = false;
+                    st.config.settings_theme = if dark { "dark" } else { "light" }.into();
+                    st.tab = tab;
+                    let f = render_settings_base(&mut st);
+                    assert!(!f.texts.is_empty());
+                    for hit in &st.hits {
+                        assert!(hit.rect.x >= 0 && hit.rect.y >= 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_settings_pure_function_matches_labels_and_descriptions() {
+        assert!(search_settings("").is_empty());
+        assert!(search_settings("   ").is_empty());
+        let m = search_settings("毛玻璃");
+        assert!(m.iter().any(|(_, _, label, _)| label.contains("毛玻璃")));
+        assert!(search_settings("OCR")
+            .iter()
+            .any(|(_, t, _, _)| *t == SettingsTab::Ocr));
+        assert!(search_settings("ocr").len() >= search_settings("OCR").len() / 2);
+        let themes = search_settings("主题");
+        assert!(themes
+            .iter()
+            .any(|(_, _, label, _)| *label == "设置窗口主题"));
+    }
+
+    #[test]
     fn snip_slider_mapping_formulas_match_spec() {
         let mut cfg = AppConfig::default();
         assert!((cfg.snip_lens_max_factor() - 1.30).abs() < 1e-6);
@@ -2742,12 +3568,19 @@ mod polish_tests {
         SettingsState {
             hwnd: HWND::default(),
             inline_edit: HWND::default(),
+            search_edit: HWND::default(),
+            edit_brush: HBRUSH::default(),
+            edit_brush_dark: None,
+            search_query: String::new(),
+            highlight_row: None,
+            pending_scroll_to: None,
+            toggle_anim: None,
             inline_edit_font: windows::Win32::Graphics::Gdi::HFONT::default(),
             syncing_edit: false,
             scale,
             width: w,
             height: h,
-            fonts: FontSet::new(scale),
+            fonts: FontSet::new_ui_family(scale, settings_font_family()),
             bgra: vec![0u8; (w as usize) * (h as usize) * 4],
             config: cfg,
             active_hotkeys: ActiveHotkeys {
@@ -2848,6 +3681,57 @@ mod polish_tests {
                         "settings base pixel frame too slow: {base_ms:.3}ms"
                     );
                 }
+            }
+            SelectObject(mem_dc, prev);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(mem_dc);
+            let _ = windows::Win32::Graphics::Gdi::ReleaseDC(HWND::default(), screen_dc);
+        }
+    }
+
+    #[test]
+    #[ignore = "export dark settings PNG screenshot"]
+    fn export_dark_settings_screenshot_png() {
+        unsafe {
+            let screen_dc = windows::Win32::Graphics::Gdi::GetDC(HWND::default());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let mut bits = std::ptr::null_mut();
+            let (w, h) = (1350i32, 900i32);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let prev = SelectObject(mem_dc, bmp);
+            for (name, tab, theme) in [
+                ("dark_system", SettingsTab::System, "dark"),
+                ("dark_capture", SettingsTab::Capture, "dark"),
+                ("light_system", SettingsTab::System, "light"),
+            ] {
+                let mut st = bench_state(1.5, w, h);
+                st.config.settings_theme = theme.into();
+                st.acrylic_active = false;
+                st.tab = tab;
+                st.fonts = FontSet::new_ui_family(1.5, "WenQuanYi Micro Hei").with_gdi_only();
+                std::fs::create_dir_all("C:/v106-shot").ok();
+                render_settings_inner(&mut st, mem_dc);
+                let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+                let frame = rustpin_core::CapturedFrame {
+                    bounds: PhysicalRect::new(0, 0, w as u32, h as u32),
+                    bgra: px.to_vec(),
+                };
+                let png = frame.encode_png().expect("encode png");
+                let path = format!("C:/v106-shot/{name}.png");
+                std::fs::write(&path, &png).expect("write png");
+                println!("WROTE_PNG {path}");
             }
             SelectObject(mem_dc, prev);
             let _ = DeleteObject(bmp);
