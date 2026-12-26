@@ -937,15 +937,22 @@ pub fn render_monitor_incremental(
             vis.rect.width,
             vis.rect.height,
         );
-        push_clamped(
-            &mut curr_rects[LAYER_TOOLBAR],
-            shadow_bounds(vis_local, (3.0 * scale).round() as i32),
-            mon_local,
+        let pad_vis = PhysicalRect::new(
+            vis_local.x - 16,
+            vis_local.y - 16,
+            vis_local.width + 32,
+            vis_local.height + 32,
         );
+        push_clamped(&mut curr_rects[LAYER_TOOLBAR], pad_vis, mon_local);
         if let Some((tip_rect, _)) = system_snip_tooltip_visual(session, mb, scale, Some(&vis)) {
             push_clamped(
                 &mut curr_rects[LAYER_TOOLBAR],
-                shadow_bounds(tip_rect, (2.5 * scale).round() as i32),
+                PhysicalRect::new(
+                    tip_rect.x - 16,
+                    tip_rect.y - 16,
+                    tip_rect.width + 32,
+                    tip_rect.height + 32,
+                ),
                 mon_local,
             );
         }
