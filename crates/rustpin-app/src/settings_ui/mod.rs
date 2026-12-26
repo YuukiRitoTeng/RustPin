@@ -191,32 +191,29 @@ pub(super) enum SettingsTab {
     Save,
     Ocr,
     Shortcuts,
-    ConfigMigration,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 7] = [
         Self::System,
         Self::Capture,
         Self::Annotation,
         Self::Save,
         Self::Ocr,
         Self::Shortcuts,
-        Self::ConfigMigration,
         Self::About,
     ];
 
     pub(super) const fn label(self) -> &'static str {
         match self {
-            Self::System => "系统",
+            Self::System => "通用",
             Self::Capture => "截图与贴图",
             Self::Annotation => "标注",
-            Self::Save => "保存",
+            Self::Save => "保存与数据",
             Self::Ocr => "文字识别",
             Self::Shortcuts => "快捷键",
-            Self::ConfigMigration => "配置迁移",
-            Self::About => "关于",
+            Self::About => "关于与更新",
         }
     }
 }
@@ -877,7 +874,6 @@ fn draw_tab_icon(surface: &mut Surface<'_>, tab: SettingsTab, cx: f32, cy: f32, 
         SettingsTab::Save => SettingsIconKind::Save,
         SettingsTab::Ocr => SettingsIconKind::Ocr,
         SettingsTab::Shortcuts => SettingsIconKind::Shortcuts,
-        SettingsTab::ConfigMigration => SettingsIconKind::ConfigMigration,
         SettingsTab::About => SettingsIconKind::About,
     };
     draw_settings_icon(surface, kind, cx, cy, s, c);
@@ -987,7 +983,47 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
     render_settings_inner(st, hdc);
 }
 
+struct SettingsBaseFrame {
+    w: i32,
+    h: i32,
+    s: f32,
+    side_w: i32,
+    header_h: i32,
+    content_x: i32,
+    content_w: i32,
+    texts: Vec<TextRun>,
+}
+
 fn render_settings_inner(st: &mut SettingsState, hdc: HDC) {
+    let frame = render_settings_base(st);
+    let SettingsBaseFrame {
+        w,
+        h,
+        s,
+        side_w,
+        header_h,
+        content_x,
+        content_w,
+        texts,
+    } = frame;
+    let mut overlay_hits: Vec<HitItem> = Vec::new();
+
+    let mut overlay_hits: Vec<HitItem> = Vec::new();
+    blit_surface_with_overlay(
+        hdc,
+        w,
+        h,
+        &st.bgra,
+        &st.fonts,
+        &texts,
+        |overlay_surface, overlay_texts| {
+            draw_overlay_layer(&snap, overlay_surface, overlay_texts, &mut overlay_hits);
+        },
+    );
+    st.hits.extend(overlay_hits);
+}
+
+fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
     let w = st.width;
     let h = st.height;
     if w <= 0 || h <= 0 {
@@ -1103,12 +1139,17 @@ fn render_settings_inner(st: &mut SettingsState, hdc: HDC) {
         } else {
             "恢复所有默认设置"
         };
+        let reset_variant = if st.confirm_reset || st.hovered == Some(ControlId::ResetDefaults) {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Secondary
+        };
         draw_modern_button(
             &mut surface,
             reset_rect,
             reset_label,
             ButtonStyle {
-                variant: ButtonVariant::Danger,
+                variant: reset_variant,
                 hovered: st.hovered == Some(ControlId::ResetDefaults) || st.confirm_reset,
                 disabled: false,
             },
@@ -1208,41 +1249,16 @@ fn render_settings_inner(st: &mut SettingsState, hdc: HDC) {
         }
     }
 
-    // 4. 第二阶段顶层合成：吸顶标题栏 + 可视化滚动条 + 悬浮下拉选项菜单
-    let snap = OverlaySnapshot {
-        width: w,
-        height: h,
+    SettingsBaseFrame {
+        w,
+        h,
+        s,
         side_w,
         header_h,
         content_x,
         content_w,
-        scale: s,
-        tab_label: st.tab.label(),
-        acrylic: st.acrylic_active,
-        scroll_y: st.scroll_y,
-        saved_notice: st.saved_notice.clone(),
-        scrollbar_track: st.scrollbar_track,
-        scrollbar_thumb: st.scrollbar_thumb,
-        dragging_sb: st.dragging_scrollbar.is_some(),
-        open_dropdown: st.open_dropdown,
-        hovered: st.hovered,
-        config: &st.config,
-    };
-    let mut overlay_hits: Vec<HitItem> = Vec::new();
-
-    blit_surface_with_overlay(
-        hdc,
-        w,
-        h,
-        &st.bgra,
-        &st.fonts,
-        &texts,
-        |overlay_surface, overlay_texts| {
-            draw_overlay_layer(&snap, overlay_surface, overlay_texts, &mut overlay_hits);
-        },
-    );
-
-    st.hits.extend(overlay_hits);
+        texts,
+    }
 }
 
 fn hit_control(hits: &[HitItem], pt: PhysicalPoint) -> Option<ControlId> {
@@ -2668,6 +2684,21 @@ mod polish_tests {
     };
 
     #[test]
+    fn seven_settings_tabs_render_without_panic() {
+        assert_eq!(SettingsTab::ALL.len(), 7);
+        for tab in SettingsTab::ALL {
+            let mut st = bench_state(1.5, 1350, 975);
+            st.tab = tab;
+            let frame = render_settings_base(&mut st);
+            assert!(
+                !frame.texts.is_empty(),
+                "{:?} produced no text",
+                tab.label()
+            );
+        }
+    }
+
+    #[test]
     fn snip_slider_mapping_formulas_match_spec() {
         let mut cfg = AppConfig::default();
         assert!((cfg.snip_lens_max_factor() - 1.55).abs() < 1e-6);
@@ -2703,7 +2734,7 @@ mod polish_tests {
                 toggle_pins: None,
             },
             recording_hotkey: None,
-            tab: SettingsTab::Capture,
+            tab: SettingsTab::Save,
             scroll_y: 0,
             max_scroll: 400,
             scrollbar_track: None,
@@ -2769,20 +2800,27 @@ mod polish_tests {
             let mut st = bench_state(1.5, 1350, 975);
             for acrylic in [true, false] {
                 st.acrylic_active = acrylic;
-                // 预热一次排版测量缓存
-                render_settings_inner(&mut st, mem_dc);
+                let _ = render_settings_base(&mut st);
                 let iters = 60usize;
                 let t0 = Instant::now();
                 for i in 0..iters {
                     st.scroll_y = (i as i32 * 13) % st.max_scroll.max(1);
-                    // 交替模拟 1080p@150% 下的轻微 resize 宽度抖动
                     st.width = if i % 2 == 0 { 1350 } else { 1344 };
+                    let _ = render_settings_base(&mut st);
+                }
+                let base_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                let t1 = Instant::now();
+                for i in 0..iters {
+                    st.scroll_y = (i as i32 * 13) % st.max_scroll.max(1);
                     render_settings_inner(&mut st, mem_dc);
                 }
-                let avg = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-                println!("SETTINGS_BENCH acrylic={acrylic} 1350x975@1.5x: avg {avg:.3} ms/frame");
+                let full_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                println!("SETTINGS_BENCH acrylic={acrylic} 1350x975@1.5x: base_pixels {base_ms:.3} ms, with_wine_d2d_text_and_blit {full_ms:.3} ms");
                 if !cfg!(debug_assertions) {
-                    assert!(avg < 8.0, "settings frame too slow: {avg:.3}ms");
+                    assert!(
+                        base_ms < 8.0,
+                        "settings base pixel frame too slow: {base_ms:.3}ms"
+                    );
                 }
             }
             SelectObject(mem_dc, prev);

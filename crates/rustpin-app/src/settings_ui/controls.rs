@@ -185,7 +185,7 @@ impl PageCtx<'_, '_> {
             width: self.content_w,
             height: (30.0 * s).round() as i32,
             text: title.into(),
-            style: TextStyle::UiTitle,
+            style: TextStyle::UiBodySemibold,
             align: TextAlign::Left,
             color: TOOLBAR_ICON,
         });
