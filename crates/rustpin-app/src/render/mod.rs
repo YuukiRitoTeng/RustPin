@@ -2623,6 +2623,12 @@ mod tests {
             let _ = measure_tooltip("复制", &["Ctrl", "C"], 1.5);
         }
         let tip_ms = t3.elapsed().as_secs_f64() * 1000.0 / n as f64;
-        println!("MICRO glass={glass_ms:.3}ms shadow_stroke={shadow_ms:.3}ms icons9={icons_ms:.3}ms measure_tip={tip_ms:.3}ms");
+        let _warm = measure_tooltip("复制", &["Ctrl", "C"], 1.5);
+        let t4 = Instant::now();
+        for _ in 0..1000u32 {
+            std::hint::black_box(measure_tooltip("复制", &["Ctrl", "C"], 1.5));
+        }
+        let cached_ns = t4.elapsed().as_nanos() / 1000;
+        println!("MICRO glass={glass_ms:.3}ms shadow_stroke={shadow_ms:.3}ms icons9={icons_ms:.3}ms measure_tip={tip_ms:.3}ms cached1000_avg_ns={cached_ns}");
     }
 }
