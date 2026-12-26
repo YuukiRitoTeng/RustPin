@@ -1146,6 +1146,35 @@ unsafe fn present_layered_pin(hwnd: HWND, state: &PinState, pos: Option<POINT>) 
     present_layered_pin_mode(hwnd, state, pos, true);
 }
 
+/// 只把外框的非图像环带（上/下整行 + 中段左右窄条）拷入目标 DIB，内框留给 StretchBlt 直接覆盖。
+fn copy_chrome_ring(
+    dst: &mut [u8],
+    chrome: &[u8],
+    win_w: usize,
+    win_h: usize,
+    img_w: usize,
+    img_h: usize,
+    img_x: usize,
+    img_y: usize,
+) {
+    let row_bytes = win_w * 4;
+    let top_bytes = img_y * row_bytes;
+    dst[..top_bytes].copy_from_slice(&chrome[..top_bytes]);
+    let bottom_start = (img_y + img_h) * row_bytes;
+    let bottom_end = win_h * row_bytes;
+    dst[bottom_start..bottom_end].copy_from_slice(&chrome[bottom_start..bottom_end]);
+
+    let l_start = 0;
+    let l_end = img_x * 4;
+    let r_start = (img_x + img_w) * 4;
+    let r_end = row_bytes;
+    for py in img_y..img_y + img_h {
+        let off = py * row_bytes;
+        dst[off + l_start..off + l_end].copy_from_slice(&chrome[off + l_start..off + l_end]);
+        dst[off + r_start..off + r_end].copy_from_slice(&chrome[off + r_start..off + r_end]);
+    }
+}
+
 /// 在干净外框缓存上合成图像像素到目标 DIB；不透明图走 GDI StretchBlt，透明 PNG 与 <0.5 落定帧走原软件混合。
 unsafe fn compose_pin_into_dib(
     state: &PinState,
@@ -1239,7 +1268,16 @@ unsafe fn compose_pin_into_dib(
                 bgra,
             });
         }
-        std::ptr::copy_nonoverlapping(cache.as_ref().unwrap().bgra.as_ptr(), bits, dst.len());
+        copy_chrome_ring(
+            dst,
+            &cache.as_ref().unwrap().bgra,
+            win_w as usize,
+            win_h as usize,
+            img_w as usize,
+            img_h as usize,
+            m.img_offset_x() as usize,
+            m.img_offset_y() as usize,
+        );
     }
 
     let mut src_guard = state.src_cache.borrow_mut();
@@ -1271,17 +1309,19 @@ unsafe fn compose_pin_into_dib(
         SRCCOPY,
     );
 
-    // 保证内框 alpha 恒为不透明 255（不受 GDI 驱动对 32bpp alpha 处理方式差异影响）。
-    let w_usize = win_w as usize;
-    let img_x = m.img_offset_x() as usize;
-    let img_y = m.img_offset_y() as usize;
-    for py in img_y..img_y + img_h as usize {
-        let row = &mut dst[py * w_usize * 4..(py + 1) * w_usize * 4];
-        for px in row[img_x * 4..(img_x + img_w as usize) * 4]
-            .as_chunks_mut::<4>()
-            .0
-        {
-            px[3] = 255;
+    // COLORONCOLOR 直拷 32bpp 源图 alpha=255；HALFTONE 缩小按行补齐 alpha=255 防驱动丢 alpha。
+    if scale_ratio < 1.0 {
+        let w_usize = win_w as usize;
+        let img_x = m.img_offset_x() as usize;
+        let img_y = m.img_offset_y() as usize;
+        for py in img_y..img_y + img_h as usize {
+            let row = &mut dst[py * w_usize * 4..(py + 1) * w_usize * 4];
+            for px in row[img_x * 4..(img_x + img_w as usize) * 4]
+                .as_chunks_mut::<4>()
+                .0
+            {
+                px[3] = 255;
+            }
         }
     }
     (win_w, win_h)
@@ -1753,6 +1793,52 @@ mod tests {
                 let _ = DeleteDC(mem_dc);
                 let _ = ReleaseDC(HWND::default(), screen_dc);
             }
+        }
+    }
+
+    #[test]
+    fn pin_stretch_blt_preserves_opaque_inner_alpha() {
+        let frame = CapturedFrame::new(
+            PhysicalRect::new(0, 0, 8, 8),
+            [10u8, 40, 200, 255].repeat(64),
+        )
+        .unwrap();
+        let prefs = PinPrefs {
+            elevated_card: true,
+            double_click: PinDoubleClick::Close,
+            default_topmost: true,
+        };
+        let mut state = PinState::new(frame, prefs);
+        state.scale = 4.0;
+        let (img_w, img_h) = state.display_image_size();
+        let m = state.metrics();
+        let (win_w, win_h) = (m.total_w(img_w), m.total_h(img_h));
+        let bmi = pin_bitmap_info(win_w, win_h);
+        unsafe {
+            let screen_dc = GetDC(HWND::default());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let prev = SelectObject(mem_dc, bmp);
+            let dst = std::slice::from_raw_parts_mut(
+                bits as *mut u8,
+                win_w as usize * win_h as usize * 4,
+            );
+            dst.fill(0xAA);
+            let _ = compose_pin_into_dib(&state, img_w, img_h, false, mem_dc, bits as *mut u8);
+            let cx = m.img_offset_x() as usize + img_w as usize / 2;
+            let cy = m.img_offset_y() as usize + img_h as usize / 2;
+            let o = (cy * win_w as usize + cx) * 4;
+            assert_eq!(
+                dst[o + 3],
+                255,
+                "center alpha must stay opaque after StretchBlt"
+            );
+            assert_eq!(&dst[o..o + 3], &[10, 40, 200]);
+            SelectObject(mem_dc, prev);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(HWND::default(), screen_dc);
         }
     }
 }
