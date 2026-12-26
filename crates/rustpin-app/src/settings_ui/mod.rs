@@ -38,13 +38,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer, MoveWindow, PostMessageW,
     PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, EN_KILLFOCUS,
-    ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HTCLIENT, MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN,
-    SW_HIDE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WM_USER, WNDCLASSW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
-    WS_VISIBLE,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
+    EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HTCLIENT, MINMAXINFO, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
+    WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WNDCLASSW, WNDPROC,
+    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::canvas::COLOR_PALETTE;
@@ -364,6 +364,27 @@ pub(super) struct HitItem {
     pub rect: PhysicalRect,
 }
 
+fn create_edit_font(scale: f32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -(14.5 * scale).round() as i32,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            w!("Microsoft YaHei UI"),
+        )
+    }
+}
+
 struct SettingsState {
     hwnd: HWND,
     inline_edit: HWND,
@@ -621,24 +642,7 @@ fn open_settings_window_inner(
     let cw = (rc.right - rc.left).max(1);
     let ch = (rc.bottom - rc.top).max(1);
 
-    let inline_edit_font = unsafe {
-        CreateFontW(
-            -(14.5 * scale).round() as i32,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            w!("Microsoft YaHei UI"),
-        )
-    };
+    let inline_edit_font = create_edit_font(scale);
     let inline_edit = unsafe {
         let edit_style =
             WS_CHILD | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32);
@@ -1111,6 +1115,42 @@ unsafe extern "system" fn settings_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_DPICHANGED => {
+            if lparam.0 != 0 {
+                let sug = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    sug.left,
+                    sug.top,
+                    sug.right - sug.left,
+                    sug.bottom - sug.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            SETTINGS_WIN.with(|slot| {
+                if let Some(st) = slot.borrow_mut().as_mut() {
+                    st.scale = window_scale_factor(hwnd);
+                    st.fonts = FontSet::new(st.scale);
+                    let new_font = create_edit_font(st.scale);
+                    SendMessageW(
+                        st.inline_edit,
+                        WM_SETFONT,
+                        WPARAM(new_font.0 as usize),
+                        LPARAM(1),
+                    );
+                    let _ = DeleteObject(st.inline_edit_font);
+                    st.inline_edit_font = new_font;
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    st.width = (rc.right - rc.left).max(1);
+                    st.height = (rc.bottom - rc.top).max(1);
+                    st.open_dropdown = None;
+                }
+            });
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut _);
             SetBkColor(hdc, COLORREF(0x00FF_FFFF));

@@ -15,11 +15,12 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CombineRgn, CreateCompatibleDC, CreateDIBSection, CreateRectRgn,
     CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GetDC,
-    GetDeviceCaps, InvalidateRect, ReleaseDC, SelectObject, SetWindowRgn, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC,
-    LOGPIXELSX, PAINTSTRUCT, RGN_DIFF, RGN_ERROR, SRCCOPY,
+    GetDeviceCaps, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromRect, ReleaseDC,
+    SelectObject, SetWindowRgn, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BLENDFUNCTION, DIB_RGB_COLORS, HDC, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    PAINTSTRUCT, RGN_DIFF, RGN_ERROR, SRCCOPY,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, ReleaseCapture, TrackMouseEvent, UnregisterHotKey,
     HOT_KEY_MODIFIERS, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
@@ -29,19 +30,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadImageW, RegisterClassW, SendMessageW, SetCursor, SetWindowDisplayAffinity, SetWindowPos,
     ShowWindow, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HTTRANSPARENT,
     HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IMAGE_ICON,
-    LR_DEFAULTCOLOR, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON,
-    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETICON, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_NOACTIVATE, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETICON, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::icons::draw_checkmark_icon;
 use crate::render::{draw_chevron, draw_toolbar_grip, Surface};
 use crate::text::{measure_text_width, FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{
-    PanelTheme, ToolbarTheme, ACCENT, CONTROL_BORDER, DANGER_BTN_BG, DANGER_BTN_HOVER, TEXT_HINT,
-    TOOLBAR_ACTIVE, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, TOOLBAR_ICON_DISABLED,
-    TOOLTIP_KEY_BG, WHITE,
+    PanelTheme, ToolbarTheme, ACCENT, DANGER_BTN_BG, DANGER_BTN_HOVER, TEXT_HINT, TOOLBAR_ACTIVE,
+    TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, TOOLBAR_ICON_DISABLED, TOOLTIP_KEY_BG,
+    WHITE,
 };
 
 pub(crate) const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -242,23 +243,138 @@ pub(crate) fn draw_tooltip_card(
     }
 }
 
-/// 根据目标选区计算悬浮栏的屏幕坐标（默认贴选区右下下方，触底时自动上翻）。
+/// 目标矩形所在显示器的工作区（排除任务栏），多屏非零原点下返回全局坐标。
+pub(crate) fn work_area_for_rect(rect: PhysicalRect) -> PhysicalRect {
+    unsafe {
+        let rc = RECT {
+            left: rect.x,
+            top: rect.y,
+            right: rect.right(),
+            bottom: rect.bottom(),
+        };
+        let hmon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        if hmon.0.is_null() {
+            return rect;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let wa = PhysicalRect::from_ltrb(
+                mi.rcWork.left,
+                mi.rcWork.top,
+                mi.rcWork.right,
+                mi.rcWork.bottom,
+            );
+            if wa.width > 0 && wa.height > 0 {
+                return wa;
+            }
+        }
+        rect
+    }
+}
+
+/// 指定全局像素点所在显示器的有效 DPI 缩放（用于窗口创建前决定初始尺寸）。
+pub(crate) fn scale_for_point(pt: PhysicalPoint) -> f32 {
+    type FnGetDpiForMonitor = unsafe extern "system" fn(
+        windows::Win32::Graphics::Gdi::HMONITOR,
+        i32,
+        *mut u32,
+        *mut u32,
+    ) -> i32;
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: pt.x, y: pt.y }, MONITOR_DEFAULTTONEAREST);
+        if !hmon.0.is_null() {
+            static GET_DPI_FOR_MONITOR: std::sync::OnceLock<Option<FnGetDpiForMonitor>> =
+                std::sync::OnceLock::new();
+            let func = *GET_DPI_FOR_MONITOR.get_or_init(|| {
+                let lib = GetModuleHandleW(w!("shcore.dll"))
+                    .or_else(|_| LoadLibraryW(w!("shcore.dll")))
+                    .ok()?;
+                let proc = GetProcAddress(lib, s!("GetDpiForMonitor"))?;
+                Some(std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    FnGetDpiForMonitor,
+                >(proc))
+            });
+            if let Some(f) = func {
+                let (mut dx, mut dy) = (96u32, 96u32);
+                if f(hmon, 0, &mut dx, &mut dy) >= 0 && dx >= 96 {
+                    return (dx as f32 / 96.0).clamp(1.0, 3.0);
+                }
+            }
+        }
+    }
+    window_scale_factor(HWND::default())
+}
+
+/// 根据目标选区计算悬浮栏在所在显示器工作区内的屏幕坐标（默认贴选区下方，触底时自动上翻）。
 pub(crate) fn compute_floating_bar_pos(
     anchor: PhysicalRect,
     bar_w: i32,
     bar_h: i32,
     scale: f32,
 ) -> (i32, i32) {
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    compute_floating_bar_pos_in_area(anchor, bar_w, bar_h, scale, work_area_for_rect(anchor))
+}
+
+fn compute_floating_bar_pos_in_area(
+    anchor: PhysicalRect,
+    bar_w: i32,
+    bar_h: i32,
+    scale: f32,
+    wa: PhysicalRect,
+) -> (i32, i32) {
     let margin = (10.0 * scale).round() as i32;
-    let bar_x = (anchor.right() - bar_w).clamp(8, (screen_w - bar_w - 8).max(8));
-    let bar_y = if anchor.bottom() + margin + bar_h + 8 <= screen_h {
+    let min_x = wa.x + 8;
+    let max_x = (wa.right() - bar_w - 8).max(min_x);
+    let min_y = wa.y + 8;
+    let max_y = (wa.bottom() - bar_h - 8).max(min_y);
+    let bar_x = (anchor.right() - bar_w).clamp(min_x, max_x);
+    let bar_y = if anchor.bottom() + margin + bar_h + 8 <= wa.bottom() {
         anchor.bottom() + margin
-    } else if anchor.y - margin - bar_h >= 8 {
+    } else if anchor.y - margin - bar_h >= min_y {
         anchor.y - margin - bar_h
     } else {
-        (anchor.bottom() - margin - bar_h).max(8)
+        anchor.bottom() - margin - bar_h
+    };
+    (bar_x, bar_y.clamp(min_y, max_y))
+}
+
+/// A3 回退定位：显示器不支持排除采集时，保证返回的工具栏位置在选区外部、不遮挡选区内容。
+pub(crate) fn compute_bar_pos_outside_selection(
+    anchor: PhysicalRect,
+    bar_w: i32,
+    bar_h: i32,
+    scale: f32,
+) -> (i32, i32) {
+    let wa = work_area_for_rect(anchor);
+    compute_bar_pos_outside_selection_in_area(anchor, bar_w, bar_h, scale, wa)
+}
+
+fn compute_bar_pos_outside_selection_in_area(
+    anchor: PhysicalRect,
+    bar_w: i32,
+    bar_h: i32,
+    scale: f32,
+    wa: PhysicalRect,
+) -> (i32, i32) {
+    let margin = (10.0 * scale).round() as i32;
+    let min_x = wa.x + 8;
+    let max_x = (wa.right() - bar_w - 8).max(min_x);
+    let bar_x = (anchor.right() - bar_w).clamp(min_x, max_x);
+    let above_y = anchor.y - margin - bar_h;
+    let below_y = anchor.bottom() + margin;
+    let fits_above_wa = above_y >= wa.y + 4;
+    let fits_below_wa = below_y + bar_h <= wa.bottom() - 4;
+    let bar_y = if fits_above_wa {
+        above_y
+    } else if fits_below_wa {
+        below_y
+    } else {
+        // 选区几乎铺满整屏：仍优先放在选区上方外侧，保证不与选区内容重叠。
+        above_y
     };
     (bar_x, bar_y)
 }
@@ -423,9 +539,9 @@ pub(crate) fn draw_modern_dropdown(
 ) {
     surface.fill_rounded_rect(rect, pt.ctrl_radius, WHITE);
     let border = if open || hovered {
-        ACCENT
+        pt.accent
     } else {
-        CONTROL_BORDER
+        pt.control_border
     };
     surface.stroke_rounded_rect(rect, pt.ctrl_radius, if open { 1.4 } else { 1.0 }, border);
     let pad = (12.0 * pt.scale).round() as i32;
@@ -529,11 +645,11 @@ pub(crate) fn draw_modern_input(
 ) {
     surface.fill_rounded_rect(rect, pt.ctrl_radius, WHITE);
     let border = if focused {
-        ACCENT
+        pt.accent
     } else if hovered {
         TEXT_HINT
     } else {
-        CONTROL_BORDER
+        pt.control_border
     };
     surface.stroke_rounded_rect(
         rect,
@@ -959,15 +1075,18 @@ impl FloatingTooltip {
         let s = self.scale;
         let t = ToolbarTheme::for_scale(s);
         let (tip_w, tip_h, _, _) = measure_tooltip(label, keys, s);
-        let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        let bar_rect =
+            PhysicalRect::from_ltrb(bar_rc.left, bar_rc.top, bar_rc.right, bar_rc.bottom);
+        let wa = work_area_for_rect(bar_rect);
         let anchor_cx = bar_rc.left + btn_rect.x + btn_rect.width as i32 / 2;
         let tip_gap = t.tooltip_gap;
-        let tip_x = (anchor_cx - tip_w / 2).clamp(8, (screen_w - tip_w - 8).max(8));
+        let min_tx = wa.x + 8;
+        let max_tx = (wa.right() - tip_w - 8).max(min_tx);
+        let tip_x = (anchor_cx - tip_w / 2).clamp(min_tx, max_tx);
         let above_y = bar_rc.top - tip_gap - tip_h;
         let below_y = bar_rc.bottom + tip_gap;
-        let fits_above = above_y >= 4;
-        let fits_below = below_y + tip_h <= screen_h - 4;
+        let fits_above = above_y >= wa.y + 4;
+        let fits_below = below_y + tip_h <= wa.bottom() - 4;
 
         let tip_y = if let Some(avoid) = avoid_rect {
             let above_hits = rects_overlap(
@@ -985,12 +1104,12 @@ impl FloatingTooltip {
             } else if fits_above {
                 above_y
             } else {
-                below_y.clamp(4, (screen_h - tip_h - 4).max(4))
+                below_y.clamp(wa.y + 4, (wa.bottom() - tip_h - 4).max(wa.y + 4))
             }
         } else if fits_above {
             above_y
         } else {
-            below_y.min((screen_h - tip_h - 4).max(4))
+            below_y.min((wa.bottom() - tip_h - 4).max(wa.y + 4))
         };
 
         ACTIVE_TOOLTIP.with(|slot| {
@@ -1134,10 +1253,10 @@ pub(crate) fn compute_popover_placement(
             return None;
         }
     }
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let bar_rect = PhysicalRect::from_ltrb(bar_rc.left, bar_rc.top, bar_rc.right, bar_rc.bottom);
+    let wa = work_area_for_rect(bar_rect);
     Some(compute_popover_placement_in_bounds(
-        bar_rc, anchor_btn, card_w, item_count, scale, screen_w, screen_h,
+        bar_rc, anchor_btn, card_w, item_count, scale, wa,
     ))
 }
 
@@ -1147,8 +1266,7 @@ fn compute_popover_placement_in_bounds(
     card_w: i32,
     item_count: usize,
     scale: f32,
-    screen_w: i32,
-    screen_h: i32,
+    work_area: PhysicalRect,
 ) -> PopoverPlacement {
     let t = ToolbarTheme::for_scale(scale);
     let pad = t.popover_pad;
@@ -1166,16 +1284,19 @@ fn compute_popover_placement_in_bounds(
     let win_h = card_h + arrow_h_i + shadow_pad * 2;
 
     let anchor_cx_screen = bar_rc.left + anchor_btn.x + anchor_btn.width as i32 / 2;
-    let card_screen_x = (anchor_cx_screen - card_w / 2).clamp(8, (screen_w - card_w - 8).max(8));
+    let min_x = work_area.x + 8;
+    let max_x = (work_area.right() - card_w - 8).max(min_x);
+    let card_screen_x = (anchor_cx_screen - card_w / 2).clamp(min_x, max_x);
     let win_x = card_screen_x - shadow_pad;
 
     let gap = t.popover_gap;
-    let arrow_down = bar_rc.top - gap - arrow_h_i - card_h >= 8;
+    let arrow_down = bar_rc.top - gap - arrow_h_i - card_h >= work_area.y + 8;
     let (win_y, card_y) = if arrow_down {
         let card_screen_y = bar_rc.top - gap - arrow_h_i - card_h;
         (card_screen_y - shadow_pad, shadow_pad)
     } else {
-        let card_screen_y = (bar_rc.bottom + gap + arrow_h_i).min((screen_h - card_h - 8).max(8));
+        let card_screen_y = (bar_rc.bottom + gap + arrow_h_i)
+            .min((work_area.bottom() - card_h - 8).max(work_area.y + 8));
         (
             card_screen_y - arrow_h_i - shadow_pad,
             shadow_pad + arrow_h_i,
@@ -1486,7 +1607,14 @@ mod tests {
             right: 800,
             bottom: 650,
         };
-        let above = compute_popover_placement_in_bounds(bar_low, btn, 108, 4, 1.0, 1920, 1080);
+        let above = compute_popover_placement_in_bounds(
+            bar_low,
+            btn,
+            108,
+            4,
+            1.0,
+            PhysicalRect::new(0, 0, 1920, 1080),
+        );
         assert!(above.arrow_down);
         assert_eq!(above.item_rects.len(), 4);
         let second = above.item_rects[1];
@@ -1501,7 +1629,14 @@ mod tests {
             right: 800,
             bottom: 70,
         };
-        let below = compute_popover_placement_in_bounds(bar_top, btn, 108, 4, 1.0, 1920, 1080);
+        let below = compute_popover_placement_in_bounds(
+            bar_top,
+            btn,
+            108,
+            4,
+            1.0,
+            PhysicalRect::new(0, 0, 1920, 1080),
+        );
         assert!(!below.arrow_down);
         assert!(below.card_rect.y > above.card_rect.y);
     }
@@ -1516,7 +1651,14 @@ mod tests {
             right: 800,
             bottom: 650,
         };
-        let placement = compute_popover_placement_in_bounds(bar_low, btn, 108, 4, 1.0, 1920, 1080);
+        let placement = compute_popover_placement_in_bounds(
+            bar_low,
+            btn,
+            108,
+            4,
+            1.0,
+            PhysicalRect::new(0, 0, 1920, 1080),
+        );
         let card = placement.card_rect;
         let d_center = sd_popover_bubble(
             card.x as f32 + card.width as f32 * 0.5,
@@ -1564,5 +1706,22 @@ mod tests {
         let max_h = (768.0_f32 * 0.82).round() as i32;
         let h = safe_clamp(700, min_h, max_h);
         assert!((0..=max_h).contains(&h));
+    }
+
+    #[test]
+    fn bar_pos_respects_non_primary_work_area_and_avoidance() {
+        let wa = PhysicalRect::new(1920, 0, 1920, 1040);
+        let anchor = PhysicalRect::new(2000, 900, 400, 120);
+        let (x, y) = compute_floating_bar_pos_in_area(anchor, 360, 48, 1.0, wa);
+        let bar = PhysicalRect::new(x, y, 360, 48);
+        assert!(bar.right() <= wa.right());
+        assert!(bar.bottom() <= wa.bottom());
+        assert!(bar.x >= wa.x);
+
+        // A3：接近满高时即使选区上方放不下，工具栏也不落在选区内部
+        let tall = PhysicalRect::new(1920, 0, 1920, 990);
+        let (ax, ay) = compute_bar_pos_outside_selection_in_area(tall, 360, 48, 1.0, wa);
+        let abar = PhysicalRect::new(ax, ay, 360, 48);
+        assert!(abar.intersect(&tall).is_none());
     }
 }
