@@ -190,6 +190,8 @@ impl SnipAnimator {
         base: &SystemSnipLayout,
         theme: &ToolbarTheme,
         cursor: PhysicalPoint,
+        lens_max: f32,
+        jelly_zeta: f32,
     ) -> Self {
         let cursor_idx = base
             .buttons
@@ -204,8 +206,12 @@ impl SnipAnimator {
             .unwrap_or(0);
         let delays =
             std::array::from_fn(|i| WAVE_DELAY_PER_INDEX_S * (i as f64 - cursor_idx as f64).abs());
+        let jelly = Spring {
+            omega: JELLY_SPRING.omega,
+            zeta: f64::from(jelly_zeta).clamp(0.1, 1.0),
+        };
         let scales =
-            std::array::from_fn(|i| Animated::new(WAVE_START_SCALE, 1.0, JELLY_SPRING, delays[i]));
+            std::array::from_fn(|i| Animated::new(WAVE_START_SCALE, 1.0, jelly, delays[i]));
         let sel_rect = base
             .buttons
             .iter()

@@ -2685,7 +2685,7 @@ mod polish_tests {
         SettingsState {
             hwnd: HWND::default(),
             inline_edit: HWND::default(),
-            inline_edit_font: unsafe { windows::Win32::Graphics::Gdi::HFONT::default() },
+            inline_edit_font: windows::Win32::Graphics::Gdi::HFONT::default(),
             syncing_edit: false,
             scale,
             width: w,
@@ -2774,7 +2774,7 @@ mod polish_tests {
                 let iters = 60usize;
                 let t0 = Instant::now();
                 for i in 0..iters {
-                    st.scroll_y = (i * 13) % st.max_scroll.max(1);
+                    st.scroll_y = (i as i32 * 13) % st.max_scroll.max(1);
                     // 交替模拟 1080p@150% 下的轻微 resize 宽度抖动
                     st.width = if i % 2 == 0 { 1350 } else { 1344 };
                     render_settings_inner(&mut st, mem_dc);

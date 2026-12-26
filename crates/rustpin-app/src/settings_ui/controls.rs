@@ -22,7 +22,7 @@ use crate::theme::{
 };
 
 use super::{
-    ControlId, DropdownId, HitItem, InputId, NoticeKind, SliderId, AI_PROTOCOL_OPTIONS,
+    ControlId, DropdownId, HitItem, InputId, NoticeKind, AI_PROTOCOL_OPTIONS,
     ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS, ANNO_THICKNESS_OPTIONS,
     HISTORY_LIMIT_OPTIONS, OCR_OPTIONS, PIN_CARD_STYLE_OPTIONS, PIN_DBLCLK_OPTIONS,
     SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS, UPDATE_INTERVAL_OPTIONS, UPDATE_SOURCE_OPTIONS,
@@ -131,7 +131,7 @@ impl PageCtx<'_, '_> {
             height: row_h,
             text: value_text,
             style: TextStyle::UiBodySemibold,
-            align: TextAlign::Right,
+            align: TextAlign::Left,
             color: if enabled { TOOLBAR_ICON } else { TEXT_HINT },
         });
 
