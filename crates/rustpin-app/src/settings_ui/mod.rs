@@ -1606,6 +1606,18 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
         surface.stroke_rounded_rect(sb, 7.0 * s, 1.0, pt.control_border);
         let mg_cx = sb.x as f32 + 15.0 * s;
         let mg_cy = sb.y as f32 + sb.height as f32 * 0.5 - 1.0 * s;
+        if st.search_query.is_empty() {
+            texts.push(TextRun {
+                x: sb.x + (30.0 * s).round() as i32,
+                y: sb.y,
+                width: (sb.width as i32 - (38.0 * s).round() as i32).max(40),
+                height: sb.height as i32,
+                text: "搜索设置".into(),
+                style: TextStyle::UiBody,
+                align: TextAlign::Left,
+                color: pt.text_hint,
+            });
+        }
         surface.stroke_circle(mg_cx, mg_cy, 5.0 * s, 1.5 * s, pt.text_hint);
         surface.draw_line_aa(
             mg_cx + 3.6 * s,

@@ -181,7 +181,7 @@ impl PageCtx<'_, '_> {
             row_h as u32,
         );
         self.hits.push(HitItem { id, rect: hit_rect });
-        self.draw_row_divider(row_y, row_h);
+        self.draw_row_divider(row_y, row_h + (20.0 * s).round() as i32);
     }
 
     pub fn draw_row_divider(&mut self, row_y: i32, row_h: i32) {
@@ -253,7 +253,7 @@ impl PageCtx<'_, '_> {
             .fill_circle(cx, sy as f32 + sw_h as f32 * 0.5, kr, WHITE);
         self.hits.push(HitItem { id, rect: row_rect });
         if divider_below {
-            self.draw_row_divider(row_y, row_h);
+            self.draw_row_divider(row_y, row_h + (20.0 * s).round() as i32);
         }
     }
 
@@ -264,6 +264,7 @@ impl PageCtx<'_, '_> {
         val_label: &str,
         dd_id: DropdownId,
         divider_below: bool,
+        hint_below: bool,
     ) {
         let s = self.scale();
         let ix = self.inner_x();
@@ -327,7 +328,13 @@ impl PageCtx<'_, '_> {
             rect: dd_rect,
         });
         if divider_below {
-            self.draw_row_divider(row_y, row_h);
+            let dh = row_h
+                + if hint_below {
+                    (20.0 * s).round() as i32
+                } else {
+                    0
+                };
+            self.draw_row_divider(row_y, dh);
         }
     }
 
@@ -343,6 +350,7 @@ impl PageCtx<'_, '_> {
         disabled: bool,
         id: ControlId,
         divider_below: bool,
+        hint_below: bool,
     ) {
         let s = self.scale();
         let ix = self.inner_x();
@@ -380,7 +388,13 @@ impl PageCtx<'_, '_> {
             self.hits.push(HitItem { id, rect: btn_rc });
         }
         if divider_below {
-            self.draw_row_divider(row_y, self.pt.row_h);
+            let dh = self.pt.row_h
+                + if hint_below {
+                    (20.0 * s).round() as i32
+                } else {
+                    0
+                };
+            self.draw_row_divider(row_y, dh);
         }
     }
 
@@ -499,7 +513,7 @@ impl PageCtx<'_, '_> {
         });
 
         if divider_below {
-            self.draw_row_divider(row_y, total_h);
+            self.draw_row_divider(row_y, total_h + (20.0 * s).round() as i32);
         }
         total_h
     }

@@ -222,6 +222,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
         theme_label,
         DropdownId::SettingsTheme,
         false,
+        true,
     );
     hint_line(ctx, r2 + rh, "深色 / 浅色 / 跟随 Windows 系统模式");
     cy + card2_h
@@ -251,6 +252,7 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
         "默认元素吸附模式",
         snap_label,
         DropdownId::SnapMode,
+        true,
         true,
     );
     hint_line(ctx, ry + rh, "截图时自动识别窗口内控件或仅吸附顶层窗口");
@@ -286,6 +288,7 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
         pin_style_label,
         DropdownId::PinCardStyle,
         true,
+        true,
     );
     hint_line(ctx, r2 + rh, "选择贴图窗口外围的阴影与高亮风格");
     r2 += hs[0];
@@ -299,6 +302,7 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
         "双击贴图操作",
         pin_dbl_label,
         DropdownId::PinDoubleClick,
+        true,
         true,
     );
     hint_line(ctx, r2 + rh, "鼠标左键双击桌面贴图时触发的快捷动作");
@@ -389,7 +393,14 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
         .find(|(v, _)| *v == anno.thickness)
         .map(|(_, l)| *l)
         .unwrap_or(thick_custom.as_str());
-    ctx.dropdown_row(ry, "默认线宽", thick_label, DropdownId::AnnoThickness, true);
+    ctx.dropdown_row(
+        ry,
+        "默认线宽",
+        thick_label,
+        DropdownId::AnnoThickness,
+        true,
+        false,
+    );
     ry += pt.row_h;
 
     let tsize_custom = format!("{} px（自定义）", anno.text_size);
@@ -404,6 +415,7 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
         tsize_label,
         DropdownId::AnnoTextSize,
         true,
+        false,
     );
     ry += pt.row_h;
 
@@ -419,6 +431,7 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
         cr_label,
         DropdownId::AnnoCornerRadius,
         true,
+        false,
     );
     ry += pt.row_h;
 
@@ -468,6 +481,7 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
         ang_label,
         DropdownId::WatermarkAngle,
         true,
+        false,
     );
     ry2 += pt.row_h;
 
@@ -483,6 +497,7 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
         op_label,
         DropdownId::WatermarkOpacity,
         true,
+        false,
     );
     ry2 += pt.row_h;
 
@@ -494,6 +509,7 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
         ButtonVariant::Secondary,
         *anno == AnnotationPrefs::default(),
         ControlId::ResetAnnotationPrefs,
+        false,
         false,
     );
     cy + card2_h
@@ -562,6 +578,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -
         "文件命名格式",
         fmt_label,
         DropdownId::SaveNameFormat,
+        true,
         true,
     );
     hint_line(ctx, ry + rh, "自动保存或另存时使用的文件名规则");
@@ -634,6 +651,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -
         limit_label,
         DropdownId::HistoryLimit,
         true,
+        true,
     );
     hint_line(ctx, r2 + rh, "超出上限后自动清理最早的本地历史记录");
     r2 += hs[0];
@@ -688,6 +706,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -
         false,
         ControlId::ExportConfig,
         true,
+        true,
     );
     hint_line(ctx, r3 + rh, "将当前全部偏好保存为配置文件，便于换机同步");
     r3 += hs[0];
@@ -700,6 +719,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -
         false,
         ControlId::ImportConfig,
         false,
+        true,
     );
     hint_line(ctx, r3 + rh, "从已有配置文件恢复偏好并立即生效");
     cy + card3_h
@@ -751,7 +771,14 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
         .find(|(k, _)| *k == cfg.ocr_engine)
         .map(|(_, l)| *l)
         .unwrap_or("本地 OCR（默认）");
-    ctx.dropdown_row(ry, "默认识别引擎", ocr_label, DropdownId::OcrEngine, true);
+    ctx.dropdown_row(
+        ry,
+        "默认识别引擎",
+        ocr_label,
+        DropdownId::OcrEngine,
+        true,
+        false,
+    );
     ry += pt.row_h;
 
     ctx.checkbox_row(
@@ -846,6 +873,7 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                 false,
                 ControlId::AutoDetectLocalOcr,
                 false,
+                true,
             );
             hint_line(
                 ctx,
@@ -960,7 +988,14 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                 .find(|(k, _)| *k == cfg.ai_ocr_protocol)
                 .map(|(_, l)| *l)
                 .unwrap_or("OpenAI 兼容协议（/chat/completions）");
-            ctx.dropdown_row(r2, "接口协议", proto_label, DropdownId::AiProtocol, true);
+            ctx.dropdown_row(
+                r2,
+                "接口协议",
+                proto_label,
+                DropdownId::AiProtocol,
+                true,
+                false,
+            );
             r2 += pt.row_h;
 
             let (ep_hint, model_hint, key_hint) = match cfg.ai_ocr_protocol.as_str() {
@@ -1749,6 +1784,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         interval_label,
         DropdownId::UpdateInterval,
         true,
+        true,
     );
     hint_line(ctx, ry + pt.row_h, "定期在后台静默检查新版本");
     ry += pt.row_h + (20.0 * s).round() as i32;
@@ -1757,7 +1793,14 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         .find(|(key, _)| *key == view.config.update_source)
         .map(|(_, label)| *label)
         .unwrap_or(UPDATE_SOURCE_OPTIONS[0].1);
-    ctx.dropdown_row(ry, "更新源", source_label, DropdownId::UpdateSource, false);
+    ctx.dropdown_row(
+        ry,
+        "更新源",
+        source_label,
+        DropdownId::UpdateSource,
+        false,
+        false,
+    );
     next_cy += uc1_h + (20.0 * s).round() as i32;
 
     next_cy = group_hdr(ctx, next_cy, "诊断与支持", None);
@@ -1773,6 +1816,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         false,
         ControlId::OpenConfigDir,
         true,
+        true,
     );
     hint_line(ctx, r2 + pt.row_h, "快速查看配置文件、历史缓存与日志文件");
     r2 += pt.row_h + (20.0 * s).round() as i32;
@@ -1785,6 +1829,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         false,
         ControlId::ExportLog,
         false,
+        true,
     );
     hint_line(
         ctx,
