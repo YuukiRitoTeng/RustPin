@@ -75,7 +75,7 @@ pub fn show(remaining: u32, center: PhysicalPoint) {
         }
     });
 
-    let scale = crate::floating_ui::window_scale_factor(HWND::default());
+    let scale = crate::floating_ui::scale_for_point(center);
     let size = (SIZE * scale).round() as i32;
     let radius = (18.0 * scale).round() as i32;
     let x = center.x - size / 2;

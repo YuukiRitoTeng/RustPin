@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use rustpin_core::PhysicalRect;
+use rustpin_core::{PhysicalPoint, PhysicalRect};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::floating_ui::{
     apply_cursor, apply_rounded_window_region, blit_surface_with_texts, mouse_point,
-    track_mouse_leave, window_scale_factor, CursorKind, WM_MOUSELEAVE,
+    scale_for_point, track_mouse_leave, CursorKind, WM_MOUSELEAVE,
 };
 use crate::icons::{draw_checkmark_icon, draw_toolbar_icon_sized};
 use crate::render::Surface;
@@ -145,7 +145,7 @@ fn show_toast_positioned(
     });
 
     let work = primary_work_area();
-    let scale = window_scale_factor(HWND::default());
+    let scale = work_area_scale(&work);
     let width = (340.0 * scale).round() as i32;
     let height = (68.0 * scale).round() as i32;
     let margin = (18.0 * scale).round() as i32;
@@ -201,6 +201,13 @@ fn show_toast_positioned(
         let _ = InvalidateRect(hwnd, None, false);
         SetTimer(hwnd, TIMER_DISMISS, dismiss_ms, None);
     }
+}
+
+fn work_area_scale(work: &RECT) -> f32 {
+    scale_for_point(PhysicalPoint::new(
+        (work.left + work.right) / 2,
+        (work.top + work.bottom) / 2,
+    ))
 }
 
 fn primary_work_area() -> RECT {
@@ -585,7 +592,11 @@ fn show_pill(text: String, ms: u32, kind: PillKind) {
     let (work, scale) = if capture_feedback {
         capture_feedback_area()
     } else {
-        (primary_work_area(), window_scale_factor(HWND::default()))
+        {
+            let w = primary_work_area();
+            let s = work_area_scale(&w);
+            (w, s)
+        }
     };
     let padding = if copied { 56.0 } else { 44.0 };
     let width_dp = if countdown {
@@ -681,7 +692,9 @@ fn capture_feedback_area() -> (RECT, f32) {
             }
         }
     }
-    (primary_work_area(), window_scale_factor(HWND::default()))
+    let work = primary_work_area();
+    let scale = work_area_scale(&work);
+    (work, scale)
 }
 
 /// 立即关闭胶囊提示（如保存完成、结果窗即将弹出时）。
