@@ -56,7 +56,6 @@ struct HalfSource {
     prev: HGDIOBJ,
     w: i32,
     h: i32,
-    pixels: Vec<u8>,
 }
 
 impl HalfSource {
@@ -106,7 +105,6 @@ impl HalfSource {
             prev: half_prev,
             w: hw,
             h: hh,
-            pixels: half_slice.to_vec(),
         })
     }
 }
@@ -168,7 +166,12 @@ impl FlightCanvas {
         })
     }
 
-    fn compose(&mut self, src: &HalfSource, p: FlightDrawParams) -> (i32, i32) {
+    fn compose(
+        &mut self,
+        src: &HalfSource,
+        src_frame: &CapturedFrame,
+        p: FlightDrawParams,
+    ) -> (i32, i32) {
         let m = p.margin_px.max(0) as usize;
         let win_w = (p.cur_w.max(1) + (m as i32) * 2) as usize;
         let win_h = (p.cur_h.max(1) + (m as i32) * 2) as usize;
@@ -196,28 +199,31 @@ impl FlightCanvas {
             }
         }
 
-        unsafe {
-            SetStretchBltMode(
-                draw_dc,
-                if p.final_quality {
-                    HALFTONE
-                } else {
-                    COLORONCOLOR
-                },
-            );
-            let _ = StretchBlt(
-                draw_dc,
-                m as i32,
-                m as i32,
-                p.cur_w.max(1),
-                p.cur_h.max(1),
-                src.dc,
-                0,
-                0,
-                src.w,
-                src.h,
-                SRCCOPY,
-            );
+        let cw = p.cur_w.max(1);
+        let ch = p.cur_h.max(1);
+        if cw == src_frame.width() as i32 && ch == src_frame.height() as i32 {
+            // 起始 1:1 帧直接按行拷贝原像素，避免 GDI 无缩放仍走慢速路径。
+            let stride_src = src_frame.width() as usize * 4;
+            for row in 0..ch as usize {
+                let src_start = row * stride_src;
+                let dst_off = ((row + m) * self.stride_w + m) * 4;
+                dst[dst_off..dst_off + stride_src]
+                    .copy_from_slice(&src_frame.bgra[src_start..src_start + stride_src]);
+            }
+        } else {
+            unsafe {
+                SetStretchBltMode(
+                    draw_dc,
+                    if p.final_quality {
+                        HALFTONE
+                    } else {
+                        COLORONCOLOR
+                    },
+                );
+                let _ = StretchBlt(
+                    draw_dc, m as i32, m as i32, cw, ch, src.dc, 0, 0, src.w, src.h, SRCCOPY,
+                );
+            }
         }
 
         let outer_r = p.corner_radius.max(0.0) + m as f32;
@@ -341,7 +347,7 @@ impl FlightWin {
     }
 
     unsafe fn draw_frame(&mut self, p: FlightDrawParams, win_x: i32, win_y: i32, alpha: u8) {
-        let (ww, wh) = self.canvas.compose(&self.src, p);
+        let (ww, wh) = self.canvas.compose(&self.src, &self.full_frame, p);
         self.last_win_w = ww;
         self.last_win_h = wh;
         self.upload_pixels(win_x, win_y, alpha);
@@ -675,6 +681,30 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn flight_compose_preserves_opaque_alpha() {
+        let bounds = PhysicalRect::new(0, 0, 64, 48);
+        let frame = CapturedFrame::new(bounds, [10u8, 30, 90, 255].repeat(64 * 48)).unwrap();
+        unsafe {
+            let src = HalfSource::from_frame(&frame).unwrap();
+            let mut canvas = FlightCanvas::new(80, 64).unwrap();
+            let _ = canvas.compose(
+                &src,
+                &frame,
+                FlightDrawParams {
+                    cur_w: 64,
+                    cur_h: 48,
+                    margin_px: 8,
+                    corner_radius: 5.0,
+                    shadow_alpha: 40,
+                    final_quality: false,
+                },
+            );
+            let off = ((24 + 8) * canvas.stride_w + (32 + 8)) * 4;
+            assert_eq!(*canvas.bits.add(off + 3), 255);
+        }
+    }
+
+    #[test]
     #[ignore = "flight frame benchmark run explicitly"]
     fn fullscreen_flight_benchmark() {
         let bounds = PhysicalRect::new(0, 0, 3840, 2160);
@@ -691,46 +721,21 @@ mod tests {
             let src = HalfSource::from_frame(&frame).unwrap();
             let half_build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
             let mut canvas = FlightCanvas::new(3840 + 40, 2160 + 40).unwrap();
-            let sdc0 = GetDC(HWND::default());
-            let fdc = CreateCompatibleDC(sdc0);
-            let mut fbits = null_mut();
-            let fbmp = CreateDIBSection(
-                fdc,
-                &bmp_info(3840, 2160),
-                DIB_RGB_COLORS,
-                &mut fbits,
-                None,
-                0,
-            )
-            .unwrap();
-            let fprev = SelectObject(fdc, fbmp);
-            std::ptr::copy_nonoverlapping(frame.bgra.as_ptr(), fbits as *mut u8, frame.bgra.len());
-            SetStretchBltMode(canvas.dc, COLORONCOLOR);
-            let t_full = Instant::now();
-            for _ in 0..20 {
-                StretchBlt(
-                    canvas.dc, 10, 10, 3840, 2160, fdc, 0, 0, 3840, 2160, SRCCOPY,
-                );
-            }
-            let full11_ms = t_full.elapsed().as_secs_f64() * 1000.0 / 20.0;
-            let tb = Instant::now();
-            for _ in 0..20 {
-                windows::Win32::Graphics::Gdi::BitBlt(
-                    canvas.dc, 10, 10, 3840, 2160, fdc, 0, 0, SRCCOPY,
-                );
-            }
-            let bitblt_ms = tb.elapsed().as_secs_f64() * 1000.0 / 20.0;
-            println!("FULL_1TO1 StretchBlt COLORONCOLOR 3840x2160: {full11_ms:.3} ms, BitBlt {bitblt_ms:.3} ms");
-            SelectObject(fdc, fprev);
-            let _ = DeleteObject(fbmp);
-            let _ = DeleteDC(fdc);
-            let _ = ReleaseDC(HWND::default(), sdc0);
             let cases = [
-                ("start_4k", 3840, 2160, false, 0.0f32, 0u8),
-                ("mid_flight", 2100, 1181, false, 5.0, 35u8),
-                ("landed_halftone", 691, 388, true, 15.0, 70u8),
+                ("start_4k_1to1", 3840, 2160, false, 0.0f32, 0u8, true),
+                (
+                    "early_scale_stretchblt",
+                    3200,
+                    1800,
+                    false,
+                    4.0,
+                    20u8,
+                    false,
+                ),
+                ("mid_flight_stretchblt", 1800, 1012, false, 8.0, 40u8, false),
+                ("landed_halftone", 691, 388, true, 15.0, 70u8, false),
             ];
-            for (name, cw, ch, fq, rad, sa) in cases {
+            for (name, cw, ch, fq, rad, sa, must_pass) in cases {
                 let p = FlightDrawParams {
                     cur_w: cw,
                     cur_h: ch,
@@ -739,66 +744,22 @@ mod tests {
                     shadow_alpha: sa,
                     final_quality: fq,
                 };
-                let _ = canvas.compose(&src, p);
+                let _ = canvas.compose(&src, &frame, p);
                 let iters = 20u32;
                 let t0 = Instant::now();
                 for _ in 0..iters {
-                    let _ = canvas.compose(&src, p);
+                    let _ = canvas.compose(&src, &frame, p);
                 }
                 let avg = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-                let bi = bmp_info(src.w, src.h);
-                let td = Instant::now();
-                for _ in 0..iters {
-                    SetStretchBltMode(canvas.dc, COLORONCOLOR);
-                    StretchDIBits(
-                        canvas.dc,
-                        10,
-                        10,
-                        cw,
-                        ch,
-                        0,
-                        0,
-                        src.w,
-                        src.h,
-                        Some(src.pixels.as_ptr() as *const _),
-                        &bi,
-                        DIB_RGB_COLORS,
-                        SRCCOPY,
-                    );
-                }
-                let dibits_ms = td.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-                // DDB 源路径测试
-                let sdc = GetDC(HWND::default());
-                let ddb_dc = CreateCompatibleDC(sdc);
-                let ddb = CreateCompatibleBitmap(sdc, src.w, src.h);
-                let ddb_prev = SelectObject(ddb_dc, ddb);
-                let _ = windows::Win32::Graphics::Gdi::BitBlt(
-                    ddb_dc, 0, 0, src.w, src.h, src.dc, 0, 0, SRCCOPY,
-                );
-                SetStretchBltMode(canvas.dc, COLORONCOLOR);
-                let td2 = Instant::now();
-                for _ in 0..iters {
-                    StretchBlt(
-                        canvas.dc, 10, 10, cw, ch, ddb_dc, 0, 0, src.w, src.h, SRCCOPY,
-                    );
-                }
-                let ddb_ms = td2.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-                SelectObject(ddb_dc, ddb_prev);
-                let _ = windows::Win32::Graphics::Gdi::DeleteObject(ddb);
-                let _ = windows::Win32::Graphics::Gdi::DeleteDC(ddb_dc);
-                let _ = windows::Win32::Graphics::Gdi::ReleaseDC(HWND::default(), sdc);
-                println!("FLIGHT_BENCH {name} {cw}x{ch}: avg {avg:.3} ms, DIBits {dibits_ms:.3} ms, DDB-src StretchBlt {ddb_ms:.3} ms");
-                if name == "start_4k" {
+                println!("FLIGHT_BENCH {name} {cw}x{ch}: avg {avg:.3} ms/frame (half cache build once {half_build_ms:.2}ms)");
+                if must_pass {
                     assert!(avg < 8.0, "4K start flight frame too slow: {avg:.3} ms");
-                    // 验证内框中心 alpha 不透明
-                    let stride = canvas.stride_w;
-                    let off =
-                        ((p.cur_h / 2 + 10) as usize * stride + (p.cur_w / 2 + 10) as usize) * 4;
+                    let off = ((p.cur_h / 2 + 10) as usize * canvas.stride_w
+                        + (p.cur_w / 2 + 10) as usize)
+                        * 4;
                     assert_eq!(*canvas.bits.add(off + 3), 255);
                 }
             }
-            drop(canvas);
-            drop(src);
         }
     }
 }
