@@ -19,7 +19,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::Ime::{
-    ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM,
+    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow,
+    ImmSetCompositionWindow, CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM,
+    GCS_COMPSTR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
@@ -32,9 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, RegisterClassW, SetCursor, SetCursorPos, SetForegroundWindow, SetWindowLongPtrW,
     ShowWindow, CS_DBLCLKS, GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
     IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_HIDE, SW_SHOW, WM_CHAR, WM_ERASEBKGND,
-    WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::canvas::ToolKind;
@@ -592,6 +594,84 @@ fn cursor_for_hit(hit: HitTarget) -> PCWSTR {
     }
 }
 
+/// 将中文输入法的组合窗与候选词框定位到「已输入文字宽度 + 预上屏字符串宽度」之后。
+/// 文字宽度用画布绘制标注文本时一致的 `rasterize_text_mask` 像素宽度测量。
+fn position_overlay_ime(hwnd: HWND, ctx: &WindowCtx) {
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.0.is_null() {
+            return;
+        }
+        let mut preedit = String::new();
+        let byte_len = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
+        if byte_len > 0 {
+            let units = (byte_len as usize).div_ceil(2).max(1);
+            let mut buf = vec![0u16; units];
+            let got = ImmGetCompositionStringW(
+                himc,
+                GCS_COMPSTR,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                (buf.len() * 2) as u32,
+            );
+            if got > 0 {
+                let n = ((got as usize) / 2).min(buf.len());
+                preedit = String::from_utf16_lossy(&buf[..n]);
+            }
+        }
+
+        let ime_pos = {
+            let shared = ctx.shared.borrow();
+            let mb = shared.session.monitors[ctx.monitor_index].bounds;
+            if let Some(edit) = &shared.session.canvas.editing_text {
+                let base_line = edit.text.rsplit('\n').next().unwrap_or("");
+                let full = format!("{base_line}{preedit}");
+                let text_w = crate::text::rasterize_text_mask(
+                    &full,
+                    edit.font_size as i32,
+                    edit.bold,
+                    edit.italic,
+                    false,
+                )
+                .map(|(_, mw, _)| mw as i32)
+                .unwrap_or(0);
+                Some(POINT {
+                    x: edit.pos.x - mb.x + text_w,
+                    y: edit.pos.y - mb.y + edit.font_size as i32 + 4,
+                })
+            } else if shared.session.canvas.editing_watermark {
+                shared.session.style_bar_layout().and_then(|bar| {
+                    bar.items
+                        .iter()
+                        .find(|it| it.widget == StyleWidget::WatermarkTextPill)
+                        .map(|it| POINT {
+                            x: it.rect.x - mb.x,
+                            y: it.rect.bottom() - mb.y + 4,
+                        })
+                })
+            } else {
+                None
+            }
+        };
+
+        if let Some(pos) = ime_pos {
+            let cf = COMPOSITIONFORM {
+                dwStyle: CFS_POINT,
+                ptCurrentPos: pos,
+                ..Default::default()
+            };
+            let _ = ImmSetCompositionWindow(himc, &cf);
+            let cand = CANDIDATEFORM {
+                dwIndex: 0,
+                dwStyle: CFS_CANDIDATEPOS,
+                ptCurrentPos: pos,
+                ..Default::default()
+            };
+            let _ = ImmSetCandidateWindow(himc, &cand);
+        }
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+}
+
 unsafe extern "system" fn overlay_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -969,40 +1049,8 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_IME_STARTCOMPOSITION => {
-            // 将中文输入法候选框定位到当前文字标注光标或水印文字输入框下方。
-            let shared = ctx.shared.borrow();
-            let mb = shared.session.monitors[ctx.monitor_index].bounds;
-            let ime_pos = if let Some(edit) = &shared.session.canvas.editing_text {
-                Some(POINT {
-                    x: edit.pos.x - mb.x,
-                    y: edit.pos.y - mb.y + edit.font_size as i32 + 4,
-                })
-            } else if shared.session.canvas.editing_watermark {
-                shared.session.style_bar_layout().and_then(|bar| {
-                    bar.items
-                        .iter()
-                        .find(|it| it.widget == StyleWidget::WatermarkTextPill)
-                        .map(|it| POINT {
-                            x: it.rect.x - mb.x,
-                            y: it.rect.bottom() - mb.y + 4,
-                        })
-                })
-            } else {
-                None
-            };
-            if let Some(pos) = ime_pos {
-                let himc = ImmGetContext(hwnd);
-                if !himc.0.is_null() {
-                    let cf = COMPOSITIONFORM {
-                        dwStyle: CFS_POINT,
-                        ptCurrentPos: pos,
-                        ..Default::default()
-                    };
-                    let _ = ImmSetCompositionWindow(himc, &cf);
-                    let _ = ImmReleaseContext(hwnd, himc);
-                }
-            }
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION => {
+            position_overlay_ime(hwnd, ctx);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CHAR => {
