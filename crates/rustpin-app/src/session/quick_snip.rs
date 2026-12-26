@@ -63,6 +63,7 @@ pub(super) struct SystemSnipState {
 pub struct SystemSnipLayout {
     pub rect: PhysicalRect,
     pub buttons: [(SystemSnipAction, PhysicalRect); 9],
+    pub selected: SystemSnipAction,
 }
 
 impl SystemSnipLayout {

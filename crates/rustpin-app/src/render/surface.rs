@@ -91,10 +91,8 @@ impl<'a> Surface<'a> {
             r,
             radius,
             &patch,
-            pw,
-            ph,
-            ox.min(pw.saturating_sub(1)),
-            oy.min(ph.saturating_sub(1)),
+            (pw, ph),
+            (ox.min(pw.saturating_sub(1)), oy.min(ph.saturating_sub(1))),
         );
     }
 
