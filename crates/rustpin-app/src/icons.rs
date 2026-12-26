@@ -187,14 +187,40 @@ where
     }
 
     let inv_unit = 1.0 / unit;
+    let surf_w = surface.width() as usize;
+    let cr = u32::from(color.r);
+    let cg = u32::from(color.g);
+    let cb = u32::from(color.b);
+    let ca = u32::from(color.a);
+    let bgra = surface.pixels_mut();
     for py in y0..y1 {
         let uy = (py as f32 + 0.5 - cy) * inv_unit + 12.0;
-        for px in x0..x1 {
-            let ux = (px as f32 + 0.5 - cx) * inv_unit + 12.0;
+        let row_start = (py as usize * surf_w + x0 as usize) * 4;
+        let row_end = (py as usize * surf_w + x1 as usize) * 4;
+        for (ix, slot) in bgra[row_start..row_end]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let ux = (x0 + ix as i32) as f32 + 0.5 - cx;
+            let ux = ux * inv_unit + 12.0;
             let d_px = eval(Vec2::new(ux, uy)) * unit;
             let cov = (0.5 - d_px).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                surface.blend_pixel(px, py, color, cov);
+            if cov >= 1.0 {
+                let a = ca as u32;
+                let inv = 255 - a;
+                slot[0] = ((cb * a + u32::from(slot[0]) * inv + 127) / 255) as u8;
+                slot[1] = ((cg * a + u32::from(slot[1]) * inv + 127) / 255) as u8;
+                slot[2] = ((cr * a + u32::from(slot[2]) * inv + 127) / 255) as u8;
+                slot[3] = 255;
+            } else if cov > 0.0 {
+                let a = ((ca as f32) * cov + 0.5) as u32;
+                let inv = 255 - a;
+                slot[0] = ((cb * a + u32::from(slot[0]) * inv + 127) / 255) as u8;
+                slot[1] = ((cg * a + u32::from(slot[1]) * inv + 127) / 255) as u8;
+                slot[2] = ((cr * a + u32::from(slot[2]) * inv + 127) / 255) as u8;
+                slot[3] = 255;
             }
         }
     }

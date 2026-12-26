@@ -540,6 +540,17 @@ impl ActiveOverlay {
         session.quick_copy_mode = options.quick_copy_mode;
         if options.system_snip_mode {
             session.begin_system_snip();
+            if let Some(bar) = session.system_snip_layout() {
+                let tip_scale = monitors
+                    .iter()
+                    .find(|m| m.bounds.contains(session.cursor))
+                    .map(|m| m.scale_factor().clamp(1.0, 3.0))
+                    .unwrap_or(1.0);
+                for (action, _) in bar.buttons {
+                    let (label, keys) = action.tooltip_parts();
+                    let _ = crate::floating_ui::measure_tooltip(label, keys, tip_scale);
+                }
+            }
         }
         session.apply_annotation_prefs(&options.annotation_prefs);
         if let Some(sel) = options.initial_selection {
