@@ -2398,4 +2398,137 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    #[ignore = "qb frame benchmark run explicitly"]
+    fn qb_toolbar_frame_benchmark() {
+        use std::time::Instant;
+        for (w, h, dpi) in [(1920u32, 1080u32, 96u32), (3840, 2160, 144)] {
+            let bounds = PhysicalRect::new(0, 0, w, h);
+            let pixels = vec![180u8; (w as usize) * (h as usize) * 4];
+            let frame = CapturedFrame::new(bounds, pixels).unwrap();
+            let monitor = MonitorInfo {
+                id: 0,
+                name: "Bench".into(),
+                bounds,
+                dpi,
+                is_primary: true,
+            };
+            for case in ["sweep", "entrance", "press"] {
+                let mut session = CaptureSession::new(
+                    frame.clone(),
+                    vec![monitor.clone()],
+                    Vec::new(),
+                    PhysicalPoint::new(
+                        bounds.width as i32 / 2,
+                        (bounds.height as f32 * 0.25) as i32,
+                    ),
+                );
+                session.begin_system_snip();
+                let bar = session.system_snip_layout().unwrap();
+                let theme = ToolbarTheme::for_scale(monitor.scale_factor());
+                let mut animator =
+                    crate::motion::SnipAnimator::new(true, &bar, &theme, session.cursor);
+                let cache = MonitorCache::build(&session.snapshot, &monitor);
+                let glass_cache = GlassCache::default();
+                let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+                let mut state = MonitorRenderState::default();
+
+                // 预热毛玻璃缓存与增量层状态（模拟入场已结束后的稳态，另单独测入场）
+                let t_base = if case == "entrance" { 0.0 } else { 2.0 };
+                let cursor0 =
+                    PhysicalPoint::new(bar.rect.x + bar.rect.width as i32 / 2, bar.rect.y + 12);
+                session.on_mouse_move(cursor0);
+                let (f0, _) = animator.sample_at(t_base, &bar, &theme, cursor0, None);
+                let vis0 = RenderVisuals {
+                    glass: true,
+                    motion: None,
+                    snip: Some(f0),
+                };
+                let _ = render_monitor_incremental(
+                    &session,
+                    &monitor,
+                    &cache,
+                    &mut buf,
+                    &mut state,
+                    vis0,
+                    &glass_cache,
+                );
+                // 预推进弹簧到该场景初始相位（并暖绘制缓存）
+                for k in 0..40 {
+                    let tt = t_base - 0.33 + k as f64 / 120.0;
+                    let cx = if case == "sweep" {
+                        f64::from(bar.rect.x)
+                            + f64::from(bar.rect.width) * 0.3
+                            + f64::from(bar.rect.width) * 0.4 * (tt - 1.7)
+                    } else {
+                        f64::from(cursor0.x)
+                    };
+                    let cur = PhysicalPoint::new(cx.round() as i32, bar.rect.y + 12);
+                    let pressed = if case == "press" && tt > t_base - 0.1 {
+                        Some(SystemSnipAction::Copy)
+                    } else {
+                        None
+                    };
+                    let (f, _) = animator.sample_at(tt.max(0.0), &bar, &theme, cur, pressed);
+                    let v = RenderVisuals {
+                        glass: true,
+                        motion: None,
+                        snip: Some(f),
+                    };
+                    session.on_mouse_move(cur);
+                    let _ = render_monitor_incremental(
+                        &session,
+                        &monitor,
+                        &cache,
+                        &mut buf,
+                        &mut state,
+                        v,
+                        &glass_cache,
+                    );
+                }
+
+                let frames = 60usize;
+                let start = Instant::now();
+                for i in 0..frames {
+                    let tt = t_base + i as f64 / 120.0;
+                    let cur = if case == "sweep" {
+                        let span = f64::from(bar.rect.width) * 0.7;
+                        let x = f64::from(bar.rect.x)
+                            + f64::from(bar.rect.width) * 0.15
+                            + span * ((i as f64 * 0.035).sin() * 0.5 + 0.5);
+                        PhysicalPoint::new(x.round() as i32, bar.rect.y + 12)
+                    } else {
+                        PhysicalPoint::new(bar.rect.x + bar.rect.width as i32 / 2, bar.rect.y + 12)
+                    };
+                    session.on_mouse_move(cur);
+                    let pressed = if case == "press" {
+                        Some(SystemSnipAction::Copy)
+                    } else {
+                        None
+                    };
+                    let (frame, _) = animator.sample_at(tt, &bar, &theme, cur, pressed);
+                    let visuals = RenderVisuals {
+                        glass: true,
+                        motion: None,
+                        snip: Some(frame),
+                    };
+                    let _ = render_monitor_incremental(
+                        &session,
+                        &monitor,
+                        &cache,
+                        &mut buf,
+                        &mut state,
+                        visuals,
+                        &glass_cache,
+                    );
+                }
+                let avg = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+                println!("QB_BENCH {w}x{h} {case}: avg {avg:.3} ms/frame (60 frames, excl BitBlt)");
+                if !cfg!(debug_assertions) {
+                    assert!(avg < 4.0, "qb frame budget exceeded: {avg:.3} ms");
+                }
+            }
+        }
+    }
 }
