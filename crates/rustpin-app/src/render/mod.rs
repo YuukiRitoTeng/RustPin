@@ -2602,7 +2602,6 @@ mod tests {
         for _ in 0..n {
             surface.draw_soft_shadow(local, theme.bar_radius, 4);
             surface.stroke_rounded_rect(local, theme.bar_radius, 1.0, TOOLBAR_BORDER);
-            ts.clear();
         }
         let shadow_ms = t1.elapsed().as_secs_f64() * 1000.0 / n as f64;
         let t2 = Instant::now();
