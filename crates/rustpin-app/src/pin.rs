@@ -1152,11 +1152,10 @@ fn copy_chrome_ring(
     chrome: &[u8],
     win_w: usize,
     win_h: usize,
-    img_w: usize,
-    img_h: usize,
-    img_x: usize,
-    img_y: usize,
+    inner: PhysicalRect,
 ) {
+    let (img_x, img_y) = (inner.x.max(0) as usize, inner.y.max(0) as usize);
+    let (img_w, img_h) = (inner.width as usize, inner.height as usize);
     let row_bytes = win_w * 4;
     let top_bytes = img_y * row_bytes;
     dst[..top_bytes].copy_from_slice(&chrome[..top_bytes]);
@@ -1273,10 +1272,12 @@ unsafe fn compose_pin_into_dib(
             &cache.as_ref().unwrap().bgra,
             win_w as usize,
             win_h as usize,
-            img_w as usize,
-            img_h as usize,
-            m.img_offset_x() as usize,
-            m.img_offset_y() as usize,
+            PhysicalRect::new(
+                m.img_offset_x(),
+                m.img_offset_y(),
+                img_w as u32,
+                img_h as u32,
+            ),
         );
     }
 
