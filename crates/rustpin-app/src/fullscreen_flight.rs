@@ -11,10 +11,10 @@ use rustpin_motion::Animated;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint, GetDC,
-    ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, StretchDIBits, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, COLORONCOLOR, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC,
-    HGDIOBJ, PAINTSTRUCT, SRCCOPY,
+    BeginPaint, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC,
+    DeleteObject, EndPaint, GetDC, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt,
+    StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, COLORONCOLOR,
+    DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -733,7 +733,27 @@ mod tests {
                     );
                 }
                 let dibits_ms = td.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-                println!("FLIGHT_BENCH {name} {cw}x{ch}: avg {avg:.3} ms, raw StretchDIBits {dibits_ms:.3} ms (half cache build once {half_build_ms:.2}ms)");
+                // DDB 源路径测试
+                let sdc = GetDC(HWND::default());
+                let ddb_dc = CreateCompatibleDC(sdc);
+                let ddb = CreateCompatibleBitmap(sdc, src.w, src.h);
+                let ddb_prev = SelectObject(ddb_dc, ddb);
+                let _ = windows::Win32::Graphics::Gdi::BitBlt(
+                    ddb_dc, 0, 0, src.w, src.h, src.dc, 0, 0, SRCCOPY,
+                );
+                SetStretchBltMode(canvas.dc, COLORONCOLOR);
+                let td2 = Instant::now();
+                for _ in 0..iters {
+                    StretchBlt(
+                        canvas.dc, 10, 10, cw, ch, ddb_dc, 0, 0, src.w, src.h, SRCCOPY,
+                    );
+                }
+                let ddb_ms = td2.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                SelectObject(ddb_dc, ddb_prev);
+                let _ = windows::Win32::Graphics::Gdi::DeleteObject(ddb);
+                let _ = windows::Win32::Graphics::Gdi::DeleteDC(ddb_dc);
+                let _ = windows::Win32::Graphics::Gdi::ReleaseDC(HWND::default(), sdc);
+                println!("FLIGHT_BENCH {name} {cw}x{ch}: avg {avg:.3} ms, DIBits {dibits_ms:.3} ms, DDB-src StretchBlt {ddb_ms:.3} ms");
                 if name == "start_4k" {
                     assert!(avg < 8.0, "4K start flight frame too slow: {avg:.3} ms");
                     // 验证内框中心 alpha 不透明
