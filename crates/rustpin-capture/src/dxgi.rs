@@ -33,7 +33,8 @@ use windows::Win32::Graphics::Dxgi::{
 
 use crate::error::CaptureError;
 
-/// 默认 SDR 白点倍率（2.5 × 80 nit = 200 nit）。【不确定值，待真机核对】
+/// 默认 SDR 白点倍率（2.5 × 80 nit = 200 nit）。
+/// 真机实测系统读到的白点为 272 nit，这次没有用到该默认值。
 const DEFAULT_SDR_WHITE_SCALE: f32 = 2.5;
 
 /// 每个输出最多尝试次数：每次都新建 duplication 会话以拿到完整桌面首帧。
@@ -215,17 +216,30 @@ pub fn capture_dxgi(virtual_bounds: PhysicalRect) -> Result<CapturedFrame, Captu
                 Some(scale) => format!("{:.1}(measured)", scale * 80.0),
                 None => "n/a".to_string(),
             };
-            // release 构建裁剪了 info! 且诊断导出只收集 WARN+，故摘要也用 warn 输出，
-            // 确保导出的诊断日志里能看到每块屏最终格式、白点和尝试次数。
-            warn!(
-                device = device_name.as_str(),
-                hdr,
-                format = outcome.format.0,
-                white_nits = white_nits_text.as_str(),
-                attempts,
-                backend = "dxgi",
-                "DXGI output capture summary"
-            );
+            let summary_abnormal = attempts > 1
+                || (hdr && outcome.format != DXGI_FORMAT_R16G16B16A16_FLOAT)
+                || outcome.white_is_default;
+            if summary_abnormal {
+                warn!(
+                    device = device_name.as_str(),
+                    hdr,
+                    format = outcome.format.0,
+                    white_nits = white_nits_text.as_str(),
+                    attempts,
+                    backend = "dxgi",
+                    "DXGI output capture summary"
+                );
+            } else {
+                debug!(
+                    device = device_name.as_str(),
+                    hdr,
+                    format = outcome.format.0,
+                    white_nits = white_nits_text.as_str(),
+                    attempts,
+                    backend = "dxgi",
+                    "DXGI output capture summary"
+                );
+            }
 
             captured_outputs += 1;
         }
