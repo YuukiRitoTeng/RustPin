@@ -2531,4 +2531,100 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    #[ignore = "micro profile"]
+    fn qb_micro_profile() {
+        use std::time::Instant;
+        let bounds = PhysicalRect::new(0, 0, 3840, 2160);
+        let frame = CapturedFrame::new(bounds, vec![180u8; 3840 * 2160 * 4]).unwrap();
+        let monitor = MonitorInfo {
+            id: 0,
+            name: "m".into(),
+            bounds,
+            dpi: 144,
+            is_primary: true,
+        };
+        let mut session = CaptureSession::new(
+            frame,
+            vec![monitor.clone()],
+            Vec::new(),
+            PhysicalPoint::new(900, 30),
+        );
+        session.begin_system_snip();
+        let bar = session.system_snip_layout().unwrap();
+        let theme = ToolbarTheme::for_scale(monitor.scale_factor());
+        let cache = MonitorCache::build(&session.snapshot, &monitor);
+        let gc = GlassCache::default();
+        let mut buf = vec![0u8; 3840 * 2160 * 4];
+        let mut state = MonitorRenderState::default();
+        let vis = RenderVisuals {
+            glass: true,
+            motion: None,
+            snip: Some(crate::motion::SnipRenderFrame {
+                scales_milli: [1000; 9],
+                alpha: [255; 9],
+                bar_dy: 0,
+                sel_x: bar.rect.x,
+                sel_w: theme.btn_size,
+            }),
+        };
+        let _ =
+            render_monitor_incremental(&session, &monitor, &cache, &mut buf, &mut state, vis, &gc);
+        let n = 60u32;
+        let mut surface = Surface {
+            width: 3840,
+            height: 2160,
+            bgra: &mut buf,
+            glass: None,
+        };
+        let glass_src = Some(super::glass::GlassSource {
+            snapshot: &session.snapshot,
+            sample_bounds: super::glass::glass_sample_bounds(&session.snapshot, bounds),
+            view_origin: rustpin_core::PhysicalPoint::new(0, 0),
+            cache: &gc,
+        });
+        surface.glass = glass_src;
+        let local = PhysicalRect::new(bar.rect.x, bar.rect.y, bar.rect.width, bar.rect.height);
+        let max_local = max_snip_glass_local_rect(local);
+        let t0 = Instant::now();
+        for _ in 0..n {
+            surface.fill_panel_bg_cropped(
+                local,
+                max_local,
+                theme.bar_radius,
+                12.0 * 1.5,
+                TOOLBAR_BG,
+            );
+        }
+        let glass_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let mut ts = Vec::new();
+        let t1 = Instant::now();
+        for _ in 0..n {
+            surface.draw_soft_shadow(local, theme.bar_radius, 4);
+            surface.stroke_rounded_rect(local, theme.bar_radius, 1.0, TOOLBAR_BORDER);
+            ts.clear();
+        }
+        let shadow_ms = t1.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let t2 = Instant::now();
+        for _ in 0..n {
+            for (a, r) in bar.buttons {
+                draw_toolbar_icon_sized(
+                    &mut surface,
+                    a.icon_action(),
+                    r.x as f32 + 30.0,
+                    r.y as f32 + 20.0,
+                    50.0,
+                    rustpin_core::Rgba::new(30, 35, 40, 255),
+                );
+            }
+        }
+        let icons_ms = t2.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let t3 = Instant::now();
+        for _ in 0..n {
+            let _ = measure_tooltip("复制", &["Ctrl", "C"], 1.5);
+        }
+        let tip_ms = t3.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        println!("MICRO glass={glass_ms:.3}ms shadow_stroke={shadow_ms:.3}ms icons9={icons_ms:.3}ms measure_tip={tip_ms:.3}ms");
+    }
 }
