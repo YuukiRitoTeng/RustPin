@@ -14,8 +14,9 @@ mod overlays;
 mod surface;
 mod toolbar;
 
+pub(crate) use crate::icons::draw_toolbar_icon;
 use crate::icons::draw_toolbar_icon_sized;
-use crate::motion::{SnipRenderFrame, LENS_MAX};
+use crate::motion::{SnipRenderFrame, ToolbarMotionFrame, LENS_MAX};
 pub(crate) use glass::GlassCache;
 use glass::{glass_sample_bounds, GlassSource};
 pub(crate) use overlays::compute_region_pill_local_rect;
@@ -38,7 +39,7 @@ use crate::session::{
 };
 use crate::size_editor::{SizeEditorHit, SizeField};
 use crate::text::TextRun;
-use crate::theme::{ToolbarTheme, TOOLBAR_BG, TOOLBAR_BORDER};
+use crate::theme::{ToolbarTheme, TOOLBAR_ACTIVE, TOOLBAR_BG, TOOLBAR_BORDER};
 
 use self::color_picker::{collect_color_picker_bounds, draw_color_picker};
 
@@ -2269,6 +2270,7 @@ mod tests {
             let visuals = RenderVisuals {
                 glass: true,
                 motion: Some(m),
+                snip: None,
             };
             let prev = inc.clone();
             let out = render_monitor_incremental(
@@ -2300,6 +2302,7 @@ mod tests {
         let plain = RenderVisuals {
             glass: false,
             motion: None,
+            snip: None,
         };
         let mut no_glass = vec![0u8; 1280 * 800 * 4];
         let _ = render_monitor(
