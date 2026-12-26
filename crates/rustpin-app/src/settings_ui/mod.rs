@@ -1006,8 +1006,25 @@ fn render_settings_inner(st: &mut SettingsState, hdc: HDC) {
         content_w,
         texts,
     } = frame;
-    let mut overlay_hits: Vec<HitItem> = Vec::new();
-
+    let snap = OverlaySnapshot {
+        width: w,
+        height: h,
+        side_w,
+        header_h,
+        content_x,
+        content_w,
+        scale: s,
+        tab_label: st.tab.label(),
+        acrylic: st.acrylic_active,
+        scroll_y: st.scroll_y,
+        saved_notice: st.saved_notice.clone(),
+        scrollbar_track: st.scrollbar_track,
+        scrollbar_thumb: st.scrollbar_thumb,
+        dragging_sb: st.dragging_scrollbar.is_some(),
+        open_dropdown: st.open_dropdown,
+        hovered: st.hovered,
+        config: &st.config,
+    };
     let mut overlay_hits: Vec<HitItem> = Vec::new();
     blit_surface_with_overlay(
         hdc,
@@ -1027,7 +1044,16 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
     let w = st.width;
     let h = st.height;
     if w <= 0 || h <= 0 {
-        return;
+        return SettingsBaseFrame {
+            w,
+            h,
+            s: st.scale,
+            side_w: 0,
+            header_h: 0,
+            content_x: 0,
+            content_w: 0,
+            texts: Vec::new(),
+        };
     }
     let need_bytes = (w as usize) * (h as usize) * 4;
     if st.bgra.len() != need_bytes {

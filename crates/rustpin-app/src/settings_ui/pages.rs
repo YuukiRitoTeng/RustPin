@@ -823,7 +823,7 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
             let top = group_hdr(ctx, cy, "快速检测", None);
             let c1_h = pt.card_pad_y * 2 + pt.row_h + hint_h_px(s);
             draw_card(ctx, top, c1_h);
-            let mut r = top + pt.card_pad_y;
+            let r = top + pt.card_pad_y;
             ctx.action_row(
                 r,
                 "扫描本机 OCR 组件",
