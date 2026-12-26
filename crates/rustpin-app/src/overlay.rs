@@ -4,6 +4,7 @@ use std::ptr::null_mut;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
+use std::time::Instant;
 
 use rustpin_core::{CapturedFrame, MonitorInfo, PhysicalPoint, PhysicalRect};
 use rustpin_platform::{
@@ -129,6 +130,12 @@ impl Drop for BackBuffer {
 
 type PendingQrResult = Arc<Mutex<Option<(u64, Vec<rustpin_ocr::QrDetection>)>>>;
 
+struct ShutterRun {
+    start: Instant,
+    frame: CapturedFrame,
+    work_area: PhysicalRect,
+}
+
 struct SharedState {
     controller: HWND,
     session: CaptureSession,
@@ -142,6 +149,7 @@ struct SharedState {
     pending_elements: Arc<Mutex<Option<Vec<Vec<PhysicalRect>>>>>,
     qr_epoch: u64,
     pending_qr: PendingQrResult,
+    shutter: Option<ShutterRun>,
     animator: ToolbarAnimator,
     snip_animator: Option<SnipAnimator>,
     snip_scale: f32,
@@ -250,6 +258,19 @@ impl SharedState {
     }
 
     fn current_visuals(&mut self) -> (RenderVisuals, bool) {
+        if let Some(sh) = &self.shutter {
+            let alpha = (crate::motion::shutter_alpha_at(sh.start.elapsed().as_secs_f64()) * 255.0)
+                .round() as u8;
+            return (
+                RenderVisuals {
+                    glass: self.glass_effect,
+                    motion: None,
+                    snip: None,
+                    shutter_alpha: Some(alpha),
+                },
+                true,
+            );
+        }
         if self.snip_animator.is_some() {
             if let Some(bar) = self.session.system_snip_layout() {
                 let theme = ToolbarTheme::for_scale(self.snip_scale);
@@ -262,6 +283,7 @@ impl SharedState {
                             glass: self.glass_effect,
                             motion: None,
                             snip: Some(frame),
+                            shutter_alpha: None,
                         },
                         running,
                     );
@@ -272,6 +294,7 @@ impl SharedState {
                     glass: self.glass_effect,
                     motion: None,
                     snip: None,
+                    shutter_alpha: None,
                 },
                 false,
             );
@@ -283,6 +306,7 @@ impl SharedState {
                 glass: self.glass_effect,
                 motion,
                 snip: None,
+                shutter_alpha: None,
             },
             running,
         )
@@ -626,6 +650,7 @@ impl ActiveOverlay {
             pending_elements: Arc::clone(&pending_elements),
             qr_epoch: 0,
             pending_qr: Arc::new(Mutex::new(None)),
+            shutter: None,
             animator,
             snip_animator,
             snip_scale: snip_theme_scale,
@@ -653,6 +678,7 @@ impl ActiveOverlay {
                     glass: glass_effect,
                     motion: init_motion,
                     snip: init_snip,
+                    shutter_alpha: None,
                 },
                 &glass_cache,
             );
@@ -951,6 +977,37 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_TIMER if wparam.0 == TIMER_UI_ANIM => {
             let mut shared = ctx.shared.borrow_mut();
+            if shared.shutter.is_some() {
+                let finished = shared.shutter.as_ref().is_some_and(|s| {
+                    s.start.elapsed().as_secs_f64() >= crate::motion::SHUTTER_DURATION_S
+                });
+                if finished {
+                    if let Some(sh) = shared.shutter.take() {
+                        shared.stop_anim_timer(hwnd);
+                        shared.finish(CaptureOutcome::Cancelled);
+                        let launch = Box::new(crate::fullscreen_flight::FlightLaunch {
+                            frame: sh.frame,
+                            work_area: sh.work_area,
+                        });
+                        unsafe {
+                            let _ = PostMessageW(
+                                shared.controller,
+                                crate::fullscreen_flight::WM_FULLSCREEN_LAUNCH,
+                                WPARAM(0),
+                                LPARAM(Box::into_raw(launch) as isize),
+                            );
+                        }
+                    }
+                } else {
+                    shared.render_epoch = shared.render_epoch.wrapping_add(1);
+                    for &win_hwnd in &shared.windows {
+                        unsafe {
+                            let _ = InvalidateRect(win_hwnd, None, false);
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
             let (visuals, running) = shared.current_visuals();
             if running {
                 shared.invalidate_anim_frame(visuals.motion);
@@ -1370,7 +1427,45 @@ fn run_snip_action(
         }
         SystemSnipAction::FullScreen => {
             if let Some(outcome) = shared.session.trigger_system_snip_fullscreen() {
-                shared.finish(outcome);
+                let anim_info = match &outcome {
+                    CaptureOutcome::CopyImage(r) if crate::motion::animations_enabled() => {
+                        Some((*r, false))
+                    }
+                    CaptureOutcome::SaveImage(r) if crate::motion::animations_enabled() => {
+                        Some((*r, true))
+                    }
+                    _ => None,
+                };
+                if let Some((rect, is_save)) = anim_info {
+                    if let Some(frame) = shared.session.snapshot.crop_global(rect) {
+                        let work_area = crate::floating_ui::work_area_for_rect(rect);
+                        let early = Box::new(crate::fullscreen_flight::EarlyCopySave {
+                            frame: frame.clone(),
+                            rect,
+                            is_save,
+                        });
+                        unsafe {
+                            let _ = PostMessageW(
+                                shared.controller,
+                                crate::fullscreen_flight::WM_FULLSCREEN_EARLY_ACTION,
+                                WPARAM(0),
+                                LPARAM(Box::into_raw(early) as isize),
+                            );
+                        }
+                        shared.shutter = Some(ShutterRun {
+                            start: Instant::now(),
+                            frame,
+                            work_area,
+                        });
+                        shared.pressed_snip = None;
+                        shared.ensure_anim_timer(hwnd);
+                        shared.invalidate_all();
+                    } else {
+                        shared.finish(outcome);
+                    }
+                } else {
+                    shared.finish(outcome);
+                }
             } else {
                 shared.session.on_mouse_move(pt);
                 shared.invalidate_all();
@@ -1903,6 +1998,7 @@ mod tests {
             pending_elements: Arc::new(Mutex::new(None)),
             qr_epoch: 0,
             pending_qr: Arc::new(Mutex::new(None)),
+            shutter: None,
             animator: ToolbarAnimator::new(false, 1.0),
             snip_animator: None,
             snip_scale: 1.0,

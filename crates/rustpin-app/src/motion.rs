@@ -131,6 +131,7 @@ impl ToolbarAnimator {
 }
 
 use rustpin_core::PhysicalPoint;
+use rustpin_motion::{Spring as SpringType, GENTLE as R_GENTLE, LAND as R_LAND};
 use rustpin_motion::{DROP, FOLLOW, JELLY, PRESS};
 
 use crate::session::SystemSnipLayout;
@@ -367,5 +368,31 @@ impl SnipAnimator {
             },
             running,
         )
+    }
+}
+
+pub(crate) const SHUTTER_DURATION_S: f64 = 0.16;
+pub(crate) const SHUTTER_PEAK_ALPHA: f32 = 0.38;
+pub(crate) const FLIGHT_LAND: SpringType = R_LAND;
+pub(crate) const FLIGHT_EXIT: SpringType = R_GENTLE;
+pub(crate) const FLIGHT_THUMB_WIDTH_RATIO: f32 = 0.18;
+pub(crate) const FLIGHT_MARGIN_DP: f32 = 16.0;
+pub(crate) const FLIGHT_CORNER_DP: f32 = 10.0;
+pub(crate) const FLIGHT_STAY_MS: u32 = 1800;
+
+/// 快门黑纱曲线：0–80ms ease-out 升到峰值，80–160ms 平滑回落到 0。
+pub(crate) fn shutter_alpha_at(t: f64) -> f32 {
+    let half = SHUTTER_DURATION_S * 0.5;
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t < half {
+        let u = (t / half) as f32;
+        SHUTTER_PEAK_ALPHA * (1.0 - (1.0 - u) * (1.0 - u))
+    } else if t < SHUTTER_DURATION_S {
+        let u = ((t - half) / half) as f32;
+        SHUTTER_PEAK_ALPHA * (1.0 - u) * (1.0 - u)
+    } else {
+        0.0
     }
 }

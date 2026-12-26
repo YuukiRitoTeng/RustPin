@@ -113,6 +113,7 @@ pub struct RenderVisuals {
     pub glass: bool,
     pub motion: Option<ToolbarMotionFrame>,
     pub snip: Option<SnipRenderFrame>,
+    pub shutter_alpha: Option<u8>,
 }
 
 fn active_motion_of(visuals: RenderVisuals) -> Option<ToolbarMotionFrame> {
@@ -425,6 +426,37 @@ fn draw_toolbar_cluster(
     }
 }
 
+fn render_shutter_frame(
+    session: &CaptureSession,
+    monitor: &MonitorInfo,
+    dst_bgra: &mut [u8],
+    alpha_u8: u8,
+) {
+    let mb = monitor.bounds;
+    let w = mb.width as usize;
+    let h = mb.height as usize;
+    let snap = &session.snapshot;
+    let snap_w = snap.width() as usize;
+    for y in 0..h {
+        let gy = (mb.y - snap.bounds.y).max(0) as usize + y;
+        if gy >= snap.height() as usize {
+            break;
+        }
+        let src_x = ((mb.x - snap.bounds.x).max(0) as usize * 4).min(snap_w * 4);
+        let src_row = &snap.bgra[gy * snap_w * 4 + src_x..(gy + 1) * snap_w * 4];
+        let dst_row = &mut dst_bgra[y * w * 4..(y + 1) * w * 4];
+        let n = src_row.len().min(dst_row.len()) & !3;
+        dst_row[..n].copy_from_slice(&src_row[..n]);
+    }
+    let inv = 255u32 - u32::from(alpha_u8);
+    for px in dst_bgra.as_chunks_mut::<4>().0 {
+        px[0] = ((u32::from(px[0]) * inv + 127) / 255) as u8;
+        px[1] = ((u32::from(px[1]) * inv + 127) / 255) as u8;
+        px[2] = ((u32::from(px[2]) * inv + 127) / 255) as u8;
+        px[3] = 255;
+    }
+}
+
 pub fn render_monitor(
     session: &CaptureSession,
     monitor: &MonitorInfo,
@@ -433,6 +465,10 @@ pub fn render_monitor(
     visuals: RenderVisuals,
     glass_cache: &GlassCache,
 ) -> Vec<TextRun> {
+    if let Some(sa) = visuals.shutter_alpha {
+        render_shutter_frame(session, monitor, dst_bgra, sa);
+        return Vec::new();
+    }
     let active_motion = active_motion_of(visuals);
     let mb = monitor.bounds;
     let w = mb.width as usize;
@@ -704,6 +740,15 @@ pub fn render_monitor_incremental(
     visuals: RenderVisuals,
     glass_cache: &GlassCache,
 ) -> RenderOutput {
+    if let Some(sa) = visuals.shutter_alpha {
+        render_shutter_frame(session, monitor, dst_bgra, sa);
+        state.initialized = false;
+        return RenderOutput {
+            texts: Vec::new(),
+            dirty_rects: vec![PhysicalRect::new(0, 0, mb.width, mb.height)],
+            full_redraw: true,
+        };
+    }
     let active_motion = active_motion_of(visuals);
     let mb = monitor.bounds;
     let w = mb.width as usize;
@@ -2278,6 +2323,7 @@ mod tests {
                 glass: true,
                 motion: Some(m),
                 snip: None,
+                shutter_alpha: None,
             };
             let prev = inc.clone();
             let out = render_monitor_incremental(
@@ -2310,6 +2356,7 @@ mod tests {
             glass: false,
             motion: None,
             snip: None,
+            shutter_alpha: None,
         };
         let mut no_glass = vec![0u8; 1280 * 800 * 4];
         let _ = render_monitor(
@@ -2369,6 +2416,7 @@ mod tests {
                 glass: true,
                 motion: None,
                 snip: Some(frame),
+                shutter_alpha: None,
             };
             let prev = inc.clone();
             let out = render_monitor_incremental(
@@ -2455,6 +2503,7 @@ mod tests {
                     glass: true,
                     motion: None,
                     snip: Some(f0),
+                    shutter_alpha: None,
                 };
                 let _ = render_monitor_incremental(
                     &session,
@@ -2486,6 +2535,7 @@ mod tests {
                         glass: true,
                         motion: None,
                         snip: Some(f),
+                        shutter_alpha: None,
                     };
                     session.on_mouse_move(cur);
                     let _ = render_monitor_incremental(
@@ -2523,6 +2573,7 @@ mod tests {
                         glass: true,
                         motion: None,
                         snip: Some(frame),
+                        shutter_alpha: None,
                     };
                     let _ = render_monitor_incremental(
                         &session,
@@ -2541,105 +2592,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    #[ignore = "micro profile"]
-    fn qb_micro_profile() {
-        use std::time::Instant;
-        let bounds = PhysicalRect::new(0, 0, 3840, 2160);
-        let frame = CapturedFrame::new(bounds, vec![180u8; 3840 * 2160 * 4]).unwrap();
-        let monitor = MonitorInfo {
-            id: 0,
-            name: "m".into(),
-            bounds,
-            dpi: 144,
-            is_primary: true,
-        };
-        let mut session = CaptureSession::new(
-            frame,
-            vec![monitor.clone()],
-            Vec::new(),
-            PhysicalPoint::new(900, 30),
-        );
-        session.begin_system_snip();
-        let bar = session.system_snip_layout().unwrap();
-        let theme = ToolbarTheme::for_scale(monitor.scale_factor());
-        let cache = MonitorCache::build(&session.snapshot, &monitor);
-        let gc = GlassCache::default();
-        let mut buf = vec![0u8; 3840 * 2160 * 4];
-        let mut state = MonitorRenderState::default();
-        let vis = RenderVisuals {
-            glass: true,
-            motion: None,
-            snip: Some(crate::motion::SnipRenderFrame {
-                scales_milli: [1000; 9],
-                alpha: [255; 9],
-                bar_dy: 0,
-                sel_x: bar.rect.x,
-                sel_w: theme.btn_size,
-            }),
-        };
-        let _ =
-            render_monitor_incremental(&session, &monitor, &cache, &mut buf, &mut state, vis, &gc);
-        let n = 60u32;
-        let mut surface = Surface {
-            width: 3840,
-            height: 2160,
-            bgra: &mut buf,
-            glass: None,
-        };
-        let glass_src = Some(super::glass::GlassSource {
-            snapshot: &session.snapshot,
-            sample_bounds: super::glass::glass_sample_bounds(&session.snapshot, bounds),
-            view_origin: rustpin_core::PhysicalPoint::new(0, 0),
-            cache: &gc,
-        });
-        surface.glass = glass_src;
-        let local = PhysicalRect::new(bar.rect.x, bar.rect.y, bar.rect.width, bar.rect.height);
-        let max_local = max_snip_glass_local_rect(local);
-        let t0 = Instant::now();
-        for _ in 0..n {
-            surface.fill_panel_bg_cropped(
-                local,
-                max_local,
-                theme.bar_radius,
-                12.0 * 1.5,
-                TOOLBAR_BG,
-            );
-        }
-        let glass_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
-        let t1 = Instant::now();
-        for _ in 0..n {
-            surface.draw_soft_shadow(local, theme.bar_radius, 4);
-            surface.stroke_rounded_rect(local, theme.bar_radius, 1.0, TOOLBAR_BORDER);
-        }
-        let shadow_ms = t1.elapsed().as_secs_f64() * 1000.0 / n as f64;
-        let t2 = Instant::now();
-        for _ in 0..n {
-            for (a, r) in bar.buttons {
-                draw_toolbar_icon_sized(
-                    &mut surface,
-                    a.icon_action(),
-                    r.x as f32 + 30.0,
-                    r.y as f32 + 20.0,
-                    50.0,
-                    rustpin_core::Rgba::new(30, 35, 40, 255),
-                );
-            }
-        }
-        let icons_ms = t2.elapsed().as_secs_f64() * 1000.0 / n as f64;
-        let t3 = Instant::now();
-        for _ in 0..n {
-            let _ = measure_tooltip("复制", &["Ctrl", "C"], 1.5);
-        }
-        let tip_ms = t3.elapsed().as_secs_f64() * 1000.0 / n as f64;
-        let _warm = measure_tooltip("复制", &["Ctrl", "C"], 1.5);
-        let t4 = Instant::now();
-        for _ in 0..1000u32 {
-            std::hint::black_box(measure_tooltip("复制", &["Ctrl", "C"], 1.5));
-        }
-        let cached_ns = t4.elapsed().as_nanos() / 1000;
-        println!("MICRO glass={glass_ms:.3}ms shadow_stroke={shadow_ms:.3}ms icons9={icons_ms:.3}ms measure_tip={tip_ms:.3}ms cached1000_avg_ns={cached_ns}");
     }
 }
