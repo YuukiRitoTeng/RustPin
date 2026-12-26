@@ -75,13 +75,6 @@ pub fn render_pin_chrome(
     let h_usize = win_h as usize;
     let mut buf = vec![0u8; w_usize * h_usize * 4];
 
-    let m = PinChromeMetrics::for_style(elevated_card);
-    let win_w = m.total_w(img_w);
-    let win_h = m.total_h(img_h);
-    let w_usize = win_w as usize;
-    let h_usize = win_h as usize;
-    let mut buf = vec![0u8; w_usize * h_usize * 4];
-
     let card_x = m.shadow_x;
     let card_y = m.shadow_top;
     let card_w = img_w + m.mat_pad * 2;
