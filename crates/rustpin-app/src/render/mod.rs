@@ -2446,7 +2446,8 @@ mod tests {
                             out.dirty_rects
                                 .iter()
                                 .any(|r| r.contains(PhysicalPoint::new(x, y))),
-                            "step {idx}: changed pixel ({x},{y}) outside dirty_rects"
+                            "step {idx}: changed pixel ({x},{y}) outside dirty_rects {:?}",
+                            out.dirty_rects
                         );
                     }
                 }
