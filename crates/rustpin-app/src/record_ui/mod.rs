@@ -28,15 +28,16 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, KillTimer, RegisterClassW,
-    SetTimer, ShowWindow, CS_HREDRAW, CS_VREDRAW, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY,
-    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE, WM_PAINT,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, SWP_NOACTIVATE,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::floating_ui::{
-    apply_cursor, apply_rounded_window_region, begin_window_drag, compute_floating_bar_pos,
-    compute_popover_placement, mouse_point, track_mouse_leave, window_scale_factor, CursorKind,
+    apply_cursor, apply_rounded_window_region, begin_window_drag,
+    compute_bar_pos_outside_selection, compute_floating_bar_pos, compute_popover_placement,
+    exclude_window_from_capture, mouse_point, track_mouse_leave, window_scale_factor, CursorKind,
     FloatingTooltip, GlobalEscGuard, HollowFrameWindow, PopoverPlacement, WM_MOUSELEAVE,
 };
 use crate::text::FontSet;
@@ -217,6 +218,25 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
     let hud_overlay = InputHudOverlay::new(rect, scale);
 
     let tooltip = FloatingTooltip::new(scale)?;
+    // A3：把录屏工具栏、弹窗与提示气泡从抓屏中排除；不支持 WDA_EXCLUDEFROMCAPTURE
+    // （Win10 2004 之前）或设置失败时，将工具栏放到选区外部避免被录进视频。
+    let bar_excluded = exclude_window_from_capture(bar_hwnd);
+    exclude_window_from_capture(popup_hwnd);
+    exclude_window_from_capture(tooltip.hwnd());
+    if !bar_excluded {
+        let (nx, ny) = compute_bar_pos_outside_selection(rect, layout.width, layout.m.bar_h, scale);
+        unsafe {
+            let _ = SetWindowPos(
+                bar_hwnd,
+                HWND_TOPMOST,
+                nx,
+                ny,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
     let bar_bgra = vec![0u8; (layout.width as usize) * (layout.m.bar_h as usize) * 4];
     let fonts = FontSet::new(scale);
 

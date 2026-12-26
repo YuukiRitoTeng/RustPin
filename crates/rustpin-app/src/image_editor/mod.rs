@@ -22,7 +22,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::Ime::{
-    ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM,
+    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow,
+    ImmSetCompositionWindow, CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM,
+    GCS_COMPSTR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_ADD, VK_CONTROL, VK_ESCAPE, VK_OEM_MINUS,
@@ -36,12 +38,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST,
     HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, MINMAXINFO, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CXSCREEN,
-    SM_CXSIZEFRAME, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOMOVE, SWP_NOSIZE, SW_MINIMIZE, SW_SHOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CHAR, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN,
-    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
+    SM_CXSIZEFRAME, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_MINIMIZE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CHAR,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
 };
 
 use crate::canvas::{MosaicEffect, ShapeKind, StrokeMode, ToolKind};
@@ -767,6 +770,70 @@ fn cursor_for_handle(handle: CropHandle, strip_orient: Option<StripOrientation>)
     }
 }
 
+/// C9：把组合窗口与候选词窗口一起放到当前输入位置（文本行尾 + 当前预上屏拼音之后），随输入实时移动。
+fn update_ime_position(hwnd: HWND, st: &EditorWinState) {
+    let Some(edit) = &st.doc.canvas.editing_text else {
+        return;
+    };
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_invalid() {
+            return;
+        }
+        let mut preedit = String::new();
+        let byte_len = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
+        if byte_len > 0 {
+            let units = (byte_len as usize).div_ceil(2).max(1);
+            let mut buf = vec![0u16; units];
+            let got = ImmGetCompositionStringW(
+                himc,
+                GCS_COMPSTR,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                (buf.len() * 2) as u32,
+            );
+            if got > 0 {
+                let n = ((got as usize) / 2).min(buf.len());
+                preedit = String::from_utf16_lossy(&buf[..n]);
+            }
+        }
+
+        let base_line = edit.text.rsplit('\n').next().unwrap_or("");
+        let line_with_preedit = format!("{base_line}{preedit}");
+        let (tw, th) = crate::text::measure_multiline_text(
+            &line_with_preedit,
+            100_000.0,
+            edit.font_size as f32,
+            edit.bold,
+        );
+        let line_h = (th as f32).max(edit.font_size as f32);
+        let (cx, cy) = st.doc.viewport.image_to_client(
+            edit.pos.x as f32 + tw as f32,
+            edit.pos.y as f32 + line_h,
+            st.layout.canvas_rect,
+            st.doc.width(),
+            st.doc.height(),
+        );
+        let pos = POINT {
+            x: cx.round() as i32,
+            y: cy.round() as i32,
+        };
+        let cf = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: pos,
+            ..Default::default()
+        };
+        let _ = ImmSetCompositionWindow(himc, &cf);
+        let cand = CANDIDATEFORM {
+            dwIndex: 0,
+            dwStyle: CFS_CANDIDATEPOS,
+            ptCurrentPos: pos,
+            ..Default::default()
+        };
+        let _ = ImmSetCandidateWindow(himc, &cand);
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+}
+
 unsafe extern "system" fn editor_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -865,6 +932,8 @@ unsafe extern "system" fn editor_wnd_proc(
                     let (iw, ih) = (st.doc.width(), st.doc.height());
                     st.doc.viewport.clamp_pan(canvas_rc, iw, ih);
                     st.relayout();
+                    // C10：Win10 圆角窗口区域必须随每次尺寸变化同步重设，否则拉大后超出初始区域不可见。
+                    apply_rounded_window_region(hwnd, cw, ch, (10.0 * st.scale).round() as i32);
                     st.request_full_repaint(hwnd);
                 }
             }
@@ -1338,30 +1407,55 @@ unsafe extern "system" fn editor_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_DPICHANGED => {
+            if lparam.0 != 0 {
+                let sug = &*(lparam.0 as *const RECT);
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        sug.left,
+                        sug.top,
+                        sug.right - sug.left,
+                        sug.bottom - sug.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.scale = window_scale_factor(hwnd);
+                st.fonts = FontSet::new(st.scale);
+                let mut rc = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut rc);
+                }
+                st.width = (rc.right - rc.left).max(1);
+                st.height = (rc.bottom - rc.top).max(1);
+                st.ensure_backbuffer();
+                st.relayout();
+                let canvas_rc = st.layout.canvas_rect;
+                let (iw, ih) = (st.doc.width(), st.doc.height());
+                st.doc.viewport.clamp_pan(canvas_rc, iw, ih);
+                st.relayout();
+                apply_rounded_window_region(
+                    hwnd,
+                    st.width,
+                    st.height,
+                    (10.0 * st.scale).round() as i32,
+                );
+                st.request_full_repaint(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_IME_COMPOSITION => {
+            if let Ok(st) = cell.try_borrow() {
+                update_ime_position(hwnd, &st);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_IME_STARTCOMPOSITION => {
             if let Ok(st) = cell.try_borrow() {
-                if let Some(edit) = &st.doc.canvas.editing_text {
-                    let (cx, cy) = st.doc.viewport.image_to_client(
-                        edit.pos.x as f32,
-                        edit.pos.y as f32 + edit.font_size as f32,
-                        st.layout.canvas_rect,
-                        st.doc.width(),
-                        st.doc.height(),
-                    );
-                    let himc = ImmGetContext(hwnd);
-                    if !himc.is_invalid() {
-                        let cf = COMPOSITIONFORM {
-                            dwStyle: CFS_POINT,
-                            ptCurrentPos: POINT {
-                                x: cx.round() as i32,
-                                y: cy.round() as i32,
-                            },
-                            ..Default::default()
-                        };
-                        let _ = ImmSetCompositionWindow(himc, &cf);
-                        let _ = ImmReleaseContext(hwnd, himc);
-                    }
-                }
+                update_ime_position(hwnd, &st);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }

@@ -21,13 +21,12 @@ pub(crate) fn compute_region_pill_local_rect(
     scale: f32,
     label: &str,
 ) -> Option<PhysicalRect> {
-    let lx = sel.x - mb.x;
-    let ly = sel.y - mb.y;
-    let lw = sel.width as i32;
-    let lh = sel.height as i32;
-    if lx + lw <= 0 || lx >= mb.width as i32 || ly + lh <= 0 || ly >= mb.height as i32 {
+    // 尺寸胶囊只在包含选区左上角锚点的显示器上绘制一次，避免跨屏时在被 clamp 到的其他屏左边缘重复出现。
+    if !mb.contains(PhysicalPoint::new(sel.x, sel.y)) {
         return None;
     }
+    let lx = sel.x - mb.x;
+    let ly = sel.y - mb.y;
     let pill_w = measure_text_width(label, TextStyle::UiSemibold, scale).ceil() as i32
         + (20.0 * scale).round() as i32;
     let pill_h = (26.0 * scale).round() as i32;
@@ -686,91 +685,113 @@ pub(super) fn draw_pixel_ruler(
         a: 175,
         ..crate::theme::ACCENT_ON_DARK
     };
+    let tick_len = |off: i64| -> i32 {
+        if off.rem_euclid(100) == 0 {
+            (10.0 * scale).round() as i32
+        } else if off.rem_euclid(50) == 0 {
+            (7.0 * scale).round() as i32
+        } else {
+            (4.0 * scale).round() as i32
+        }
+    };
+    let label_w =
+        |text: &str| measure_text_width(text, TextStyle::MonoRegular, scale).ceil() as i32 + 4;
+    let label_h = (12.0 * scale).round() as i32;
 
-    if let Some(sel) = session.selection.and_then(|s| s.intersect(&mb)) {
-        let sx = sel.x - mb.x;
-        let sy = sel.y - mb.y;
-        let sw = sel.width as i32;
-        let sh = sel.height as i32;
-
-        // 顶部水平像素标尺条
+    if let Some((full_sel, vis)) = session
+        .selection
+        .and_then(|s| s.intersect(&mb).map(|v| (s, v)))
+    {
+        let sx = vis.x - mb.x;
+        let sy = vis.y - mb.y;
+        let sw = vis.width as i32;
+        let sh = vis.height as i32;
         let top_y = if sy >= strip + 4 {
             sy - strip - 2
         } else {
             sy + 2
         };
+
+        // 水平刻度以完整选区左上角为 0 点连续编号，跨屏后接着上一块屏的偏移继续计数。
+        let off0_x = vis.x - full_sel.x;
         surface.fill_rect(sx, top_y, sw, strip, bg);
-        let mut x = 0;
-        while x <= sw {
-            let major = x % 100 == 0;
-            let mid = x % 50 == 0;
-            let len = if major {
-                (10.0 * scale).round() as i32
-            } else if mid {
-                (7.0 * scale).round() as i32
-            } else {
-                (4.0 * scale).round() as i32
-            };
+        let mut off = ((off0_x as i64 + 9) / 10) * 10;
+        while off < off0_x as i64 + sw as i64 {
+            let tx = sx + (off - off0_x as i64) as i32;
+            let len = tick_len(off);
             surface.fill_rect(
-                sx + x,
+                tx,
                 top_y + strip - len,
                 1,
                 len,
-                if major { tick_major } else { tick_minor },
+                if off.rem_euclid(100) == 0 {
+                    tick_major
+                } else {
+                    tick_minor
+                },
             );
-            if major && x + 28 < sw {
-                texts.push(TextRun {
-                    x: sx + x + 3,
-                    y: top_y + 1,
-                    width: (36.0 * scale).round() as i32,
-                    height: (12.0 * scale).round() as i32,
-                    text: x.to_string(),
-                    style: TextStyle::MonoRegular,
-                    align: TextAlign::Left,
-                    color: TEXT_PRIMARY,
-                });
+            if off.rem_euclid(100) == 0 {
+                let text = off.to_string();
+                let lw = label_w(&text);
+                let lx = tx + 3;
+                // 标签连同余量完整落在当前选区水平条内才绘制，避免超出增量脏区留下残影。
+                if lx >= sx && lx + lw <= sx + sw {
+                    texts.push(TextRun {
+                        x: lx,
+                        y: top_y + 1,
+                        width: lw,
+                        height: label_h,
+                        text,
+                        style: TextStyle::MonoRegular,
+                        align: TextAlign::Left,
+                        color: TEXT_PRIMARY,
+                    });
+                }
             }
-            x += 10;
+            off += 10;
         }
 
-        // 左侧垂直像素标尺条
+        // 左侧垂直像素标尺条（与水平标尺使用同一完整选区纵坐标偏移）
         let left_x = if sx >= strip + 4 {
             sx - strip - 2
         } else {
             sx + 2
         };
+        let off0_y = vis.y - full_sel.y;
         surface.fill_rect(left_x, sy, strip, sh, bg);
-        let mut y = 0;
-        while y <= sh {
-            let major = y % 100 == 0;
-            let mid = y % 50 == 0;
-            let len = if major {
-                (10.0 * scale).round() as i32
-            } else if mid {
-                (7.0 * scale).round() as i32
-            } else {
-                (4.0 * scale).round() as i32
-            };
+        let mut off = ((off0_y as i64 + 9) / 10) * 10;
+        while off < off0_y as i64 + sh as i64 {
+            let ty = sy + (off - off0_y as i64) as i32;
+            let len = tick_len(off);
             surface.fill_rect(
                 left_x + strip - len,
-                sy + y,
+                ty,
                 len,
                 1,
-                if major { tick_major } else { tick_minor },
+                if off.rem_euclid(100) == 0 {
+                    tick_major
+                } else {
+                    tick_minor
+                },
             );
-            if major && y > 0 && y + 14 < sh {
-                texts.push(TextRun {
-                    x: left_x + 1,
-                    y: sy + y + 2,
-                    width: strip - 2,
-                    height: (12.0 * scale).round() as i32,
-                    text: y.to_string(),
-                    style: TextStyle::MonoRegular,
-                    align: TextAlign::Left,
-                    color: TEXT_PRIMARY,
-                });
+            if off.rem_euclid(100) == 0 && off != 0 {
+                let text = off.to_string();
+                let lw = label_w(&text);
+                // 竖条宽度有限，数字能完整放进竖条宽度内才显示文字，刻度线照常绘制。
+                if lw <= strip - 2 && ty + 2 + label_h <= sy + sh {
+                    texts.push(TextRun {
+                        x: left_x + 1,
+                        y: ty + 2,
+                        width: lw,
+                        height: label_h,
+                        text,
+                        style: TextStyle::MonoRegular,
+                        align: TextAlign::Left,
+                        color: TEXT_PRIMARY,
+                    });
+                }
             }
-            y += 10;
+            off += 10;
         }
     } else if mb.contains(session.cursor) {
         let cx = session.cursor.x - mb.x;
@@ -780,60 +801,60 @@ pub(super) fn draw_pixel_ruler(
         surface.fill_rect(0, cy, mw, 1, guide_line);
         surface.fill_rect(cx, 0, 1, mh, guide_line);
 
-        // 屏幕顶部与左侧全局像素标尺
+        // 屏幕顶部与左侧全局像素标尺：按桌面全局物理坐标对齐与编号，跨屏连续不重置。
         surface.fill_rect(0, 0, mw, strip, bg);
         surface.fill_rect(0, strip, strip, (mh - strip).max(0), bg);
-        let mut x = 0;
-        while x < mw {
-            let major = x % 100 == 0;
-            let mid = x % 50 == 0;
-            let len = if major {
-                (10.0 * scale).round() as i32
-            } else if mid {
-                (7.0 * scale).round() as i32
-            } else {
-                (4.0 * scale).round() as i32
-            };
+        let gx0 = mb.x as i64;
+        let mut g = (gx0 + 9) / 10 * 10;
+        while g < gx0 + mw as i64 {
+            let x = (g - gx0) as i32;
+            let len = tick_len(g);
             surface.fill_rect(
                 x,
                 strip - len,
                 1,
                 len,
-                if major { tick_major } else { tick_minor },
+                if g.rem_euclid(100) == 0 {
+                    tick_major
+                } else {
+                    tick_minor
+                },
             );
-            if major && x > 0 && x + 36 < mw {
-                texts.push(TextRun {
-                    x: x + 3,
-                    y: 1,
-                    width: (36.0 * scale).round() as i32,
-                    height: (12.0 * scale).round() as i32,
-                    text: x.to_string(),
-                    style: TextStyle::MonoRegular,
-                    align: TextAlign::Left,
-                    color: TEXT_PRIMARY,
-                });
+            if g.rem_euclid(100) == 0 {
+                let text = g.to_string();
+                let lw = label_w(&text);
+                if x + 3 + lw <= mw {
+                    texts.push(TextRun {
+                        x: x + 3,
+                        y: 1,
+                        width: lw,
+                        height: label_h,
+                        text,
+                        style: TextStyle::MonoRegular,
+                        align: TextAlign::Left,
+                        color: TEXT_PRIMARY,
+                    });
+                }
             }
-            x += 10;
+            g += 10;
         }
-        let mut y = 0;
-        while y < mh {
-            let major = y % 100 == 0;
-            let mid = y % 50 == 0;
-            let len = if major {
-                (10.0 * scale).round() as i32
-            } else if mid {
-                (7.0 * scale).round() as i32
-            } else {
-                (4.0 * scale).round() as i32
-            };
+        let gy0 = mb.y as i64;
+        let mut gy = (gy0 + 9) / 10 * 10;
+        while gy < gy0 + mh as i64 {
+            let y = (gy - gy0) as i32;
+            let len = tick_len(gy);
             surface.fill_rect(
                 strip - len,
                 y,
                 len,
                 1,
-                if major { tick_major } else { tick_minor },
+                if gy.rem_euclid(100) == 0 {
+                    tick_major
+                } else {
+                    tick_minor
+                },
             );
-            y += 10;
+            gy += 10;
         }
         // 高亮当前光标在标尺上的投影刻度
         surface.fill_rect(cx - 1, 0, 3, strip, ACCENT);

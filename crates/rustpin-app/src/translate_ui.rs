@@ -21,17 +21,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
     GetWindowLongPtrW, MoveWindow, PostMessageW, RegisterClassW, SendMessageW, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_READONLY, GWLP_USERDATA, HTCLIENT, MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
-    WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
-    WM_SIZE, WM_USER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
-    WS_VISIBLE, WS_VSCROLL,
+    SetWindowPos, SetWindowTextW, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, ES_AUTOVSCROLL,
+    ES_MULTILINE, ES_READONLY, GWLP_USERDATA, HTCLIENT, MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CTLCOLORSTATIC, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_USER, WNDCLASSW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::floating_ui::{
     apply_cursor, apply_window_app_icon, blit_surface_with_texts, draw_modern_button,
-    draw_panel_card, mouse_point, track_mouse_leave, window_scale_factor, ButtonStyle,
+    draw_panel_card, mouse_point, safe_clamp, track_mouse_leave, window_scale_factor, ButtonStyle,
     ButtonVariant, CursorKind, WM_MOUSELEAVE,
 };
 use crate::render::Surface;
@@ -82,6 +82,27 @@ struct OcrPayload {
 struct TransPayload {
     full_translated: String,
     line_translations: Vec<String>,
+}
+
+fn create_edit_font(scale: f32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -(14.5 * scale).round() as i32,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            w!("Microsoft YaHei UI"),
+        )
+    }
 }
 
 struct TranslateWinState {
@@ -311,8 +332,16 @@ pub fn spawn_translate_window(
     let min_w = (820.0 * scale).round() as i32;
     let min_h = (480.0 * scale).round() as i32;
 
-    let want_w = (frame.width() as i32 + compare_w + pad * 2 + 24).clamp(min_w, max_w);
-    let want_h = (frame.height() as i32 + pad * 2 + footer_h + 44).clamp(min_h, max_h);
+    let want_w = safe_clamp(
+        frame.width() as i32 + compare_w + pad * 2 + 24,
+        min_w,
+        max_w,
+    );
+    let want_h = safe_clamp(
+        frame.height() as i32 + pad * 2 + footer_h + 44,
+        min_h,
+        max_h,
+    );
     let x = ((sx - want_w) / 2).max(16);
     let y = ((sy - want_h) / 2).max(16);
 
@@ -342,24 +371,7 @@ pub fn spawn_translate_window(
     let cw = (rc.right - rc.left).max(1);
     let ch = (rc.bottom - rc.top).max(1);
 
-    let edit_font = unsafe {
-        CreateFontW(
-            -(14.5 * scale).round() as i32,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            w!("Microsoft YaHei UI"),
-        )
-    };
+    let edit_font = create_edit_font(scale);
     let edit_style = WS_CHILD
         | WS_VISIBLE
         | WS_VSCROLL
@@ -967,6 +979,47 @@ unsafe extern "system" fn translate_wnd_proc(
             SetBkColor(hdc, COLORREF(0x00FF_FFFF));
             SetTextColor(hdc, COLORREF(0x0029_231F));
             LRESULT(GetStockObject(WHITE_BRUSH).0 as isize)
+        }
+        WM_DPICHANGED => {
+            if lparam.0 != 0 {
+                let sug = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    sug.left,
+                    sug.top,
+                    sug.right - sug.left,
+                    sug.bottom - sug.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                st.scale = window_scale_factor(hwnd);
+                st.fonts = FontSet::new(st.scale);
+                let new_font = create_edit_font(st.scale);
+                SendMessageW(
+                    st.source_edit,
+                    WM_SETFONT,
+                    WPARAM(new_font.0 as usize),
+                    LPARAM(1),
+                );
+                SendMessageW(
+                    st.trans_edit,
+                    WM_SETFONT,
+                    WPARAM(new_font.0 as usize),
+                    LPARAM(1),
+                );
+                let _ = DeleteObject(st.edit_font);
+                st.edit_font = new_font;
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                st.width = (rc.right - rc.left).max(1);
+                st.height = (rc.bottom - rc.top).max(1);
+                st.sync_compare_edits();
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
         }
         WM_GETMINMAXINFO => {
             if !ptr.is_null() {

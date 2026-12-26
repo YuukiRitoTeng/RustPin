@@ -18,7 +18,9 @@ use windows::Win32::Foundation::{
     COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, RestoreDC, SaveDC, SetViewportOrgEx, HDC, PAINTSTRUCT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    EndPaint, InvalidateRect, RestoreDC, SaveDC, SelectObject, SetViewportOrgEx, HDC, PAINTSTRUCT,
+    SRCCOPY,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -29,16 +31,18 @@ use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, RegisterClassW,
-    SetForegroundWindow, ShowWindow, SystemParametersInfoW, CS_HREDRAW, CS_VREDRAW, SM_CXSCREEN,
-    SM_CYSCREEN, SPI_GETWORKAREA, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR,
-    WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
+    RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::floating_ui::{
-    apply_cursor, apply_window_app_icon, blit_surface_with_texts, mouse_point, track_mouse_leave,
-    window_scale_factor, CursorKind, WM_MOUSELEAVE,
+    apply_cursor, apply_window_app_icon, blit_surface_with_texts, mouse_point, scale_for_point,
+    track_mouse_leave, window_scale_factor, CursorKind, WM_MOUSELEAVE,
 };
 use crate::render::Surface;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
@@ -194,7 +198,10 @@ pub fn show(result: RecordResult) {
     });
 
     let work = primary_work_area();
-    let scale = window_scale_factor(HWND::default());
+    let scale = scale_for_point(PhysicalPoint::new(
+        (work.left + work.right) / 2,
+        (work.top + work.bottom) / 2,
+    ));
     let width = scaled(CARD_W, scale).min((work.right - work.left) - scaled(40.0, scale));
     let height = scaled(CARD_H, scale).min((work.bottom - work.top) - scaled(80.0, scale));
     let x = work.left + ((work.right - work.left) - width) / 2;
@@ -234,17 +241,23 @@ pub fn show(result: RecordResult) {
         meta.push_str(&format!(" · 丢 {} 帧", result.dropped));
     }
 
+    let mut client_rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client_rc);
+    }
+    let client_w = (client_rc.right - client_rc.left).max(1);
+    let client_h = (client_rc.bottom - client_rc.top).max(1);
     let state = CardState {
         hwnd,
-        width,
-        height,
+        width: client_w,
+        height: client_h,
         scale,
         path: result.path,
         name,
         meta,
         thumbnail: result.thumbnail,
         fonts: FontSet::new(scale),
-        bar_bgra: vec![0u8; width as usize * scaled(BAR_H, scale) as usize * 4],
+        bar_bgra: vec![0u8; client_w as usize * scaled(BAR_H, scale) as usize * 4],
         hovered: None,
         tracking: false,
         copied: false,
@@ -565,6 +578,12 @@ fn render_bar(st: &mut CardState, hdc: HDC) {
     }
 }
 
+/// 结果卡最小轨道尺寸：保证缩到最窄时底部「播放 / 打开目录 / 复制」按钮仍有间距、不重叠。
+fn min_track_size(scale: f32) -> (i32, i32) {
+    let s = scale.clamp(1.0, 3.0);
+    ((380.0 * s).round() as i32, (240.0 * s).round() as i32)
+}
+
 unsafe extern "system" fn card_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -578,14 +597,75 @@ unsafe extern "system" fn card_wnd_proc(
             ACTIVE_CARD.with(|slot| {
                 let mut slot = slot.borrow_mut();
                 if let Some(st) = slot.as_mut() {
-                    blit_stage(st, hdc);
-                    render_bar(st, hdc);
+                    let (w, h) = (st.width.max(1), st.height.max(1));
+                    unsafe {
+                        // 离屏缓冲一次 BitBlt 上屏，避免分块直绘在缩放/悬停重绘时闪黑。
+                        let mem_dc = CreateCompatibleDC(hdc);
+                        if mem_dc.is_invalid() {
+                            blit_stage(st, hdc);
+                            render_bar(st, hdc);
+                        } else {
+                            let bmp = CreateCompatibleBitmap(hdc, w, h);
+                            if bmp.is_invalid() {
+                                blit_stage(st, hdc);
+                                render_bar(st, hdc);
+                                let _ = DeleteDC(mem_dc);
+                            } else {
+                                let old = SelectObject(mem_dc, bmp);
+                                blit_stage(st, mem_dc);
+                                render_bar(st, mem_dc);
+                                let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                                SelectObject(mem_dc, old);
+                                let _ = DeleteObject(bmp);
+                                let _ = DeleteDC(mem_dc);
+                            }
+                        }
+                    }
                 }
             });
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_GETMINMAXINFO => {
+            let scale = ACTIVE_CARD
+                .with(|slot| slot.borrow().as_ref().map(|st| st.scale))
+                .unwrap_or(1.0);
+            let (mw, mh) = min_track_size(scale);
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            mmi.ptMinTrackSize.x = mw;
+            mmi.ptMinTrackSize.y = mh;
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            if lparam.0 != 0 {
+                let sug = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    sug.left,
+                    sug.top,
+                    sug.right - sug.left,
+                    sug.bottom - sug.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            ACTIVE_CARD.with(|slot| {
+                if let Some(st) = slot.borrow_mut().as_mut() {
+                    st.scale = window_scale_factor(hwnd);
+                    st.fonts = FontSet::new(st.scale);
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    st.width = (rc.right - rc.left).max(1);
+                    st.height = (rc.bottom - rc.top).max(1);
+                }
+            });
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_SIZE => {
             let w = (lparam.0 & 0xFFFF) as i32;
             let h = ((lparam.0) >> 16) as i32;
@@ -715,5 +795,24 @@ unsafe extern "system" fn card_wnd_proc(
         }
         WM_DESTROY => LRESULT(0),
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::min_track_size;
+
+    #[test]
+    fn min_track_size_scales_and_keeps_buttons_apart() {
+        let (w1, h1) = min_track_size(1.0);
+        assert!(w1 >= 380 && h1 >= 240);
+        // 最小轨道尺寸下，底部按钮区所需的最小客户宽度（约 336*scale）始终留有余量
+        for scale in [1.0_f32, 1.25, 1.5, 2.0, 3.0] {
+            let (w, h) = min_track_size(scale);
+            assert!(w as f32 >= 370.0 * scale);
+            assert!(h as f32 >= 230.0 * scale);
+        }
+        let (w2, _) = min_track_size(2.0);
+        assert!(w2 > w1);
     }
 }
