@@ -555,7 +555,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -
     hint_line(ctx, ry + rh, "自动保存或另存时使用的文件名规则");
     ry += hs[2];
     let lbl_w = (128.0 * s).round() as i32;
-    let gap = (8.0 * s).round() as i32;
+    let prefix_gap = (8.0 * s).round() as i32;
     ctx.texts.push(TextRun {
         x: ix,
         y: ry,
@@ -592,9 +592,10 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -
         format!("{}_2026-12-12_01-32-00.png", cfg.file_prefix)
     };
     ctx.texts.push(TextRun {
-        x: prefix_rect.right() + gap,
+        x: prefix_rect.right() + prefix_gap,
         y: ry,
-        width: (ctx.content_x + ctx.content_w - pt.card_pad_x - prefix_rect.right() - gap).max(80),
+        width: (ctx.content_x + ctx.content_w - pt.card_pad_x - prefix_rect.right() - prefix_gap)
+            .max(80),
         height: pt.row_h,
         text: format!("示例：{sample_name}"),
         style: TextStyle::UiCaption,
