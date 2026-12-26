@@ -713,7 +713,14 @@ mod tests {
                 );
             }
             let full11_ms = t_full.elapsed().as_secs_f64() * 1000.0 / 20.0;
-            println!("FULL_1TO1 StretchBlt COLORONCOLOR 3840x2160: {full11_ms:.3} ms");
+            let tb = Instant::now();
+            for _ in 0..20 {
+                windows::Win32::Graphics::Gdi::BitBlt(
+                    canvas.dc, 10, 10, 3840, 2160, fdc, 0, 0, SRCCOPY,
+                );
+            }
+            let bitblt_ms = tb.elapsed().as_secs_f64() * 1000.0 / 20.0;
+            println!("FULL_1TO1 StretchBlt COLORONCOLOR 3840x2160: {full11_ms:.3} ms, BitBlt {bitblt_ms:.3} ms");
             SelectObject(fdc, fprev);
             let _ = DeleteObject(fbmp);
             let _ = DeleteDC(fdc);
