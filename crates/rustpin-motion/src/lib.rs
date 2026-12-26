@@ -22,6 +22,27 @@ pub const GENTLE: Spring = Spring {
     zeta: 1.0,
 };
 
+pub const FOLLOW: Spring = Spring {
+    omega: 24.0,
+    zeta: 0.72,
+};
+pub const JELLY: Spring = Spring {
+    omega: 26.0,
+    zeta: 0.42,
+};
+pub const DROP: Spring = Spring {
+    omega: 18.0,
+    zeta: 0.55,
+};
+pub const PRESS: Spring = Spring {
+    omega: 30.0,
+    zeta: 0.35,
+};
+pub const LAND: Spring = Spring {
+    omega: 16.0,
+    zeta: 0.68,
+};
+
 impl Spring {
     pub const POP: Spring = POP;
     pub const SNAPPY: Spring = SNAPPY;
