@@ -175,18 +175,13 @@ fn parse_dib_bytes(bytes: &[u8]) -> Option<CapturedFrame> {
     }
     let pixels = &bytes[pixel_offset..];
     let mut bgra = vec![0u8; width * height * 4];
-    // 32 位 DIB 的 alpha 字节在 BI_RGB 下常被留作 0 填充：全为 0 时按不透明处理；
-    // 只要存在非零 alpha（或 V5 头声明了 alpha mask），就保留原 alpha（含全透明像素 alpha=0），
-    // 避免把带透明的 PNG 强行变成不透明黑底。
-    let alpha_mask_nonzero = header.biSize as usize >= 56
-        && bytes.len() >= 56
-        && u32::from_le_bytes([bytes[52], bytes[53], bytes[54], bytes[55]]) != 0;
-    let any_nonzero_alpha = bpp == 32
+    // 32 位 DIB 的 alpha 字节常被留作 0 填充（即便 V5 头声明了 alpha mask 也可能像素 alpha 全 0）：
+    // 只有实际存在非零 alpha 时才保留原 alpha（含全透明像素 alpha=0），否则按不透明处理。
+    let keep_alpha = bpp == 32
         && (0..height).any(|y| {
             let row = &pixels[y * src_stride..y * src_stride + width * 4];
             row.as_chunks::<4>().0.iter().any(|px| px[3] != 0)
         });
-    let keep_alpha = bpp == 32 && (alpha_mask_nonzero || any_nonzero_alpha);
 
     for y in 0..height {
         let src_row = if top_down { y } else { height - 1 - y };
@@ -311,5 +306,20 @@ mod tests {
         let padding_zero = parse_dib_bytes(&dib32(&[[10, 20, 30, 0], [40, 50, 60, 0]])).unwrap();
         assert_eq!(padding_zero.bgra[3], 255);
         assert_eq!(padding_zero.bgra[7], 255);
+    }
+
+    #[test]
+    fn v5_alpha_mask_with_all_zero_pixels_alpha_treated_as_opaque() {
+        let mut v = vec![0u8; 124];
+        v[0..4].copy_from_slice(&124u32.to_le_bytes());
+        v[4..8].copy_from_slice(&2i32.to_le_bytes());
+        v[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        v[12..14].copy_from_slice(&1u16.to_le_bytes());
+        v[14..16].copy_from_slice(&32u16.to_le_bytes());
+        v[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // bV5AlphaMask 非零声明
+        v.extend_from_slice(&[10, 20, 30, 0, 40, 50, 60, 0]);
+        let parsed = parse_dib_bytes(&v).unwrap();
+        assert_eq!(parsed.bgra[3], 255);
+        assert_eq!(parsed.bgra[7], 255);
     }
 }
