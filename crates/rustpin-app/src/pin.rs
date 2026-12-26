@@ -13,7 +13,7 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Once;
 
-use rustpin_core::pin_compose::{self, PinChromeColors, PinChromeMetrics};
+use rustpin_core::pin_compose::{self, aspect_min_display_size, PinChromeColors, PinChromeMetrics};
 #[cfg(test)]
 use rustpin_core::pin_compose::{alpha_blend_over, sample_box_bgra, should_use_box_downscale};
 use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect, Rgba};
@@ -1304,7 +1304,8 @@ unsafe fn present_layered_pin_mode(
     let mut bits = std::ptr::null_mut();
     if let Ok(bmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
         let prev = SelectObject(mem_dc, bmp);
-        let (win_w, win_h) = compose_pin_into_dib(state, img_w, img_h, allow_box, mem_dc, bits);
+        let (win_w, win_h) =
+            compose_pin_into_dib(state, img_w, img_h, allow_box, mem_dc, bits as *mut u8);
 
         let dst_pos = pos.unwrap_or_else(|| {
             let mut rc = RECT::default();
@@ -1689,18 +1690,20 @@ mod tests {
                 let prev = SelectObject(mem_dc, bmp);
 
                 // 预热外框与源图缓存
-                let _ = compose_pin_into_dib(&state, img_w, img_h, false, mem_dc, bits);
+                let _ = compose_pin_into_dib(&state, img_w, img_h, false, mem_dc, bits as *mut u8);
                 let iters = 12;
                 let t0 = Instant::now();
                 for _ in 0..iters {
-                    let _ = compose_pin_into_dib(&state, img_w, img_h, false, mem_dc, bits);
+                    let _ =
+                        compose_pin_into_dib(&state, img_w, img_h, false, mem_dc, bits as *mut u8);
                 }
                 let new_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
 
                 // 落定后（含 <0.5 盒式分支）
                 let t1 = Instant::now();
                 for _ in 0..iters {
-                    let _ = compose_pin_into_dib(&state, img_w, img_h, true, mem_dc, bits);
+                    let _ =
+                        compose_pin_into_dib(&state, img_w, img_h, true, mem_dc, bits as *mut u8);
                 }
                 let settle_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
 
@@ -1742,7 +1745,7 @@ mod tests {
                     + (m.img_offset_x() + img_w / 2) as usize)
                     * 4
                     + 3;
-                assert_eq!((*bits.add(alpha_idx)), 255);
+                assert_eq!((*((bits as *const u8).add(alpha_idx))), 255);
 
                 SelectObject(mem_dc, prev);
                 let _ = DeleteObject(bmp);
