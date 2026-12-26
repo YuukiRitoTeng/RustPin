@@ -187,7 +187,7 @@ where
     }
 
     let inv_unit = 1.0 / unit;
-    let surf_w = surface.width() as usize;
+    let surf_w = surface.width();
     let cr = u32::from(color.r);
     let cg = u32::from(color.g);
     let cb = u32::from(color.b);
@@ -208,7 +208,7 @@ where
             let d_px = eval(Vec2::new(ux, uy)) * unit;
             let cov = (0.5 - d_px).clamp(0.0, 1.0);
             if cov >= 1.0 {
-                let a = ca as u32;
+                let a = ca;
                 let inv = 255 - a;
                 slot[0] = ((cb * a + u32::from(slot[0]) * inv + 127) / 255) as u8;
                 slot[1] = ((cg * a + u32::from(slot[1]) * inv + 127) / 255) as u8;

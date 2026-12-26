@@ -682,7 +682,14 @@ fn draw_system_snip_toolbar(
     }
     if let Some((tip_rect, action)) = system_snip_tooltip_visual(session, mb, scale, Some(&vis)) {
         let (label, keys) = action.tooltip_parts();
-        draw_tooltip_card(surface, tip_rect, label, keys, scale, true, texts);
+        if snip.is_some() {
+            // Q 弹动画期间气泡位置逐帧移动，使用原白底避免按新矩形重算模糊。
+            let saved_glass = surface.glass.take();
+            draw_tooltip_card(surface, tip_rect, label, keys, scale, true, texts);
+            surface.glass = saved_glass;
+        } else {
+            draw_tooltip_card(surface, tip_rect, label, keys, scale, true, texts);
+        }
     }
 }
 

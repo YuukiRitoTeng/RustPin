@@ -408,14 +408,20 @@ impl<'a> Surface<'a> {
 
     /// 3 层轻量叠加投影，替代逐像素 sqrt 模糊以保持 120fps 流畅度。
     pub(crate) fn draw_soft_shadow(&mut self, r: PhysicalRect, radius: f32, offset_y: i32) {
-        for (expand, alpha) in [(6, 16u8), (3, 24u8), (1, 34u8)] {
+        // 只画外圈环带：内部随后被面板底色覆盖，整面填充属于纯浪费。
+        for (expand, alpha) in [(7, 16u8), (4, 24u8), (1, 34u8)] {
             let sr = PhysicalRect::new(
                 r.x - expand,
                 r.y + offset_y - expand / 2,
                 (r.width as i32 + expand * 2).max(0) as u32,
                 (r.height as i32 + expand * 2).max(0) as u32,
             );
-            self.fill_rounded_rect(sr, radius + expand as f32 * 0.5, Rgba::new(0, 0, 0, alpha));
+            self.stroke_rounded_rect(
+                sr,
+                radius + expand as f32 * 0.5,
+                5.0,
+                Rgba::new(0, 0, 0, alpha),
+            );
         }
     }
 
