@@ -195,7 +195,6 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
         (max_pct - 100) as f32 / 100.0,
         cfg.ui_animation,
         ControlId::Slider(SliderId::LensMax),
-        true,
     );
     ry += pt.row_h;
     let el = cfg.snip_elasticity.min(100);
@@ -206,7 +205,6 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
         el as f32 / 100.0,
         cfg.ui_animation,
         ControlId::Slider(SliderId::Elasticity),
-        true,
     );
     ry += pt.row_h;
     ctx.checkbox_row(

@@ -100,7 +100,6 @@ impl PageCtx<'_, '_> {
         frac: f32,
         enabled: bool,
         id: ControlId,
-        divider_below: bool,
     ) {
         let s = self.scale();
         let ix = self.inner_x();
@@ -165,9 +164,7 @@ impl PageCtx<'_, '_> {
             row_h as u32,
         );
         self.hits.push(HitItem { id, rect: hit_rect });
-        if divider_below {
-            self.draw_row_divider(row_y, row_h);
-        }
+        self.draw_row_divider(row_y, row_h);
     }
 
     pub fn draw_row_divider(&mut self, row_y: i32, row_h: i32) {
