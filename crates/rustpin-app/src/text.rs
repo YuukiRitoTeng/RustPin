@@ -816,7 +816,9 @@ pub fn draw_multiline_text(
         if eng.dc_rt.BindDC(hdc, &subrect).is_err() {
             return;
         }
-        eng.apply_ui_text_mode();
+        // 卡片文本烘焙到 32 位位图：使用灰度抗锯齿，避免 ClearType 子像素彩边被烘进图片。
+        eng.dc_rt
+            .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         eng.dc_rt.BeginDraw();
         eng.brush.SetColor(&rgba_to_d2d(color));
         let layout_rect = D2D_RECT_F {
@@ -834,6 +836,8 @@ pub fn draw_multiline_text(
             DWRITE_MEASURING_MODE_NATURAL,
         );
         let _ = eng.dc_rt.EndDraw(None, None);
+        // 共享 DWrite 引擎恢复屏幕 UI 使用的 ClearType 模式。
+        eng.apply_ui_text_mode();
     });
 }
 

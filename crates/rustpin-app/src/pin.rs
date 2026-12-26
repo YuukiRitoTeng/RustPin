@@ -44,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::floating_ui::{track_mouse_leave, WM_MOUSELEAVE};
+use crate::floating_ui::{scale_for_point, track_mouse_leave, WM_MOUSELEAVE};
 use crate::text::{draw_multiline_text, measure_multiline_text};
 use crate::theme::{ACCENT, ACCENT_ON_DARK, FLOATING_BG, TEXT_HINT, TEXT_SECONDARY, TOOLBAR_ICON};
 
@@ -258,19 +258,15 @@ struct PinState {
 
 impl PinState {
     fn display_image_size(&self) -> (i32, i32) {
+        let fw = self.frame.width() as f32;
+        let fh = self.frame.height() as f32;
         if self.collapsed {
-            let fw = self.frame.width() as f32;
-            let fh = self.frame.height() as f32;
             let ratio = (THUMBNAIL_MAX_PX as f32 / fw.max(fh)).min(1.0);
-            (
-                ((fw * ratio).round() as i32).max(24),
-                ((fh * ratio).round() as i32).max(24),
-            )
+            aspect_min_display_size(fw * ratio, fh * ratio, 24.0, THUMBNAIL_MAX_PX as f32)
         } else {
-            (
-                ((self.frame.width() as f32 * self.scale).round() as i32).max(24),
-                ((self.frame.height() as f32 * self.scale).round() as i32).max(24),
-            )
+            let w0 = fw * self.scale;
+            let h0 = fh * self.scale;
+            aspect_min_display_size(w0, h0, 24.0, (w0.max(h0) * 4.0).max(1920.0))
         }
     }
 
@@ -361,21 +357,21 @@ pub fn pin_from_clipboard() -> Result<bool, windows::core::Error> {
         }
     };
 
-    let mut frame = match content {
-        ClipboardContent::Image(f) => f,
-        ClipboardContent::Text(text) => {
-            if let Some(color) = parse_hex_color(text.trim()) {
-                render_color_card(color)
-            } else {
-                render_text_card(text.trim())
-            }
-        }
-    };
-
     let mut pt = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
+    let card_scale = scale_for_point(PhysicalPoint::new(pt.x, pt.y));
+    let mut frame = match content {
+        ClipboardContent::Image(f) => f,
+        ClipboardContent::Text(text) => {
+            if let Some(color) = parse_hex_color(text.trim()) {
+                render_color_card(color, card_scale)
+            } else {
+                render_text_card(text.trim(), card_scale)
+            }
+        }
+    };
     frame.bounds.x = pt.x - (frame.width() as i32) / 2;
     frame.bounds.y = pt.y - (frame.height() as i32) / 2;
     spawn_pin_window(frame)?;
@@ -1263,25 +1259,24 @@ fn compose_pin_card_premul(
         let row_dst = py as usize * w_usize;
         if is_identity {
             let src_row = &frame.bgra[iy as usize * src_w * 4..(iy as usize + 1) * src_w * 4];
-            let dst_start = (row_dst + img_x as usize) * 4;
-            let dst_row = &mut buf[dst_start..dst_start + src_w * 4];
-            for (s, d) in src_row
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-            {
-                *d = [s[0], s[1], s[2], 255];
+            for (ix, s) in src_row.as_chunks::<4>().0.iter().enumerate() {
+                let idx = (row_dst + img_x as usize + ix) * 4;
+                alpha_blend_over(&mut buf[idx..idx + 4], [s[0], s[1], s[2], s[3]]);
+            }
+        } else if should_use_box_downscale(src_w, src_h, img_w, img_h) {
+            // 缩小到原尺寸 0.5 倍以下时先用盒式区域平均抑制摩尔纹与文字断笔，再做 alpha 混合。
+            for ix in 0..img_w {
+                let (sb, sg, sr, sa) =
+                    sample_box_bgra(&frame.bgra, src_w, src_h, ix, iy, scale_x, scale_y);
+                let idx = (row_dst + (img_x + ix) as usize) * 4;
+                alpha_blend_over(&mut buf[idx..idx + 4], [sb, sg, sr, sa]);
             }
         } else {
             for ix in 0..img_w {
-                let (sb, sg, sr) =
+                let (sb, sg, sr, sa) =
                     sample_bilinear_bgra(&frame.bgra, src_w, src_h, ix, iy, scale_x, scale_y);
                 let idx = (row_dst + (img_x + ix) as usize) * 4;
-                buf[idx] = sb;
-                buf[idx + 1] = sg;
-                buf[idx + 2] = sr;
-                buf[idx + 3] = 255;
+                alpha_blend_over(&mut buf[idx..idx + 4], [sb, sg, sr, sa]);
             }
         }
     }
@@ -1307,7 +1302,7 @@ fn sample_bilinear_bgra(
     dy: i32,
     scale_x: f32,
     scale_y: f32,
-) -> (u8, u8, u8) {
+) -> (u8, u8, u8, u8) {
     let fx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (src_w - 1) as f32);
     let fy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (src_h - 1) as f32);
     let x0 = fx.floor() as usize;
@@ -1338,10 +1333,92 @@ fn sample_bilinear_bgra(
         + src[i10 + 2] as f32 * w10
         + src[i01 + 2] as f32 * w01
         + src[i11 + 2] as f32 * w11;
+    let a = src[i00 + 3] as f32 * w00
+        + src[i10 + 3] as f32 * w10
+        + src[i01 + 3] as f32 * w01
+        + src[i11 + 3] as f32 * w11;
     (
         b.round().clamp(0.0, 255.0) as u8,
         g.round().clamp(0.0, 255.0) as u8,
         r.round().clamp(0.0, 255.0) as u8,
+        a.round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn should_use_box_downscale(src_w: usize, src_h: usize, dst_w: i32, dst_h: i32) -> bool {
+    (dst_w.max(1) as usize).saturating_mul(2) < src_w
+        || (dst_h.max(1) as usize).saturating_mul(2) < src_h
+}
+
+/// 盒式区域平均滤波：对目标像素对应的源像素区域按预乘 alpha 求均值，避免透明边缘混入黑边。
+fn sample_box_bgra(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dx: i32,
+    dy: i32,
+    scale_x: f32,
+    scale_y: f32,
+) -> (u8, u8, u8, u8) {
+    let max_x = src_w.saturating_sub(1) as i32;
+    let max_y = src_h.saturating_sub(1) as i32;
+    let x0 = ((dx as f32 * scale_x).floor() as i32).clamp(0, max_x);
+    let x1 = (((dx + 1) as f32 * scale_x).ceil() as i32).clamp(x0 + 1, src_w as i32);
+    let y0 = ((dy as f32 * scale_y).floor() as i32).clamp(0, max_y);
+    let y1 = (((dy + 1) as f32 * scale_y).ceil() as i32).clamp(y0 + 1, src_h as i32);
+    let mut sb = 0u64;
+    let mut sg = 0u64;
+    let mut sr = 0u64;
+    let mut sa = 0u64;
+    let mut count = 0u64;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let i = (py as usize * src_w + px as usize) * 4;
+            let a = src[i + 3] as u64;
+            sb += src[i] as u64 * a;
+            sg += src[i + 1] as u64 * a;
+            sr += src[i + 2] as u64 * a;
+            sa += a;
+            count += 1;
+        }
+    }
+    let avg_a = sa / count.max(1);
+    let b = sb.checked_div(sa).map(|v| v as u8).unwrap_or(0);
+    let g = sg.checked_div(sa).map(|v| v as u8).unwrap_or(0);
+    let r = sr.checked_div(sa).map(|v| v as u8).unwrap_or(0);
+    (b, g, r, avg_a.min(255) as u8)
+}
+
+fn alpha_blend_over(dst: &mut [u8], src: [u8; 4]) {
+    let sa = src[3] as u32;
+    if sa == 255 {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        dst[3] = 255;
+        return;
+    }
+    if sa == 0 {
+        return;
+    }
+    let inv = 255 - sa;
+    dst[0] = ((src[0] as u32 * sa + dst[0] as u32 * inv) / 255) as u8;
+    dst[1] = ((src[1] as u32 * sa + dst[1] as u32 * inv) / 255) as u8;
+    dst[2] = ((src[2] as u32 * sa + dst[2] as u32 * inv) / 255) as u8;
+    dst[3] = 255;
+}
+
+/// 在保持宽高比不变的前提下满足最小短边尺寸（若超长边触及 max_long 则整体等比收敛，绝不拉伸）。
+fn aspect_min_display_size(w0: f32, h0: f32, min_short: f32, max_long: f32) -> (i32, i32) {
+    let w = w0.max(1.0);
+    let h = h0.max(1.0);
+    let mut factor = (min_short / w.min(h)).max(1.0);
+    if w.max(h) * factor > max_long.max(1.0) {
+        factor = factor.min(max_long.max(1.0) / w.max(h));
+    }
+    (
+        (w * factor).round().max(1.0) as i32,
+        (h * factor).round().max(1.0) as i32,
     )
 }
 
@@ -1364,26 +1441,34 @@ fn parse_hex_color(s: &str) -> Option<Rgba> {
     }
 }
 
-fn render_color_card(color: Rgba) -> CapturedFrame {
+fn render_color_card(color: Rgba, scale: f32) -> CapturedFrame {
+    let s = scale.clamp(1.0, 3.0);
     let label = format!("{}\n{}", color.to_hex(), color.to_rgb_string());
-    let w = 240i32;
-    let h = 112i32;
-    render_card_bitmap(w, h, Some(color), &label)
+    let w = (240.0 * s).round() as i32;
+    let h = (112.0 * s).round() as i32;
+    render_card_bitmap(w, h, Some(color), &label, s)
 }
 
-fn render_text_card(text: &str) -> CapturedFrame {
+fn render_text_card(text: &str, scale: f32) -> CapturedFrame {
+    let s = scale.clamp(1.0, 3.0);
     let clipped: String = text.chars().take(600).collect();
-    let max_w = 420i32;
-    let pad = 16i32;
+    let max_w = (420.0 * s).round() as i32;
+    let pad = (16.0 * s).round() as i32;
 
-    let (tw, th) = measure_multiline_text(&clipped, (max_w - pad * 2) as f32, 15.0, false);
-    let w = (tw + pad * 2).clamp(160, max_w);
-    let h = (th + pad * 2).clamp(56, 360);
+    let (tw, th) = measure_multiline_text(&clipped, (max_w - pad * 2) as f32, 15.0 * s, false);
+    let w = (tw + pad * 2).clamp((160.0 * s).round() as i32, max_w);
+    let h = (th + pad * 2).clamp((56.0 * s).round() as i32, (360.0 * s).round() as i32);
 
-    render_card_bitmap(w, h, None, &clipped)
+    render_card_bitmap(w, h, None, &clipped, s)
 }
 
-fn render_card_bitmap(w: i32, h: i32, swatch: Option<Rgba>, text: &str) -> CapturedFrame {
+fn render_card_bitmap(
+    w: i32,
+    h: i32,
+    swatch: Option<Rgba>,
+    text: &str,
+    scale: f32,
+) -> CapturedFrame {
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -1418,30 +1503,35 @@ fn render_card_bitmap(w: i32, h: i32, swatch: Option<Rgba>, text: &str) -> Captu
                     (c.r as u32) | ((c.g as u32) << 8) | ((c.b as u32) << 16),
                 ));
                 let sw_rc = RECT {
-                    left: 14,
-                    top: 14,
-                    right: 88,
-                    bottom: h - 14,
+                    left: (14.0 * scale).round() as i32,
+                    top: (14.0 * scale).round() as i32,
+                    right: (88.0 * scale).round() as i32,
+                    bottom: h - (14.0 * scale).round() as i32,
                 };
                 FillRect(dc, &sw_rc, sw_brush);
                 let _ = DeleteObject(sw_brush);
-                104
+                (104.0 * scale).round() as i32
             } else {
-                16
+                (16.0 * scale).round() as i32
             };
 
-            let text_top = if swatch.is_some() { 32 } else { 14 };
+            let text_top = if swatch.is_some() {
+                (32.0 * scale).round() as i32
+            } else {
+                (14.0 * scale).round() as i32
+            };
+            let margin = (14.0 * scale).round() as i32;
             let text_rect = PhysicalRect::new(
                 text_left,
                 text_top,
-                (w - 14 - text_left).max(0) as u32,
-                (h - 14 - text_top).max(0) as u32,
+                (w - margin - text_left).max(0) as u32,
+                (h - margin - text_top).max(0) as u32,
             );
             draw_multiline_text(
                 dc,
                 text_rect,
                 text,
-                if swatch.is_some() { 14.5 } else { 15.0 },
+                if swatch.is_some() { 14.5 } else { 15.0 } * scale,
                 swatch.is_some(),
                 Rgba::new(0x1F, 0x23, 0x29, 0xFF),
             );
@@ -1541,5 +1631,54 @@ mod tests {
         let top_left_img =
             (m.img_offset_y() as usize * win_w as usize + m.img_offset_x() as usize) * 4;
         assert_eq!(&buf[top_left_img..top_left_img + 4], &[30, 28, 26, 255]);
+    }
+
+    #[test]
+    fn c1_min_size_preserves_aspect_ratio_for_thin_strips() {
+        // 未折叠：200×10 短边不足 24 时整体等比放大到 480×24，宽高比不变
+        assert_eq!(
+            super::aspect_min_display_size(200.0, 10.0, 24.0, 1000.0),
+            (480, 24)
+        );
+        // 折叠长条：短边远小于 24，但受缩略图最大边长 84 限制，等比不拉伸
+        assert_eq!(
+            super::aspect_min_display_size(84.0, 3.36, 24.0, 84.0),
+            (84, 3)
+        );
+        let (w, h) = super::aspect_min_display_size(84.0, 21.0, 24.0, 84.0);
+        assert_eq!((w, h), (84, 21));
+    }
+
+    #[test]
+    fn c2_box_downscale_rule_and_checkerboard_averaging() {
+        assert!(super::should_use_box_downscale(100, 100, 49, 49));
+        assert!(!super::should_use_box_downscale(100, 100, 50, 50));
+        assert!(!super::should_use_box_downscale(100, 100, 200, 200));
+
+        // 2×2 棋盘格黑白像素缩小到 1×1：盒式平均得到灰色 ~127 而非黑白摩尔点
+        let mut src = Vec::new();
+        for [b, g, r, a] in [
+            [0, 0, 0, 255],
+            [255, 255, 255, 255],
+            [255, 255, 255, 255],
+            [0, 0, 0, 255],
+        ] {
+            src.extend_from_slice(&[b, g, r, a]);
+        }
+        let out = super::sample_box_bgra(&src, 2, 2, 0, 0, 2.0, 2.0);
+        assert!(out.0 > 120 && out.0 < 135);
+        assert_eq!(out.3, 255);
+    }
+
+    #[test]
+    fn c7_alpha_blend_over_keeps_transparent_background_intact() {
+        let mut bg = [200u8, 100u8, 50u8, 255];
+        super::alpha_blend_over(&mut bg, [0, 0, 0, 0]);
+        assert_eq!(bg, [200, 100, 50, 255]);
+        super::alpha_blend_over(&mut bg, [0, 0, 0, 255]);
+        assert_eq!(bg, [0, 0, 0, 255]);
+        let mut half = [200u8, 200u8, 200u8, 255];
+        super::alpha_blend_over(&mut half, [0, 0, 0, 128]);
+        assert!(half[0] > 95 && half[0] < 105);
     }
 }

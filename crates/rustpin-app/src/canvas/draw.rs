@@ -282,6 +282,12 @@ fn rotate_mask_bilinear(
     (out, out_w, out_h)
 }
 
+/// 计算在 `[clip_pos, ...)` 之前覆盖可见区的起始网格索引（相对基准网格位置 base_pos）。
+/// 基准网格位置与裁剪坐标同步平移时返回值不变，保证行列相位与交错奇偶只取决于全局锚点。
+fn watermark_start_index(clip_pos: i32, base_pos: i32, step: i32) -> i32 {
+    (clip_pos - base_pos).div_euclid(step) - 1
+}
+
 /// 在目标选区（或导出全图）内按交错砖墙网格高效绘制倾斜平铺水印。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_watermark_tile(
@@ -311,20 +317,13 @@ pub(super) fn draw_watermark_tile(
         width as u32,
         height as u32,
     ));
-    let local_area = PhysicalRect::new(
-        (area.x - origin.x).max(0),
-        (area.y - origin.y).max(0),
-        area.width,
-        area.height,
-    );
-    let clip_x0 = local_area.x.clamp(0, width as i32);
-    let clip_y0 = local_area.y.clamp(0, height as i32);
+    let clip_x0 = (area.x - origin.x).clamp(0, width as i32);
+    let clip_y0 = (area.y - origin.y).clamp(0, height as i32);
     let clip_x1 = (area.right() - origin.x).clamp(clip_x0, width as i32);
     let clip_y1 = (area.bottom() - origin.y).clamp(clip_y0, height as i32);
     if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
         return;
     }
-
     WATERMARK_TILE_CACHE.with(|cell| {
         let mut slot = cell.borrow_mut();
         let need_rebuild = match slot.as_ref() {
@@ -364,12 +363,18 @@ pub(super) fn draw_watermark_tile(
         let base_x = anchor.x - origin.x + offset_x.rem_euclid(step_x) - step_x;
         let base_y = anchor.y - origin.y + offset_y.rem_euclid(step_y) - step_y;
 
-        let mut row_idx = ((clip_y0 - base_y - th).div_euclid(step_y) + 1).max(0);
+        // 行列序号相对基准网格原点按有符号整除计算，不做 .max(0) 截断：
+        // 这样子矩形（D2D 预览）与整幅缓冲（导出）的 stagger 奇偶和瓦片相位完全一致。
+        let mut row_idx = watermark_start_index(clip_y0, base_y, step_y);
         let mut ty = base_y + row_idx * step_y;
         while ty < clip_y1 {
-            let stagger = if row_idx % 2 != 0 { step_x / 2 } else { 0 };
+            let stagger = if row_idx.rem_euclid(2) != 0 {
+                step_x / 2
+            } else {
+                0
+            };
             let row_x = base_x - stagger;
-            let first_col = ((clip_x0 - row_x - tw).div_euclid(step_x) + 1).max(0);
+            let first_col = watermark_start_index(clip_x0, row_x, step_x);
             let mut tx = row_x + first_col * step_x;
             while tx < clip_x1 {
                 let y_start = (clip_y0 - ty).max(0);
@@ -718,8 +723,7 @@ fn draw_arrow(
         (base_ux, base_uy, base_ux, base_uy)
     };
 
-    let head = (thickness * 3.6).clamp(14.0, 56.0);
-    let wing = head * 0.56;
+    let (head, wing) = arrow_head_size(thickness);
 
     if let Some(c) = control {
         let curve_pts = sample_quad_bezier(start, c, end);
@@ -774,7 +778,7 @@ fn draw_arrow(
                 );
             }
             ArrowStyle::FilledSingle => {
-                let shaft = trim_polyline_end(&curve_pts, head * 0.7);
+                let shaft = trim_polyline_end(&curve_pts, head);
                 for w in shaft.windows(2) {
                     draw_segment(
                         w[0], w[1], color, thickness, bgra, width, height, origin, clip,
@@ -785,8 +789,7 @@ fn draw_arrow(
                 );
             }
             ArrowStyle::FilledDouble => {
-                let shaft =
-                    trim_polyline_start(&trim_polyline_end(&curve_pts, head * 0.7), head * 0.7);
+                let shaft = trim_polyline_start(&trim_polyline_end(&curve_pts, head), head * 0.7);
                 for w in shaft.windows(2) {
                     draw_segment(
                         w[0], w[1], color, thickness, bgra, width, height, origin, clip,
@@ -1180,6 +1183,12 @@ pub(super) fn draw_mosaic_annotation(
     }
 }
 
+/// 箭头尺寸（头长、翼宽）：随线宽连续缩放，不设 56px 硬上限，避免粗线宽下头部被箭杆吞掉。
+pub(super) fn arrow_head_size(thickness: f32) -> (f32, f32) {
+    let head = (thickness * 3.6).max(14.0);
+    (head, head * 0.56)
+}
+
 fn draw_mosaic_rect(
     rect: PhysicalRect,
     block_size: u32,
@@ -1190,47 +1199,66 @@ fn draw_mosaic_rect(
     clip: Option<PhysicalRect>,
 ) {
     let bs = block_size.max(4) as i32;
-    let mut r = rect;
-    if let Some(cl) = clip {
-        let Some(inter) = r.intersect(&cl) else {
-            return;
-        };
-        r = inter;
-    }
-    let lx0 = (r.x - origin.x).max(0);
-    let ly0 = (r.y - origin.y).max(0);
-    let lx1 = (r.right() - origin.x).min(width as i32);
-    let ly1 = (r.bottom() - origin.y).min(height as i32);
-    if lx1 <= lx0 || ly1 <= ly0 {
+    // 网格锚点固定在未裁剪的原马赛克矩形左上角，视口裁剪/平移只决定写入范围，不再移动块网格。
+    let rl = rect.x - origin.x;
+    let rt = rect.y - origin.y;
+    let rr = rect.right() - origin.x;
+    let rb = rect.bottom() - origin.y;
+    let (cl, ct, cr, cb) = if let Some(c) = clip {
+        (
+            c.x - origin.x,
+            c.y - origin.y,
+            c.right() - origin.x,
+            c.bottom() - origin.y,
+        )
+    } else {
+        (rl, rt, rr, rb)
+    };
+    let vx0 = rl.max(cl).max(0).min(width as i32);
+    let vy0 = rt.max(ct).max(0).min(height as i32);
+    let vx1 = rr.min(cr).max(vx0).min(width as i32);
+    let vy1 = rb.min(cb).max(vy0).min(height as i32);
+    if vx1 <= vx0 || vy1 <= vy0 {
         return;
     }
 
-    let mut by = ly0;
-    while by < ly1 {
-        let ey = (by + bs).min(ly1);
-        let mut bx = lx0;
-        while bx < lx1 {
-            let ex = (bx + bs).min(lx1);
-            let (mut sb, mut sg, mut sr) = (0u32, 0u32, 0u32);
-            for py in by..ey {
-                for px in bx..ex {
-                    let idx = (py as usize * width + px as usize) * 4;
-                    sb += bgra[idx] as u32;
-                    sg += bgra[idx + 1] as u32;
-                    sr += bgra[idx + 2] as u32;
+    let mut by = rt + (vy0 - rt).div_euclid(bs) * bs;
+    while by < vy1 {
+        let ey_full = (by + bs).min(rb);
+        // 块均值始终在本地缓冲内的完整块像素上采样（不写裁剪区外像素），与导出采样域一致
+        let ay0 = by.max(0);
+        let ay1 = ey_full.min(height as i32);
+        let mut bx = rl + (vx0 - rl).div_euclid(bs) * bs;
+        while bx < vx1 {
+            let ex_full = (bx + bs).min(rr);
+            let ax0 = bx.max(0);
+            let ax1 = ex_full.min(width as i32);
+            if ay1 > ay0 && ax1 > ax0 {
+                let (mut sb, mut sg, mut sr) = (0u32, 0u32, 0u32);
+                for py in ay0..ay1 {
+                    for px in ax0..ax1 {
+                        let idx = (py as usize * width + px as usize) * 4;
+                        sb += bgra[idx] as u32;
+                        sg += bgra[idx + 1] as u32;
+                        sr += bgra[idx + 2] as u32;
+                    }
+                }
+                let cnt = ((ay1 - ay0) * (ax1 - ax0)) as u32;
+                let c = [(sb / cnt) as u8, (sg / cnt) as u8, (sr / cnt) as u8, 255];
+                let wy0 = by.max(vy0);
+                let wy1 = ey_full.min(vy1);
+                let wx0 = bx.max(vx0);
+                let wx1 = ex_full.min(vx1);
+                for py in wy0..wy1 {
+                    for px in wx0..wx1 {
+                        let idx = (py as usize * width + px as usize) * 4;
+                        bgra[idx..idx + 4].copy_from_slice(&c);
+                    }
                 }
             }
-            let cnt = ((ey - by) * (ex - bx)) as u32;
-            let c = [(sb / cnt) as u8, (sg / cnt) as u8, (sr / cnt) as u8, 255];
-            for py in by..ey {
-                for px in bx..ex {
-                    let idx = (py as usize * width + px as usize) * 4;
-                    bgra[idx..idx + 4].copy_from_slice(&c);
-                }
-            }
-            bx = ex;
+            bx += bs;
         }
-        by = ey;
+        by += bs;
     }
 }
 
@@ -1244,35 +1272,43 @@ fn draw_blur_rect(
     origin: PhysicalPoint,
     clip: Option<PhysicalRect>,
 ) {
-    let mut r = rect;
-    if let Some(cl) = clip {
-        let Some(inter) = r.intersect(&cl) else {
-            return;
-        };
-        r = inter;
+    // 滤波核覆盖未裁剪的原马赛克/模糊矩形（夹到本地缓冲内），只把结果写回 clip 内的像素，
+    // 避免视口边缘成为滤波边界导致屏幕预览与导出或平移前后数值不一致。
+    let fx0 = (rect.x - origin.x).max(0).min(width as i32);
+    let fy0 = (rect.y - origin.y).max(0).min(height as i32);
+    let fx1 = (rect.right() - origin.x).max(fx0).min(width as i32);
+    let fy1 = (rect.bottom() - origin.y).max(fy0).min(height as i32);
+    if fx1 - fx0 <= 1 || fy1 - fy0 <= 1 {
+        return;
     }
-    let lx0 = (r.x - origin.x).max(0) as usize;
-    let ly0 = (r.y - origin.y).max(0) as usize;
-    let lx1 = (r.right() - origin.x).min(width as i32).max(0) as usize;
-    let ly1 = (r.bottom() - origin.y).min(height as i32).max(0) as usize;
-    if lx1 <= lx0 + 1 || ly1 <= ly0 + 1 {
+    let (vx0, vy0, vx1, vy1) = if let Some(c) = clip {
+        let x0 = fx0.max(c.x - origin.x);
+        let y0 = fy0.max(c.y - origin.y);
+        let x1 = fx1.min(c.right() - origin.x).max(x0);
+        let y1 = fy1.min(c.bottom() - origin.y).max(y0);
+        (x0, y0, x1, y1)
+    } else {
+        (fx0, fy0, fx1, fy1)
+    };
+    if vx1 <= vx0 || vy1 <= vy0 {
         return;
     }
 
-    let rw = lx1 - lx0;
-    let rh = ly1 - ly0;
+    let rw = (fx1 - fx0) as usize;
+    let rh = (fy1 - fy0) as usize;
     let rad = (strength / 2).clamp(2, 18) as usize;
     let mut temp = vec![0u8; rw * rh * 4];
+    let mut blurred = vec![0u8; rw * rh * 4];
 
     // 水平方向模糊
     for y in 0..rh {
-        let row = (ly0 + y) * width;
+        let row = (fy0 as usize + y) * width;
         for x in 0..rw {
             let x0 = x.saturating_sub(rad);
             let x1 = (x + rad + 1).min(rw);
             let (mut sb, mut sg, mut sr) = (0u32, 0u32, 0u32);
             for sx in x0..x1 {
-                let idx = (row + lx0 + sx) * 4;
+                let idx = (row + fx0 as usize + sx) * 4;
                 sb += bgra[idx] as u32;
                 sg += bgra[idx + 1] as u32;
                 sr += bgra[idx + 2] as u32;
@@ -1286,7 +1322,7 @@ fn draw_blur_rect(
         }
     }
 
-    // 垂直方向模糊并回写
+    // 垂直方向模糊到独立缓冲，再只拷贝可见部分，避免污染滤波输入
     for y in 0..rh {
         let y0 = y.saturating_sub(rad);
         let y1 = (y + rad + 1).min(rh);
@@ -1299,11 +1335,21 @@ fn draw_blur_rect(
                 sg += temp[idx + 1] as u32;
                 sr += temp[idx + 2] as u32;
             }
-            let dst = ((ly0 + y) * width + lx0 + x) * 4;
-            bgra[dst] = (sb / cnt) as u8;
-            bgra[dst + 1] = (sg / cnt) as u8;
-            bgra[dst + 2] = (sr / cnt) as u8;
-            bgra[dst + 3] = 255;
+            let dst = (y * rw + x) * 4;
+            blurred[dst] = (sb / cnt) as u8;
+            blurred[dst + 1] = (sg / cnt) as u8;
+            blurred[dst + 2] = (sr / cnt) as u8;
+            blurred[dst + 3] = 255;
+        }
+    }
+
+    let sx_off = (vx0 - fx0) as usize;
+    let sy_off = (vy0 - fy0) as usize;
+    for y in 0..(vy1 - vy0) as usize {
+        for x in 0..(vx1 - vx0) as usize {
+            let src = ((sy_off + y) * rw + sx_off + x) * 4;
+            let dst = ((vy0 as usize + y) * width + vx0 as usize + x) * 4;
+            bgra[dst..dst + 4].copy_from_slice(&blurred[src..src + 4]);
         }
     }
 }
@@ -1779,4 +1825,92 @@ pub(super) fn to_chinese(n: u32) -> String {
         );
     }
     n.to_string()
+}
+
+#[cfg(test)]
+mod visual_unit_tests {
+    use super::{arrow_head_size, draw_blur_rect, draw_mosaic_rect, watermark_start_index};
+    use rustpin_core::{PhysicalPoint, PhysicalRect};
+
+    #[test]
+    fn arrow_head_grows_with_thick_stroke_without_56px_cap() {
+        let (h_thin, _) = arrow_head_size(2.0);
+        let (h_thick, _) = arrow_head_size(100.0);
+        assert_eq!(h_thin, 14.0);
+        assert_eq!(h_thick, 360.0);
+        assert!(h_thick > 100.0);
+    }
+
+    #[test]
+    fn watermark_row_phase_is_invariant_under_buffer_clipping() {
+        // 同一全局网格在整幅缓冲（clip_y0 非 0）与 D2D 子缓冲（clip_y0 = 0）下的行号与奇偶一致
+        let anchor_local_in_sub = 0; // anchor == sub_origin
+        let step = 40;
+        let sub_base = anchor_local_in_sub - step;
+        let sub_row = watermark_start_index(0, sub_base, step);
+        // 整幅缓冲里 origin 向上偏移 75px，clip_y0 与 base_y 同步 +75，起始行号必须完全相同
+        let full_base = sub_base + 75;
+        let full_row = watermark_start_index(75, full_base, step);
+        assert_eq!(sub_row.rem_euclid(2), full_row.rem_euclid(2));
+        let sub_ty = sub_base + sub_row * step;
+        let full_ty = full_base + full_row * step;
+        assert_eq!(sub_ty, full_ty - 75);
+    }
+
+    #[test]
+    fn mosaic_grid_does_not_shift_when_clip_changes() {
+        let (w, h) = (80usize, 60usize);
+        let base: Vec<u8> = (0..w * h * 4).map(|i| (i * 37 % 251) as u8).collect();
+        let mrect = PhysicalRect::new(10, 10, 40, 30);
+        let origin = PhysicalPoint::new(0, 0);
+
+        let mut full_clip = base.clone();
+        draw_mosaic_rect(mrect, 8, &mut full_clip, w, h, origin, None);
+        let mut partial_clip = base.clone();
+        // 裁剪窗口横向截断马赛克中间：交集内的每个像素必须与全量渲染完全一致
+        draw_mosaic_rect(
+            mrect,
+            8,
+            &mut partial_clip,
+            w,
+            h,
+            origin,
+            Some(PhysicalRect::new(23, 5, 20, 40)),
+        );
+        for y in 0..h {
+            for x in 23..43 {
+                let i = (y * w + x) * 4;
+                assert_eq!(
+                    partial_clip[i..i + 4],
+                    full_clip[i..i + 4],
+                    "pixel ({x},{y}) mismatch"
+                );
+            }
+        }
+        // 裁剪区外的像素不应被改动
+        let outside = 5 * 4;
+        assert_eq!(
+            partial_clip[outside..outside + 4],
+            base[outside..outside + 4]
+        );
+    }
+
+    #[test]
+    fn blur_preview_matches_full_within_clip_region() {
+        let (w, h) = (64usize, 48usize);
+        let base: Vec<u8> = (0..w * h * 4).map(|i| (i * 53 % 233) as u8).collect();
+        let brect = PhysicalRect::new(8, 8, 48, 32);
+        let origin = PhysicalPoint::new(0, 0);
+        let mut full = base.clone();
+        draw_blur_rect(brect, 8, &mut full, w, h, origin, None);
+        let mut part = base.clone();
+        let clip = PhysicalRect::new(14, 12, 20, 16);
+        draw_blur_rect(brect, 8, &mut part, w, h, origin, Some(clip));
+        for y in clip.y..clip.bottom() {
+            for x in clip.x..clip.right() {
+                let i = (y as usize * w + x as usize) * 4;
+                assert_eq!(part[i..i + 4], full[i..i + 4]);
+            }
+        }
+    }
 }

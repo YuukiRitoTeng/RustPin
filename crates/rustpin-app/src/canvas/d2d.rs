@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Gdi::{
 
 use crate::text::{create_canvas_text_layout, with_canvas_d2d};
 
-use super::draw::{draw_mosaic_annotation, draw_watermark_tile};
+use super::draw::{arrow_head_size, draw_mosaic_annotation, draw_watermark_tile};
 use super::{Annotation, AnnotationCanvas, ArrowStyle, LineStyle, ShapeKind, StrokeMode, WHITE};
 
 // 保留导入防止未来渐变扩展或编译校验告警
@@ -855,8 +855,7 @@ unsafe fn draw_arrow_d2d(
         (base_ux, base_uy, base_ux, base_uy, chord_len)
     };
 
-    let head = (thickness * 3.6).clamp(14.0, 56.0);
-    let wing = head * 0.56;
+    let (head, wing) = arrow_head_size(thickness);
     let round_stroke = make_stroke_style(d2d, LineStyle::Solid, false);
     brush.SetColor(&rgba_to_d2d(color));
 
@@ -1011,21 +1010,54 @@ unsafe fn draw_arrow_d2d(
                 }
             }
         }
-        ArrowStyle::OpenSingle => {
-            draw_shaft_trimmed(0.0, 0.0);
-            draw_open_head(e, ux1, uy1, head, wing);
-        }
-        ArrowStyle::OpenDouble => {
-            draw_shaft_trimmed(0.0, 0.0);
-            draw_open_head(e, ux1, uy1, head, wing);
-            draw_open_head(s, -ux0, -uy0, head, wing);
+        ArrowStyle::OpenSingle | ArrowStyle::OpenDouble => {
+            // C6：杆身与箭头翼放在同一个 PathGeometry 里一次性 DrawGeometry 描边，
+            // 避免半透明刷色在多段 DrawLine/DrawGeometry 交界处重复 alpha 合成产生深色斑块。
+            let double_head = matches!(style, ArrowStyle::OpenDouble);
+            if let Ok(path) = d2d.CreatePathGeometry() {
+                if let Ok(sink) = path.Open() {
+                    sink.BeginFigure(D2D_POINT_2F { x: s.x, y: s.y }, D2D1_FIGURE_BEGIN_HOLLOW);
+                    if let Some(c) = ctrl_f {
+                        sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                            point1: D2D_POINT_2F { x: c.x, y: c.y },
+                            point2: D2D_POINT_2F { x: e.x, y: e.y },
+                        });
+                    } else {
+                        sink.AddLine(D2D_POINT_2F { x: e.x, y: e.y });
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                    let heads: [(f32, f32, f32, f32); 2] =
+                        [(e.x, e.y, ux1, uy1), (s.x, s.y, -ux0, -uy0)];
+                    let count = if double_head { 2 } else { 1 };
+                    for &(tx, ty, ux, uy) in &heads[..count] {
+                        let bx = tx - ux * head;
+                        let by = ty - uy * head;
+                        let left = D2D_POINT_2F {
+                            x: bx - uy * wing,
+                            y: by + ux * wing,
+                        };
+                        let right = D2D_POINT_2F {
+                            x: bx + uy * wing,
+                            y: by - ux * wing,
+                        };
+                        sink.BeginFigure(left, D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(D2D_POINT_2F { x: tx, y: ty });
+                        sink.AddLine(right);
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    }
+                    let _ = sink.Close();
+                }
+                dc_rt.DrawGeometry(&path, brush, thickness, round_stroke.as_ref());
+            }
         }
         ArrowStyle::FilledSingle => {
-            draw_shaft_trimmed(0.0, head * 0.72);
+            // 杆身修剪到实心头部底边平面（head），杆头填充区域不再重叠混色
+            draw_shaft_trimmed(0.0, head);
             draw_filled_head(e, ux1, uy1, head, wing);
         }
         ArrowStyle::FilledDouble => {
-            draw_shaft_trimmed(head * 0.72, head * 0.72);
+            draw_shaft_trimmed(head, head);
             draw_filled_head(e, ux1, uy1, head, wing);
             draw_filled_head(s, -ux0, -uy0, head, wing);
         }
