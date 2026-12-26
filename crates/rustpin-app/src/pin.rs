@@ -12,10 +12,11 @@ use std::mem::size_of;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Once;
-use std::time::Instant;
 
+use rustpin_core::pin_compose::{self, PinChromeColors, PinChromeMetrics};
+#[cfg(test)]
+use rustpin_core::pin_compose::{alpha_blend_over, sample_box_bgra, should_use_box_downscale};
 use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect, Rgba};
-use rustpin_motion::{Animated, POP, SNAPPY};
 use rustpin_platform::{
     read_clipboard_content, save_png_with_dialog, write_image_to_clipboard,
     write_text_to_clipboard, ClipboardContent,
@@ -25,8 +26,9 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject, FillRect,
-    GetDC, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC,
+    GetDC, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, AC_SRC_ALPHA, AC_SRC_OVER,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, COLORONCOLOR, DIB_RGB_COLORS, HALFTONE,
+    HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -55,7 +57,9 @@ pub const WM_PIN_ANNOTATE: u32 = WM_USER + 205;
 const PIN_CLASS: PCWSTR = w!("RustPin.PinWindow");
 const MAX_HISTORY: usize = 16;
 const THUMBNAIL_MAX_PX: i32 = 84;
-const TIMER_PIN_ANIM: usize = 91;
+const TIMER_WHEEL_SETTLE: usize = 92;
+const WM_PIN_WHEEL_PAINT: u32 = WM_USER + 209;
+const WHEEL_SETTLE_MS: u32 = 120;
 
 const CMD_PIN_COPY: u32 = 2001;
 const CMD_PIN_SAVE: u32 = 2002;
@@ -102,54 +106,6 @@ impl Default for PinPrefs {
             double_click: PinDoubleClick::Close,
             default_topmost: true,
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct PinChromeMetrics {
-    shadow_x: i32,
-    shadow_top: i32,
-    shadow_bottom: i32,
-    mat_pad: i32,
-    card_radius: f32,
-}
-
-impl PinChromeMetrics {
-    const fn for_style(elevated: bool) -> Self {
-        if elevated {
-            // 紧贴原图的主题色边框和光晕无需额外白边。
-            Self {
-                shadow_x: 12,
-                shadow_top: 12,
-                shadow_bottom: 12,
-                mat_pad: 1,
-                card_radius: 1.0,
-            }
-        } else {
-            Self {
-                shadow_x: 6,
-                shadow_top: 6,
-                shadow_bottom: 8,
-                mat_pad: 1,
-                card_radius: 0.5,
-            }
-        }
-    }
-
-    const fn img_offset_x(self) -> i32 {
-        self.shadow_x + self.mat_pad
-    }
-
-    const fn img_offset_y(self) -> i32 {
-        self.shadow_top + self.mat_pad
-    }
-
-    const fn total_w(self, img_w: i32) -> i32 {
-        img_w + (self.shadow_x + self.mat_pad) * 2
-    }
-
-    const fn total_h(self, img_h: i32) -> i32 {
-        img_h + self.shadow_top + self.shadow_bottom + self.mat_pad * 2
     }
 }
 
@@ -220,6 +176,7 @@ pub fn replace_pin_frame(hwnd: HWND, new_frame: CapturedFrame) -> Result<(), Cap
         }
         let state = &mut *ptr;
         state.frame = new_frame;
+        state.note_frame_pixels_changed();
         if !state.collapsed {
             resize_centered(hwnd, state);
         } else {
@@ -248,31 +205,94 @@ pub fn active_pin_count() -> usize {
     ACTIVE_PINS.with(|v| v.borrow().len())
 }
 
-struct PinScaleAnim {
-    start: Instant,
-    scale_spring: Animated,
-    alpha_spring: Animated,
-    /// (光标屏幕 x, y, 光标处占贴图图像宽的分数 u, 高分数 v)
-    anchor: Option<(f64, f64, f64, f64)>,
-    center: (f64, f64),
+struct ChromeCacheEntry {
+    img_w: i32,
+    img_h: i32,
+    elevated_card: bool,
+    topmost: bool,
+    hovered: bool,
+    bgra: Vec<u8>,
+}
+
+struct SourceDib {
+    dc: HDC,
+    bmp: HBITMAP,
+    prev: HGDIOBJ,
+}
+
+impl SourceDib {
+    unsafe fn from_frame(frame: &CapturedFrame) -> Self {
+        let bmi = pin_bitmap_info(frame.width() as i32, frame.height() as i32);
+        let screen_dc = GetDC(HWND::default());
+        let dc = CreateCompatibleDC(screen_dc);
+        let mut bits = std::ptr::null_mut();
+        let bmp =
+            CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).expect("pin source DIB");
+        let prev = SelectObject(dc, bmp);
+        std::ptr::copy_nonoverlapping(frame.bgra.as_ptr(), bits as *mut u8, frame.bgra.len());
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+        Self { dc, bmp, prev }
+    }
+}
+
+impl Drop for SourceDib {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.prev);
+            let _ = DeleteObject(self.bmp);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+struct SourceDibEntry {
+    gen: u64,
+    dib: SourceDib,
 }
 
 struct PinState {
     frame: CapturedFrame,
+    frame_gen: u64,
+    frame_opaque: bool,
     scale: f32,
-    target_scale: f32,
-    present_alpha: f32,
-    bilinear_only: bool,
-    anim: Option<PinScaleAnim>,
     opacity: u8,
     collapsed: bool,
     topmost: bool,
     elevated_card: bool,
     hovered: bool,
     tracking_mouse: bool,
+    wheel_present_queued: bool,
+    wheel_cursor: (i32, i32),
+    chrome_cache: std::cell::RefCell<Option<ChromeCacheEntry>>,
+    src_cache: std::cell::RefCell<Option<SourceDibEntry>>,
 }
 
 impl PinState {
+    fn new(frame: CapturedFrame, prefs: PinPrefs) -> Self {
+        let frame_opaque = frame_is_opaque(&frame);
+        Self {
+            frame,
+            frame_gen: 0,
+            frame_opaque,
+            scale: 1.0,
+            opacity: MAX_PIN_OPACITY,
+            collapsed: false,
+            topmost: prefs.default_topmost,
+            elevated_card: prefs.elevated_card,
+            hovered: false,
+            tracking_mouse: false,
+            wheel_present_queued: false,
+            wheel_cursor: (0, 0),
+            chrome_cache: std::cell::RefCell::new(None),
+            src_cache: std::cell::RefCell::new(None),
+        }
+    }
+
+    fn note_frame_pixels_changed(&mut self) {
+        self.frame_gen = self.frame_gen.wrapping_add(1);
+        self.frame_opaque = frame_is_opaque(&self.frame);
+    }
+
     fn display_image_size(&self) -> (i32, i32) {
         self.display_image_size_at(self.scale)
     }
@@ -295,6 +315,25 @@ impl PinState {
     }
 }
 
+fn frame_is_opaque(frame: &CapturedFrame) -> bool {
+    frame.bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 255)
+}
+
+fn pin_bitmap_info(width: i32, height: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 /// 创建独立悬浮贴图窗口（默认采用柔和阴影与浅珠光卡片底座，清晰区分原画面）。
 pub fn spawn_pin_window(frame: CapturedFrame) -> Result<(), windows::core::Error> {
     register_pin_class();
@@ -308,35 +347,7 @@ pub fn spawn_pin_window(frame: CapturedFrame) -> Result<(), windows::core::Error
     let init_w = metrics.total_w(b.width as i32);
     let init_h = metrics.total_h(b.height as i32);
 
-    let anim_on = crate::motion::animations_enabled();
-    let center = (
-        f64::from(init_x) + f64::from(init_w) * 0.5,
-        f64::from(init_y) + f64::from(init_h) * 0.5,
-    );
-    let state = Box::new(PinState {
-        frame,
-        scale: if anim_on { 0.92 } else { 1.0 },
-        target_scale: 1.0,
-        present_alpha: if anim_on { 0.0 } else { 1.0 },
-        bilinear_only: anim_on,
-        anim: if anim_on {
-            Some(PinScaleAnim {
-                start: Instant::now(),
-                scale_spring: Animated::new(0.92, 1.0, POP, 0.0),
-                alpha_spring: Animated::new(0.0, 1.0, POP, 0.0),
-                anchor: None,
-                center,
-            })
-        } else {
-            None
-        },
-        opacity: MAX_PIN_OPACITY,
-        collapsed: false,
-        topmost: prefs.default_topmost,
-        elevated_card: prefs.elevated_card,
-        hovered: false,
-        tracking_mouse: false,
-    });
+    let state = Box::new(PinState::new(frame, prefs));
     let state_ptr = Box::into_raw(state);
 
     let ex_style = if prefs.default_topmost {
@@ -379,9 +390,6 @@ pub fn spawn_pin_window(frame: CapturedFrame) -> Result<(), windows::core::Error
             }),
         );
         let _ = ShowWindow(hwnd, SW_SHOW);
-        if anim_on {
-            SetTimer(hwnd, TIMER_PIN_ANIM, 8, None);
-        }
     }
     ACTIVE_PINS.with(|v| v.borrow_mut().push(hwnd));
 
@@ -578,8 +586,32 @@ unsafe extern "system" fn pin_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_TIMER if wparam.0 == TIMER_PIN_ANIM => {
-            step_pin_anim(hwnd, state);
+        WM_TIMER if wparam.0 == TIMER_WHEEL_SETTLE => {
+            let _ = KillTimer(hwnd, TIMER_WHEEL_SETTLE);
+            present_layered_pin(hwnd, state, None);
+            LRESULT(0)
+        }
+        WM_PIN_WHEEL_PAINT => {
+            state.wheel_present_queued = false;
+            let (gx, gy) = state.wheel_cursor;
+            let m = state.metrics();
+            let mut rc = RECT::default();
+            let pos = if GetWindowRect(hwnd, &mut rc).is_ok() {
+                let chrome_w = (m.shadow_x + m.mat_pad) * 2;
+                let chrome_h = m.shadow_top + m.shadow_bottom + m.mat_pad * 2;
+                let cur_img_w = ((rc.right - rc.left - chrome_w).max(1)) as f32;
+                let cur_img_h = ((rc.bottom - rc.top - chrome_h).max(1)) as f32;
+                let u = (gx as f32 - (rc.left + m.img_offset_x()) as f32) / cur_img_w;
+                let v = (gy as f32 - (rc.top + m.img_offset_y()) as f32) / cur_img_h;
+                let (img_w, img_h) = state.display_image_size();
+                Some(POINT {
+                    x: gx - (u * img_w as f32).round() as i32 - m.img_offset_x(),
+                    y: gy - (v * img_h as f32).round() as i32 - m.img_offset_y(),
+                })
+            } else {
+                None
+            };
+            present_layered_pin_mode(hwnd, state, pos, false);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -597,61 +629,15 @@ unsafe extern "system" fn pin_wnd_proc(
                 set_pin_opacity(hwnd, state, opacity);
             } else if !state.collapsed {
                 let factor = if delta > 0 { 1.1 } else { 1.0 / 1.1 };
-                let new_target = (state.target_scale * factor).clamp(0.2, 5.0);
-                if crate::motion::animations_enabled() {
-                    let gx = (lparam.0 & 0xFFFF) as i16 as f64;
-                    let gy = ((lparam.0 >> 16) & 0xFFFF) as i16 as f64;
-                    let mut rc = RECT::default();
-                    let m = state.metrics();
-                    let (cur_w, cur_h) = state.display_image_size();
-                    let (u, v) = if GetWindowRect(hwnd, &mut rc).is_ok() {
-                        let img_x = f64::from(rc.left + m.img_offset_x());
-                        let img_y = f64::from(rc.top + m.img_offset_y());
-                        (
-                            ((gx - img_x) / f64::from(cur_w.max(1))).clamp(0.0, 1.0),
-                            ((gy - img_y) / f64::from(cur_h.max(1))).clamp(0.0, 1.0),
-                        )
-                    } else {
-                        (0.5, 0.5)
-                    };
-                    let anchor = Some((gx, gy, u, v));
-                    let now = state
-                        .anim
-                        .as_ref()
-                        .map(|a| a.start.elapsed().as_secs_f64())
-                        .unwrap_or(0.0);
-                    match &mut state.anim {
-                        Some(anim) => {
-                            anim.scale_spring.retarget(f64::from(new_target), now);
-                            anim.anchor = anchor;
-                        }
-                        None => {
-                            let center = (
-                                f64::from(rc.left + rc.right) * 0.5,
-                                f64::from(rc.top + rc.bottom) * 0.5,
-                            );
-                            state.anim = Some(PinScaleAnim {
-                                start: Instant::now(),
-                                scale_spring: Animated::new(
-                                    f64::from(state.scale),
-                                    f64::from(new_target),
-                                    SNAPPY,
-                                    0.0,
-                                ),
-                                alpha_spring: Animated::new(1.0, 1.0, SNAPPY, 0.0),
-                                anchor,
-                                center,
-                            });
-                        }
-                    }
-                    state.target_scale = new_target;
-                    state.bilinear_only = true;
-                    SetTimer(hwnd, TIMER_PIN_ANIM, 8, None);
-                    step_pin_anim(hwnd, state);
-                } else {
-                    state.target_scale = new_target;
-                    state.scale = new_target;
-                    resize_centered(hwnd, state);
+                state.scale = (state.scale * factor).clamp(0.2, 5.0);
+                let gx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let gy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                state.wheel_cursor = (gx, gy);
+                let _ = KillTimer(hwnd, TIMER_WHEEL_SETTLE);
+                SetTimer(hwnd, TIMER_WHEEL_SETTLE, WHEEL_SETTLE_MS, None);
+                if !state.wheel_present_queued {
+                    state.wheel_present_queued = true;
+                    let _ = PostMessageW(hwnd, WM_PIN_WHEEL_PAINT, WPARAM(0), LPARAM(0));
                 }
             }
             LRESULT(0)
@@ -679,7 +665,7 @@ unsafe extern "system" fn pin_wnd_proc(
             LRESULT(0)
         }
         WM_NCDESTROY => {
-            let _ = KillTimer(hwnd, TIMER_PIN_ANIM);
+            let _ = KillTimer(hwnd, TIMER_WHEEL_SETTLE);
             let m = state.metrics();
             let mut rc = RECT::default();
             if GetWindowRect(hwnd, &mut rc).is_ok() {
@@ -971,8 +957,8 @@ pub fn post_annotation_request(hwnd: HWND, frame: CapturedFrame) -> windows::cor
 }
 
 unsafe fn reset_pin_view(hwnd: HWND, state: &mut PinState) {
-    finish_pin_anim_now(hwnd, state);
-    state.target_scale = 1.0;
+    let _ = KillTimer(hwnd, TIMER_WHEEL_SETTLE);
+    state.wheel_present_queued = false;
     state.scale = 1.0;
     state.opacity = MAX_PIN_OPACITY;
     state.collapsed = false;
@@ -1100,6 +1086,7 @@ fn flip_frame_vertical(frame: &mut CapturedFrame) {
 unsafe fn rotate_pin_cw(hwnd: HWND, state: &mut PinState) {
     if let Some(new_frame) = rotate_frame_cw(&state.frame) {
         state.frame = new_frame;
+        state.note_frame_pixels_changed();
         if !state.collapsed {
             resize_centered(hwnd, state);
         } else {
@@ -1111,6 +1098,7 @@ unsafe fn rotate_pin_cw(hwnd: HWND, state: &mut PinState) {
 unsafe fn rotate_pin_ccw(hwnd: HWND, state: &mut PinState) {
     if let Some(new_frame) = rotate_frame_ccw(&state.frame) {
         state.frame = new_frame;
+        state.note_frame_pixels_changed();
         if !state.collapsed {
             resize_centered(hwnd, state);
         } else {
@@ -1121,67 +1109,14 @@ unsafe fn rotate_pin_ccw(hwnd: HWND, state: &mut PinState) {
 
 unsafe fn flip_pin_horizontal(hwnd: HWND, state: &mut PinState) {
     flip_frame_horizontal(&mut state.frame);
+    state.note_frame_pixels_changed();
     present_layered_pin(hwnd, state, None);
 }
 
 unsafe fn flip_pin_vertical(hwnd: HWND, state: &mut PinState) {
     flip_frame_vertical(&mut state.frame);
+    state.note_frame_pixels_changed();
     present_layered_pin(hwnd, state, None);
-}
-
-fn pin_anim_pos(state: &PinState, img_w: i32, img_h: i32) -> POINT {
-    let m = state.metrics();
-    if let Some(anim) = &state.anim {
-        if let Some((cx, cy, u, v)) = anim.anchor {
-            return POINT {
-                x: (cx - u * f64::from(img_w)).round() as i32 - m.img_offset_x(),
-                y: (cy - v * f64::from(img_h)).round() as i32 - m.img_offset_y(),
-            };
-        }
-        let win_w = m.total_w(img_w);
-        let win_h = m.total_h(img_h);
-        return POINT {
-            x: (anim.center.0 - f64::from(win_w) * 0.5).round() as i32,
-            y: (anim.center.1 - f64::from(win_h) * 0.5).round() as i32,
-        };
-    }
-    POINT::default()
-}
-
-unsafe fn finish_pin_anim_now(hwnd: HWND, state: &mut PinState) {
-    let _ = KillTimer(hwnd, TIMER_PIN_ANIM);
-    state.anim = None;
-    state.scale = state.target_scale;
-    state.present_alpha = 1.0;
-    state.bilinear_only = false;
-}
-
-unsafe fn step_pin_anim(hwnd: HWND, state: &mut PinState) {
-    let Some(anim) = &mut state.anim else {
-        let _ = KillTimer(hwnd, TIMER_PIN_ANIM);
-        return;
-    };
-    let now = anim.start.elapsed().as_secs_f64();
-    if !crate::motion::animations_enabled() {
-        finish_pin_anim_now(hwnd, state);
-        present_layered_pin(hwnd, state, None);
-        return;
-    }
-    let settled = anim.scale_spring.settled_with(now, 0.0004, 0.003)
-        && anim.alpha_spring.settled_with(now, 0.002, 0.02);
-    if settled {
-        let (tw, th) = state.display_image_size_at(state.target_scale);
-        let pos = pin_anim_pos(state, tw, th);
-        finish_pin_anim_now(hwnd, state);
-        present_layered_pin(hwnd, state, Some(pos));
-        return;
-    }
-    state.scale = anim.scale_spring.value(now).clamp(0.05, 20.0) as f32;
-    state.present_alpha = anim.alpha_spring.value(now).clamp(0.0, 1.0) as f32;
-    state.bilinear_only = true;
-    let (img_w, img_h) = state.display_image_size();
-    let pos = pin_anim_pos(state, img_w, img_h);
-    present_layered_pin(hwnd, state, Some(pos));
 }
 
 unsafe fn resize_centered(hwnd: HWND, state: &PinState) {
@@ -1206,39 +1141,170 @@ unsafe fn resize_centered(hwnd: HWND, state: &PinState) {
     );
 }
 
-/// 生成贴图悬浮卡片（自然多层投影 + 浅珠光底座 + 精雕描边 + 抗锯齿截图内容）的预乘 BGRA 缓冲，
-/// 并通过 `UpdateLayeredWindow` 原子提交，避免缩放/悬停/调透明度时的闪烁。
+/// 常规重绘：缩小 <0.5 时使用高质量盒式滤波，直接呈现目标尺寸。
 unsafe fn present_layered_pin(hwnd: HWND, state: &PinState, pos: Option<POINT>) {
-    let (img_w, img_h) = state.display_image_size();
-    let (win_w, win_h, premul_bgra) = compose_pin_card_premul(
-        &state.frame,
+    present_layered_pin_mode(hwnd, state, pos, true);
+}
+
+/// 在干净外框缓存上合成图像像素到目标 DIB；不透明图走 GDI StretchBlt，透明 PNG 与 <0.5 落定帧走原软件混合。
+unsafe fn compose_pin_into_dib(
+    state: &PinState,
+    img_w: i32,
+    img_h: i32,
+    allow_box: bool,
+    mem_dc: HDC,
+    bits: *mut u8,
+) -> (i32, i32) {
+    let m = state.metrics();
+    let (win_w, win_h) = (m.total_w(img_w), m.total_h(img_h));
+    let dst = std::slice::from_raw_parts_mut(bits, (win_w as usize) * (win_h as usize) * 4);
+
+    let need_software =
+        !state.frame_opaque || (allow_box && img_w as f32 * 2.0 < state.frame.width() as f32);
+    if need_software {
+        {
+            let cache = state.chrome_cache.borrow();
+            if cache.as_ref().is_none_or(|c| {
+                c.img_w != img_w
+                    || c.img_h != img_h
+                    || c.elevated_card != state.elevated_card
+                    || c.topmost != state.topmost
+                    || c.hovered != state.hovered
+            }) {
+                drop(cache);
+                let (ww, wh, bgra) = pin_compose::render_pin_chrome(
+                    img_w,
+                    img_h,
+                    state.elevated_card,
+                    state.topmost,
+                    state.hovered,
+                    pin_chrome_colors(),
+                );
+                *state.chrome_cache.borrow_mut() = Some(ChromeCacheEntry {
+                    img_w,
+                    img_h,
+                    elevated_card: state.elevated_card,
+                    topmost: state.topmost,
+                    hovered: state.hovered,
+                    bgra: {
+                        debug_assert_eq!((ww, wh), (win_w, win_h));
+                        bgra
+                    },
+                });
+            }
+        }
+        let mut buf = state
+            .chrome_cache
+            .borrow()
+            .as_ref()
+            .expect("chrome cache populated")
+            .bgra
+            .clone();
+        pin_compose::composite_pin_image(
+            &mut buf,
+            &state.frame,
+            img_w,
+            img_h,
+            state.elevated_card,
+            allow_box,
+        );
+        dst.copy_from_slice(&buf);
+        return (win_w, win_h);
+    }
+
+    // 不透明快速路径：先把缓存的外框/阴影/光晕拷进 DIB，再把源图 StretchBlt 进内框。
+    {
+        let mut cache = state.chrome_cache.borrow_mut();
+        if cache.as_ref().is_none_or(|c| {
+            c.img_w != img_w
+                || c.img_h != img_h
+                || c.elevated_card != state.elevated_card
+                || c.topmost != state.topmost
+                || c.hovered != state.hovered
+        }) {
+            let (_, _, bgra) = pin_compose::render_pin_chrome(
+                img_w,
+                img_h,
+                state.elevated_card,
+                state.topmost,
+                state.hovered,
+                pin_chrome_colors(),
+            );
+            *cache = Some(ChromeCacheEntry {
+                img_w,
+                img_h,
+                elevated_card: state.elevated_card,
+                topmost: state.topmost,
+                hovered: state.hovered,
+                bgra,
+            });
+        }
+        std::ptr::copy_nonoverlapping(cache.as_ref().unwrap().bgra.as_ptr(), bits, dst.len());
+    }
+
+    let mut src_guard = state.src_cache.borrow_mut();
+    if src_guard.as_ref().is_none_or(|c| c.gen != state.frame_gen) {
+        *src_guard = Some(SourceDibEntry {
+            gen: state.frame_gen,
+            dib: SourceDib::from_frame(&state.frame),
+        });
+    }
+    let src_dc = src_guard.as_ref().unwrap().dib.dc;
+    let scale_ratio = img_w as f32 / state.frame.width().max(1) as f32;
+    let mode = if scale_ratio >= 1.0 {
+        COLORONCOLOR
+    } else {
+        HALFTONE
+    };
+    SetStretchBltMode(mem_dc, mode);
+    let _ = StretchBlt(
+        mem_dc,
+        m.img_offset_x(),
+        m.img_offset_y(),
         img_w,
         img_h,
-        state.elevated_card,
-        state.topmost,
-        state.hovered,
-        state.bilinear_only,
+        src_dc,
+        0,
+        0,
+        state.frame.width() as i32,
+        state.frame.height() as i32,
+        SRCCOPY,
     );
 
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: win_w,
-            biHeight: -win_h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    // 保证内框 alpha 恒为不透明 255（不受 GDI 驱动对 32bpp alpha 处理方式差异影响）。
+    let w_usize = win_w as usize;
+    let img_x = m.img_offset_x() as usize;
+    let img_y = m.img_offset_y() as usize;
+    for py in img_y..img_y + img_h as usize {
+        let row = &mut dst[py * w_usize * 4..(py + 1) * w_usize * 4];
+        for px in row[img_x * 4..(img_x + img_w as usize) * 4]
+            .as_chunks_mut::<4>()
+            .0
+        {
+            px[3] = 255;
+        }
+    }
+    (win_w, win_h)
+}
+
+unsafe fn present_layered_pin_mode(
+    hwnd: HWND,
+    state: &PinState,
+    pos: Option<POINT>,
+    allow_box: bool,
+) {
+    let (img_w, img_h) = state.display_image_size();
+    let m = state.metrics();
+    let win_w = m.total_w(img_w);
+    let win_h = m.total_h(img_h);
+    let bmi = pin_bitmap_info(win_w, win_h);
 
     let screen_dc = GetDC(HWND::default());
     let mem_dc = CreateCompatibleDC(screen_dc);
-    let mut bits = null_mut();
+    let mut bits = std::ptr::null_mut();
     if let Ok(bmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
         let prev = SelectObject(mem_dc, bmp);
-        std::ptr::copy_nonoverlapping(premul_bgra.as_ptr(), bits as *mut u8, premul_bgra.len());
+        let (win_w, win_h) = compose_pin_into_dib(state, img_w, img_h, allow_box, mem_dc, bits);
 
         let dst_pos = pos.unwrap_or_else(|| {
             let mut rc = RECT::default();
@@ -1256,7 +1322,6 @@ unsafe fn present_layered_pin(hwnd: HWND, state: &PinState, pos: Option<POINT>) 
             cy: win_h,
         };
         let src_pt = POINT { x: 0, y: 0 };
-        // 穿透时临时降低显示不透明度，解除穿透后沿用用户选择的数值。
         let click_through = (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0) != 0;
         let opacity = if click_through {
             state.opacity.min(70)
@@ -1266,9 +1331,7 @@ unsafe fn present_layered_pin(hwnd: HWND, state: &PinState, pos: Option<POINT>) 
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: (f32::from(opacity) * state.present_alpha)
-                .round()
-                .clamp(0.0, 255.0) as u8,
+            SourceConstantAlpha: (u16::from(opacity) * 255 / 100) as u8,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let _ = UpdateLayeredWindow(
@@ -1290,7 +1353,17 @@ unsafe fn present_layered_pin(hwnd: HWND, state: &PinState, pos: Option<POINT>) 
     let _ = ReleaseDC(HWND::default(), screen_dc);
 }
 
-/// 合成贴图边框和光晕的预乘 BGRA 图像。
+fn pin_chrome_colors() -> PinChromeColors {
+    PinChromeColors {
+        accent_on_dark: ACCENT_ON_DARK,
+        accent: ACCENT,
+        text_hint: TEXT_HINT,
+        text_secondary: TEXT_SECONDARY,
+        floating_bg: FLOATING_BG,
+        toolbar_icon: TOOLBAR_ICON,
+    }
+}
+
 fn compose_pin_card_premul(
     frame: &CapturedFrame,
     img_w: i32,
@@ -1300,288 +1373,23 @@ fn compose_pin_card_premul(
     hovered: bool,
     force_bilinear: bool,
 ) -> (i32, i32, Vec<u8>) {
-    let m = PinChromeMetrics::for_style(elevated_card);
-    let win_w = m.total_w(img_w);
-    let win_h = m.total_h(img_h);
-    let w_usize = win_w as usize;
-    let h_usize = win_h as usize;
-    let mut buf = vec![0u8; w_usize * h_usize * 4];
-
-    let card_x = m.shadow_x;
-    let card_y = m.shadow_top;
-    let card_w = img_w + m.mat_pad * 2;
-    let card_h = img_h + m.mat_pad * 2;
-    let card_cx = card_x as f32 + card_w as f32 * 0.5;
-    let card_cy = card_y as f32 + card_h as f32 * 0.5;
-    let card_hx = card_w as f32 * 0.5 - m.card_radius;
-    let card_hy = card_h as f32 * 0.5 - m.card_radius;
-
-    let img_x = m.img_offset_x();
-    let img_y = m.img_offset_y();
-
-    let use_accent_glow = elevated_card && topmost;
-    let (border, border_alpha) = if hovered {
-        (ACCENT_ON_DARK, 0.98)
-    } else if use_accent_glow {
-        (ACCENT, 0.94)
-    } else if topmost {
-        (TEXT_HINT, 0.80)
-    } else {
-        (TEXT_SECONDARY, 0.72)
-    };
-
-    let (glow, glow_peak, glow_sigma) = if use_accent_glow {
-        if hovered {
-            (ACCENT_ON_DARK, 0.60, 5.1)
-        } else {
-            (ACCENT, 0.48, 4.7)
-        }
-    } else if elevated_card {
-        (FLOATING_BG, 0.28, 4.8)
-    } else {
-        (TOOLBAR_ICON, 0.20, 3.4)
-    };
-    let dark_ambient_peak = if use_accent_glow { 0.14f32 } else { 0.0f32 };
-
-    // 第一阶段：绘制外圈柔和外发光投影与紧贴截图的 1px 精致边框（跳过内部截图区，零多余开销）。
-    for py in 0..win_h {
-        let fy = py as f32 + 0.5;
-        let dy_card = (fy - card_cy).abs() - card_hy;
-        let dy_amb = (fy - (card_cy + 1.5)).abs() - card_hy;
-        let row_off = py as usize * w_usize;
-        let in_img_y = py >= img_y && py < img_y + img_h;
-
-        for px in 0..win_w {
-            if in_img_y && px >= img_x && px < img_x + img_w {
-                continue;
-            }
-            let fx = px as f32 + 0.5;
-            let dx_card = (fx - card_cx).abs() - card_hx;
-            let d_card = sd_rounded_box(dx_card, dy_card, m.card_radius);
-            let card_cov = (0.5 - d_card).clamp(0.0, 1.0);
-
-            let mut dst_r = 0.0f32;
-            let mut dst_g = 0.0f32;
-            let mut dst_b = 0.0f32;
-            let mut dst_a = 0.0f32;
-
-            if card_cov < 1.0 {
-                let d_out = d_card.max(0.0);
-                // 先铺一层极淡的深色环境影，确保贴在纯白底色网页上也能保持轻盈层次感。
-                if dark_ambient_peak > 0.0 {
-                    let d_amb = sd_rounded_box(dx_card, dy_amb, m.card_radius).max(0.0);
-                    let aa = dark_ambient_peak * (-(d_amb / 4.2).powf(1.6)).exp();
-                    if aa > 0.002 {
-                        dst_r = f32::from(FLOATING_BG.r) * aa;
-                        dst_g = f32::from(FLOATING_BG.g) * aa;
-                        dst_b = f32::from(FLOATING_BG.b) * aa;
-                        dst_a = aa;
-                    }
-                }
-                // 再叠加主题光晕或中性投影。
-                let ga = glow_peak * (-(d_out / glow_sigma).powf(1.55)).exp();
-                if ga > 0.002 {
-                    let inv = 1.0 - ga;
-                    dst_r = f32::from(glow.r) * ga + dst_r * inv;
-                    dst_g = f32::from(glow.g) * ga + dst_g * inv;
-                    dst_b = f32::from(glow.b) * ga + dst_b * inv;
-                    dst_a = ga + dst_a * inv;
-                }
-            }
-
-            if card_cov > 0.0 {
-                let ba = border_alpha * card_cov;
-                let inv_b = 1.0 - ba;
-                dst_r = f32::from(border.r) * ba + dst_r * inv_b;
-                dst_g = f32::from(border.g) * ba + dst_g * inv_b;
-                dst_b = f32::from(border.b) * ba + dst_b * inv_b;
-                dst_a = ba + dst_a * inv_b;
-            }
-
-            if dst_a > 0.001 {
-                let idx = (row_off + px as usize) * 4;
-                let a_u8 = (dst_a * 255.0).round().clamp(0.0, 255.0) as u8;
-                buf[idx] = dst_b.round().clamp(0.0, a_u8 as f32) as u8;
-                buf[idx + 1] = dst_g.round().clamp(0.0, a_u8 as f32) as u8;
-                buf[idx + 2] = dst_r.round().clamp(0.0, a_u8 as f32) as u8;
-                buf[idx + 3] = a_u8;
-            }
-        }
-    }
-
-    // 第二阶段：将截图原像素完整绘制进内框（1:1 原尺寸走高速直拷，缩放走双线性插值），零裁切零留白。
-    let src_w = frame.width() as usize;
-    let src_h = frame.height() as usize;
-    let is_identity = src_w as i32 == img_w && src_h as i32 == img_h;
-    let scale_x = src_w as f32 / img_w.max(1) as f32;
-    let scale_y = src_h as f32 / img_h.max(1) as f32;
-
-    for iy in 0..img_h {
-        let py = img_y + iy;
-        let row_dst = py as usize * w_usize;
-        if is_identity {
-            let src_row = &frame.bgra[iy as usize * src_w * 4..(iy as usize + 1) * src_w * 4];
-            for (ix, s) in src_row.as_chunks::<4>().0.iter().enumerate() {
-                let idx = (row_dst + img_x as usize + ix) * 4;
-                alpha_blend_over(&mut buf[idx..idx + 4], [s[0], s[1], s[2], s[3]]);
-            }
-        } else if !force_bilinear && should_use_box_downscale(src_w, src_h, img_w, img_h) {
-            // 缩小到原尺寸 0.5 倍以下时先用盒式区域平均抑制摩尔纹与文字断笔，再做 alpha 混合。
-            for ix in 0..img_w {
-                let (sb, sg, sr, sa) =
-                    sample_box_bgra(&frame.bgra, src_w, src_h, ix, iy, scale_x, scale_y);
-                let idx = (row_dst + (img_x + ix) as usize) * 4;
-                alpha_blend_over(&mut buf[idx..idx + 4], [sb, sg, sr, sa]);
-            }
-        } else {
-            for ix in 0..img_w {
-                let (sb, sg, sr, sa) =
-                    sample_bilinear_bgra(&frame.bgra, src_w, src_h, ix, iy, scale_x, scale_y);
-                let idx = (row_dst + (img_x + ix) as usize) * 4;
-                alpha_blend_over(&mut buf[idx..idx + 4], [sb, sg, sr, sa]);
-            }
-        }
-    }
-
-    (win_w, win_h, buf)
-}
-
-#[inline]
-fn sd_rounded_box(dx: f32, dy: f32, radius: f32) -> f32 {
-    let ox = dx.max(0.0);
-    let oy = dy.max(0.0);
-    let outside = (ox * ox + oy * oy).sqrt();
-    let inside = dx.max(dy).min(0.0);
-    outside + inside - radius
-}
-
-#[inline]
-fn sample_bilinear_bgra(
-    src: &[u8],
-    src_w: usize,
-    src_h: usize,
-    dx: i32,
-    dy: i32,
-    scale_x: f32,
-    scale_y: f32,
-) -> (u8, u8, u8, u8) {
-    let fx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (src_w - 1) as f32);
-    let fy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (src_h - 1) as f32);
-    let x0 = fx.floor() as usize;
-    let y0 = fy.floor() as usize;
-    let x1 = (x0 + 1).min(src_w - 1);
-    let y1 = (y0 + 1).min(src_h - 1);
-    let tx = fx - x0 as f32;
-    let ty = fy - y0 as f32;
-    let w00 = (1.0 - tx) * (1.0 - ty);
-    let w10 = tx * (1.0 - ty);
-    let w01 = (1.0 - tx) * ty;
-    let w11 = tx * ty;
-
-    let i00 = (y0 * src_w + x0) * 4;
-    let i10 = (y0 * src_w + x1) * 4;
-    let i01 = (y1 * src_w + x0) * 4;
-    let i11 = (y1 * src_w + x1) * 4;
-
-    let b = src[i00] as f32 * w00
-        + src[i10] as f32 * w10
-        + src[i01] as f32 * w01
-        + src[i11] as f32 * w11;
-    let g = src[i00 + 1] as f32 * w00
-        + src[i10 + 1] as f32 * w10
-        + src[i01 + 1] as f32 * w01
-        + src[i11 + 1] as f32 * w11;
-    let r = src[i00 + 2] as f32 * w00
-        + src[i10 + 2] as f32 * w10
-        + src[i01 + 2] as f32 * w01
-        + src[i11 + 2] as f32 * w11;
-    let a = src[i00 + 3] as f32 * w00
-        + src[i10 + 3] as f32 * w10
-        + src[i01 + 3] as f32 * w01
-        + src[i11 + 3] as f32 * w11;
-    (
-        b.round().clamp(0.0, 255.0) as u8,
-        g.round().clamp(0.0, 255.0) as u8,
-        r.round().clamp(0.0, 255.0) as u8,
-        a.round().clamp(0.0, 255.0) as u8,
-    )
-}
-
-fn should_use_box_downscale(src_w: usize, src_h: usize, dst_w: i32, dst_h: i32) -> bool {
-    (dst_w.max(1) as usize).saturating_mul(2) < src_w
-        || (dst_h.max(1) as usize).saturating_mul(2) < src_h
-}
-
-/// 盒式区域平均滤波：对目标像素对应的源像素区域按预乘 alpha 求均值，避免透明边缘混入黑边。
-fn sample_box_bgra(
-    src: &[u8],
-    src_w: usize,
-    src_h: usize,
-    dx: i32,
-    dy: i32,
-    scale_x: f32,
-    scale_y: f32,
-) -> (u8, u8, u8, u8) {
-    let max_x = src_w.saturating_sub(1) as i32;
-    let max_y = src_h.saturating_sub(1) as i32;
-    let x0 = ((dx as f32 * scale_x).floor() as i32).clamp(0, max_x);
-    let x1 = (((dx + 1) as f32 * scale_x).ceil() as i32).clamp(x0 + 1, src_w as i32);
-    let y0 = ((dy as f32 * scale_y).floor() as i32).clamp(0, max_y);
-    let y1 = (((dy + 1) as f32 * scale_y).ceil() as i32).clamp(y0 + 1, src_h as i32);
-    let mut sb = 0u64;
-    let mut sg = 0u64;
-    let mut sr = 0u64;
-    let mut sa = 0u64;
-    let mut count = 0u64;
-    for py in y0..y1 {
-        for px in x0..x1 {
-            let i = (py as usize * src_w + px as usize) * 4;
-            let a = src[i + 3] as u64;
-            sb += src[i] as u64 * a;
-            sg += src[i + 1] as u64 * a;
-            sr += src[i + 2] as u64 * a;
-            sa += a;
-            count += 1;
-        }
-    }
-    let avg_a = sa / count.max(1);
-    let b = sb.checked_div(sa).map(|v| v as u8).unwrap_or(0);
-    let g = sg.checked_div(sa).map(|v| v as u8).unwrap_or(0);
-    let r = sr.checked_div(sa).map(|v| v as u8).unwrap_or(0);
-    (b, g, r, avg_a.min(255) as u8)
-}
-
-fn alpha_blend_over(dst: &mut [u8], src: [u8; 4]) {
-    let sa = src[3] as u32;
-    if sa == 255 {
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-        dst[3] = 255;
-        return;
-    }
-    if sa == 0 {
-        return;
-    }
-    let inv = 255 - sa;
-    dst[0] = ((src[0] as u32 * sa + dst[0] as u32 * inv) / 255) as u8;
-    dst[1] = ((src[1] as u32 * sa + dst[1] as u32 * inv) / 255) as u8;
-    dst[2] = ((src[2] as u32 * sa + dst[2] as u32 * inv) / 255) as u8;
-    dst[3] = 255;
-}
-
-/// 在保持宽高比不变的前提下满足最小短边尺寸（若超长边触及 max_long 则整体等比收敛，绝不拉伸）。
-fn aspect_min_display_size(w0: f32, h0: f32, min_short: f32, max_long: f32) -> (i32, i32) {
-    let w = w0.max(1.0);
-    let h = h0.max(1.0);
-    let mut factor = (min_short / w.min(h)).max(1.0);
-    if w.max(h) * factor > max_long.max(1.0) {
-        factor = factor.min(max_long.max(1.0) / w.max(h));
-    }
-    (
-        (w * factor).round().max(1.0) as i32,
-        (h * factor).round().max(1.0) as i32,
-    )
+    let (ww, wh, mut buf) = pin_compose::render_pin_chrome(
+        img_w,
+        img_h,
+        elevated_card,
+        topmost,
+        hovered,
+        pin_chrome_colors(),
+    );
+    pin_compose::composite_pin_image(
+        &mut buf,
+        frame,
+        img_w,
+        img_h,
+        elevated_card,
+        !force_bilinear,
+    );
+    (ww, wh, buf)
 }
 
 fn parse_hex_color(s: &str) -> Option<Rgba> {
@@ -1842,5 +1650,105 @@ mod tests {
         let mut half = [200u8, 200u8, 200u8, 255];
         super::alpha_blend_over(&mut half, [0, 0, 0, 128]);
         assert!(half[0] > 95 && half[0] < 105);
+    }
+
+    #[test]
+    #[ignore = "performance benchmark run explicitly"]
+    fn pin_stretch_blt_benchmark() {
+        use std::time::Instant;
+        let bounds = PhysicalRect::new(0, 0, 1920, 1080);
+        let mut pixels = vec![255u8; 1920 * 1080 * 4];
+        for y in 0..1080usize {
+            for x in 0..1920usize {
+                let i = (y * 1920 + x) * 4;
+                pixels[i] = (x % 251) as u8;
+                pixels[i + 1] = (y % 239) as u8;
+                pixels[i + 2] = ((x + y) % 233) as u8;
+                pixels[i + 3] = 255;
+            }
+        }
+        let frame = CapturedFrame::new(bounds, pixels).unwrap();
+        let prefs = PinPrefs {
+            elevated_card: true,
+            double_click: PinDoubleClick::Close,
+            default_topmost: true,
+        };
+        for scale in [1.0f32, 2.0, 0.4] {
+            let mut state = PinState::new(frame.clone(), prefs);
+            state.scale = scale;
+            let (img_w, img_h) = state.display_image_size();
+            let m = state.metrics();
+            let (win_w, win_h) = (m.total_w(img_w), m.total_h(img_h));
+            let bmi = pin_bitmap_info(win_w, win_h);
+            unsafe {
+                let screen_dc = GetDC(HWND::default());
+                let mem_dc = CreateCompatibleDC(screen_dc);
+                let mut bits = std::ptr::null_mut();
+                let bmp =
+                    CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+                let prev = SelectObject(mem_dc, bmp);
+
+                // 预热外框与源图缓存
+                let _ = compose_pin_into_dib(&state, img_w, img_h, false, mem_dc, bits);
+                let iters = 12;
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    let _ = compose_pin_into_dib(&state, img_w, img_h, false, mem_dc, bits);
+                }
+                let new_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+                // 落定后（含 <0.5 盒式分支）
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    let _ = compose_pin_into_dib(&state, img_w, img_h, true, mem_dc, bits);
+                }
+                let settle_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+                // 修改前：完整 CPU 外框 + 双线性（v1.0.2 滚动中间帧路径）与盒式路径
+                let t2 = Instant::now();
+                for _ in 0..iters {
+                    let _ = compose_pin_card_premul(
+                        &state.frame,
+                        img_w,
+                        img_h,
+                        true,
+                        true,
+                        false,
+                        true,
+                    );
+                }
+                let old_bilinear_ms = t2.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                let t3 = Instant::now();
+                for _ in 0..iters {
+                    let _ = compose_pin_card_premul(
+                        &state.frame,
+                        img_w,
+                        img_h,
+                        true,
+                        true,
+                        false,
+                        false,
+                    );
+                }
+                let old_box_ms = t3.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+                println!(
+                    "PIN_BENCH scale={scale:.1} dst={img_w}x{img_h} | 修改前(bilinear滚动帧)={old_bilinear_ms:.3}ms 修改前(盒式)={old_box_ms:.3}ms | 修改后(滚动帧)={new_ms:.3}ms 修改后(落定帧)={settle_ms:.3}ms"
+                );
+                if (scale - 2.0).abs() < 1e-4 {
+                    assert!(new_ms < 16.0, "2.0x frame too slow: {new_ms:.3}ms");
+                }
+                let alpha_idx = ((m.img_offset_y() + img_h / 2) as usize * win_w as usize
+                    + (m.img_offset_x() + img_w / 2) as usize)
+                    * 4
+                    + 3;
+                assert_eq!((*bits.add(alpha_idx)), 255);
+
+                SelectObject(mem_dc, prev);
+                let _ = DeleteObject(bmp);
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+            }
+        }
     }
 }

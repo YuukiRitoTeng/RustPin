@@ -3,6 +3,7 @@ pub mod color;
 pub mod error;
 pub mod frame;
 pub mod geometry;
+pub mod pin_compose;
 
 pub use color::Rgba;
 pub use error::CoreError;
