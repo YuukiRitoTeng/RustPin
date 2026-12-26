@@ -745,7 +745,12 @@ pub fn render_monitor_incremental(
         state.initialized = false;
         return RenderOutput {
             texts: Vec::new(),
-            dirty_rects: vec![PhysicalRect::new(0, 0, mb.width, mb.height)],
+            dirty_rects: vec![PhysicalRect::new(
+                0,
+                0,
+                monitor.bounds.width,
+                monitor.bounds.height,
+            )],
             full_redraw: true,
         };
     }

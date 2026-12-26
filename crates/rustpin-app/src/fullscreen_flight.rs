@@ -21,11 +21,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, RegisterClassW, SetTimer,
     ShowWindow, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_TIMER,
-    WM_USER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_TIMER, WM_USER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::floating_ui::{scale_for_point, track_mouse_leave};
+use crate::floating_ui::{scale_for_point, track_mouse_leave, WM_MOUSELEAVE};
 use crate::motion::{
     FLIGHT_CORNER_DP, FLIGHT_EXIT, FLIGHT_LAND, FLIGHT_MARGIN_DP, FLIGHT_STAY_MS,
     FLIGHT_THUMB_WIDTH_RATIO,
@@ -419,7 +419,7 @@ pub fn start_flight(
             None,
         )?
     };
-    unsafe { crate::floating_ui::exclude_window_from_capture(hwnd) };
+    crate::floating_ui::exclude_window_from_capture(hwnd);
     let src = unsafe { HalfSource::from_frame(&frame)? };
     let canvas = unsafe {
         FlightCanvas::new(
@@ -555,7 +555,7 @@ fn begin_exit(hwnd: HWND) {
         if let Some(st) = slot.borrow_mut().as_mut().filter(|s| s.hwnd == hwnd) {
             let _ = KillTimer(hwnd, TIMER_FLIGHT_STAY);
             let now = Instant::now();
-            let slide = f64::from(st.target_rect.width + st.margin_px * 3);
+            let slide = f64::from(st.target_rect.width as i32 + st.margin_px * 3);
             st.phase = FlightPhase::Exit;
             st.exit_start = now;
             st.exit_x = Animated::new(0.0, slide, FLIGHT_EXIT, 0.0);
@@ -593,7 +593,7 @@ unsafe extern "system" fn flight_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
+            let _ = BeginPaint(hwnd, &mut ps);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
