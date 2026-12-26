@@ -149,6 +149,8 @@ pub struct AppConfig {
     pub update_retry_at: u64,
     pub update_failures: u8,
     pub show_shortcut_guide: bool,
+    pub ui_animation: bool,
+    pub glass_effect: bool,
     pub default_window_snap: bool,
     pub history_limit: usize,
     /// 所有可配置全局快捷键默认不绑定；Win+Shift+S 由独立系统截图钩子处理。
@@ -207,6 +209,8 @@ impl Default for AppConfig {
             update_retry_at: 0,
             update_failures: 0,
             show_shortcut_guide: true,
+            ui_animation: true,
+            glass_effect: true,
             default_window_snap: false,
             history_limit: 50,
             hotkey_capture: String::new(),
@@ -605,6 +609,8 @@ impl AppConfig {
             "show_shortcut_guide = {}\n",
             self.show_shortcut_guide
         ));
+        out.push_str(&format!("ui_animation = {}\n", self.ui_animation));
+        out.push_str(&format!("glass_effect = {}\n", self.glass_effect));
         out.push_str(&format!(
             "default_window_snap = {}\n",
             self.default_window_snap
@@ -769,6 +775,16 @@ impl AppConfig {
                 "show_shortcut_guide" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.show_shortcut_guide = b;
+                    }
+                }
+                "ui_animation" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.ui_animation = b;
+                    }
+                }
+                "glass_effect" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.glass_effect = b;
                     }
                 }
                 "default_window_snap" => {
@@ -1543,6 +1559,8 @@ mod tests {
             update_retry_at: 1_700_003_600,
             update_failures: 2,
             show_shortcut_guide: false,
+            ui_animation: false,
+            glass_effect: false,
             default_window_snap: true,
             history_limit: 80,
             hotkey_capture: "Ctrl+Alt+A".into(),

@@ -434,7 +434,7 @@ pub(super) fn draw_toolbar(
     let btn_radius = theme.btn_radius;
 
     surface.draw_soft_shadow(bar_local, radius, (3.0 * scale).round() as i32);
-    surface.fill_rounded_rect(bar_local, radius, TOOLBAR_BG);
+    surface.fill_panel_bg(bar_local, radius, 12.0 * scale, TOOLBAR_BG);
     surface.stroke_rounded_rect(bar_local, radius, theme.border_width, TOOLBAR_BORDER);
 
     // 左侧 6 点抓手装饰。
@@ -869,7 +869,7 @@ pub(super) fn draw_style_bar(
     let swatch_r = 7.0 * scale;
 
     surface.draw_soft_shadow(bar_local, radius, (2.5 * scale).round() as i32);
-    surface.fill_rounded_rect(bar_local, radius, TOOLBAR_BG);
+    surface.fill_panel_bg(bar_local, radius, 12.0 * scale, TOOLBAR_BG);
     surface.stroke_rounded_rect(bar_local, radius, 1.0, TOOLBAR_BORDER);
 
     let div_y = bar_local.y + (8.0 * scale).round() as i32;

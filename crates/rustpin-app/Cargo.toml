@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 rustpin-core.workspace = true
+rustpin-motion.workspace = true
 rustpin-platform.workspace = true
 rustpin-capture.workspace = true
 rustpin-ocr.workspace = true

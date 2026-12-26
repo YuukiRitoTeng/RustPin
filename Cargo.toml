@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/rustpin-core",
+    "crates/rustpin-motion",
     "crates/rustpin-platform",
     "crates/rustpin-capture",
     "crates/rustpin-ocr",
@@ -17,6 +18,7 @@ license = "MIT"
 
 [workspace.dependencies]
 rustpin-core = { path = "crates/rustpin-core" }
+rustpin-motion = { path = "crates/rustpin-motion" }
 rustpin-platform = { path = "crates/rustpin-platform" }
 rustpin-capture = { path = "crates/rustpin-capture" }
 rustpin-ocr = { path = "crates/rustpin-ocr" }
@@ -37,6 +39,9 @@ panic = "abort"
 
 # 像素编解码与拼接热点保留最高速度优化，其余 UI/控制模块优先压减体积
 [profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.rustpin-core]
 opt-level = 3
 
 [profile.release.package.fdeflate]

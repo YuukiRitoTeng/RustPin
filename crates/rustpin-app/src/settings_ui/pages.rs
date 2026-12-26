@@ -160,8 +160,8 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
     let s = ctx.scale();
     let cfg = view.config;
 
-    // 卡片 1：截图检测与引导
-    let card1_h = pt.card_pad_y * 2 + pt.row_h * 2;
+    // 卡片 1：截图检测、动画与毛玻璃引导
+    let card1_h = pt.card_pad_y * 2 + pt.row_h * 4;
     draw_panel_card(
         ctx.surface,
         PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card1_h as u32),
@@ -175,6 +175,24 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
         true,
         cfg.show_shortcut_guide,
         ControlId::CheckShowGuide,
+        true,
+    );
+    ry += pt.row_h;
+    ctx.checkbox_row(
+        ry,
+        "启用界面弹簧动画（工具栏弹入、贴图缩放与通知滑入滑出）",
+        false,
+        cfg.ui_animation,
+        ControlId::CheckUiAnimation,
+        true,
+    );
+    ry += pt.row_h;
+    ctx.checkbox_row(
+        ry,
+        "启用截图界面毛玻璃背景（工具栏、样式条与提示气泡）",
+        false,
+        cfg.glass_effect,
+        ControlId::CheckGlassEffect,
         true,
     );
     ry += pt.row_h;

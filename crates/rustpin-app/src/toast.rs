@@ -11,18 +11,19 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use rustpin_core::{PhysicalPoint, PhysicalRect};
+use rustpin_motion::{Animated, GENTLE};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, KillTimer,
-    PostMessageW, RegisterClassW, SetLayeredWindowAttributes, SetTimer, ShowWindow,
+    PostMessageW, RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
     SystemParametersInfoW, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, LWA_ALPHA, SM_CXSCREEN,
-    SM_CYSCREEN, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::floating_ui::{
@@ -40,6 +41,7 @@ use crate::theme::{
 
 const TOAST_CLASS: windows::core::PCWSTR = w!("RustPin.FloatingToastWindow");
 const TIMER_DISMISS: usize = 1;
+const TIMER_ANIM: usize = 2;
 const DISMISS_MS: u32 = 4500;
 static REGISTER_TOAST: Once = Once::new();
 
@@ -56,6 +58,16 @@ impl ToastAction {
     }
 }
 
+struct ToastAnim {
+    start: Instant,
+    offset_x: Animated,
+    alpha: Animated,
+    target_x: i32,
+    target_y: i32,
+    slide_px: f64,
+    closing: bool,
+}
+
 struct ToastState {
     hwnd: HWND,
     width: i32,
@@ -69,6 +81,7 @@ struct ToastState {
     hovered: bool,
     close_hovered: bool,
     tracking: bool,
+    anim: Option<ToastAnim>,
 }
 
 /// 计算通知卡片右上角关闭按钮区域（位于标题行右侧、副标题行上方，互不遮挡）。
@@ -160,7 +173,7 @@ fn show_toast_positioned(
 
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             TOAST_CLASS,
             w!("RustPin 通知"),
             WS_POPUP,
@@ -193,11 +206,26 @@ fn show_toast_positioned(
         hovered: false,
         close_hovered: false,
         tracking: false,
+        anim: if crate::motion::animations_enabled() {
+            Some(ToastAnim {
+                start: Instant::now(),
+                offset_x: Animated::new((36.0 * scale) as f64, 0.0, GENTLE, 0.0),
+                alpha: Animated::new(0.0, 1.0, GENTLE, 0.0),
+                target_x: x,
+                target_y: y,
+                slide_px: (36.0 * scale) as f64,
+                closing: false,
+            })
+        } else {
+            None
+        },
     };
     ACTIVE_TOAST.with(|slot| *slot.borrow_mut() = Some(state));
 
     unsafe {
+        step_toast_anim(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        step_toast_anim(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
         SetTimer(hwnd, TIMER_DISMISS, dismiss_ms, None);
     }
@@ -237,6 +265,135 @@ fn reveal_in_explorer(path: &Path) {
     let mut arg = String::from("/select,");
     arg.push_str(&path.to_string_lossy());
     let _ = Command::new("explorer.exe").arg(arg).spawn();
+}
+
+unsafe fn apply_toast_frame(hwnd: HWND, x: i32, y: i32, alpha: u8) {
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        x,
+        y,
+        0,
+        0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+}
+
+fn destroy_toast_hwnd(hwnd: HWND) {
+    let old = ACTIVE_TOAST.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_some_and(|s| s.hwnd == hwnd) {
+            guard.take()
+        } else {
+            None
+        }
+    });
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_DISMISS);
+        let _ = KillTimer(hwnd, TIMER_ANIM);
+        let _ = DestroyWindow(hwnd);
+    }
+    drop(old);
+}
+
+fn start_toast_exit(hwnd: HWND) {
+    if !crate::motion::animations_enabled() {
+        destroy_toast_hwnd(hwnd);
+        return;
+    }
+    let mut immediate = false;
+    ACTIVE_TOAST.with(|slot| {
+        if let Some(st) = slot.borrow_mut().as_mut().filter(|s| s.hwnd == hwnd) {
+            match &mut st.anim {
+                Some(anim) if !anim.closing => {
+                    anim.closing = true;
+                    let t_now = anim.start.elapsed().as_secs_f64();
+                    anim.offset_x.retarget(anim.slide_px, t_now);
+                    anim.alpha.retarget(0.0, t_now);
+                }
+                Some(_) => {}
+                None => {
+                    st.anim = Some(ToastAnim {
+                        start: Instant::now(),
+                        offset_x: Animated::new(0.0, 0.0, GENTLE, 0.0),
+                        alpha: Animated::new(1.0, 0.0, GENTLE, 0.0),
+                        target_x: 0,
+                        target_y: 0,
+                        slide_px: (36.0 * st.scale) as f64,
+                        closing: true,
+                    });
+                    if let Some(a) = &mut st.anim {
+                        // 记录当前窗口位置作为滑出起点
+                        let mut rc = RECT::default();
+                        if unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rc)
+                        }
+                        .is_ok()
+                        {
+                            a.target_x = rc.left;
+                            a.target_y = rc.top;
+                        }
+                        a.offset_x.retarget(a.slide_px, 0.0);
+                    }
+                }
+            }
+        } else {
+            immediate = true;
+        }
+    });
+    if immediate {
+        destroy_toast_hwnd(hwnd);
+        return;
+    }
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_DISMISS);
+        SetTimer(hwnd, TIMER_ANIM, 8, None);
+        step_toast_anim(hwnd);
+    }
+}
+
+unsafe fn step_toast_anim(hwnd: HWND) {
+    let mut frame: Option<(i32, i32, u8)> = None;
+    let mut close_now = false;
+    ACTIVE_TOAST.with(|slot| {
+        if let Some(st) = slot.borrow_mut().as_mut().filter(|s| s.hwnd == hwnd) {
+            if let Some(anim) = &mut st.anim {
+                let now = anim.start.elapsed().as_secs_f64();
+                let settled = anim.offset_x.settled_with(now, 0.4, 2.0)
+                    && anim.alpha.settled_with(now, 0.004, 0.02);
+                if settled && anim.closing {
+                    close_now = true;
+                    return;
+                }
+                if settled {
+                    let tx = anim.target_x;
+                    let ty = anim.target_y;
+                    st.anim = None;
+                    frame = Some((tx, ty, 255));
+                } else {
+                    let off = anim.offset_x.value(now).round() as i32;
+                    let al = (anim.alpha.value(now).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    frame = Some((anim.target_x + off, anim.target_y, al));
+                }
+            }
+        }
+    });
+    if close_now {
+        destroy_toast_hwnd(hwnd);
+        return;
+    }
+    if let Some((x, y, a)) = frame {
+        apply_toast_frame(hwnd, x, y, a);
+        let running = ACTIVE_TOAST.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|s| s.hwnd == hwnd && s.anim.is_some())
+        });
+        if !running {
+            let _ = KillTimer(hwnd, TIMER_ANIM);
+        }
+    }
 }
 
 fn render_toast(st: &mut ToastState, hdc: HDC) {
@@ -433,7 +590,7 @@ unsafe extern "system" fn toast_wnd_proc(
                     .is_some_and(|st| close_button_rect(st.width, st.scale).contains(pt))
             });
             if hit_close {
-                close_toast();
+                start_toast_exit(hwnd);
                 return LRESULT(0);
             }
             let action = ACTIVE_TOAST
@@ -450,14 +607,19 @@ unsafe extern "system" fn toast_wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            close_toast();
+            start_toast_exit(hwnd);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_DISMISS => {
-            close_toast();
+            start_toast_exit(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_ANIM => {
+            step_toast_anim(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_ANIM);
             crate::memory::reclaim_after_transient_close();
             LRESULT(0)
         }

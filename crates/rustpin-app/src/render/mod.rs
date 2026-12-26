@@ -9,11 +9,15 @@
 //! - [`overlays`]：选区边框/手柄/尺寸胶囊、自动避让快捷键提示卡、像素放大镜与屏幕像素标尺。
 
 mod color_picker;
+mod glass;
 mod overlays;
 mod surface;
 mod toolbar;
 
 pub(crate) use crate::icons::draw_toolbar_icon;
+use crate::motion::ToolbarMotionFrame;
+pub(crate) use glass::GlassCache;
+use glass::{glass_sample_bounds, GlassSource};
 pub(crate) use overlays::compute_region_pill_local_rect;
 pub(crate) use surface::Surface;
 pub(crate) use toolbar::{draw_chevron, draw_toolbar_grip};
@@ -102,6 +106,16 @@ pub struct RenderOutput {
     pub full_redraw: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RenderVisuals {
+    pub glass: bool,
+    pub motion: Option<ToolbarMotionFrame>,
+}
+
+fn active_motion_of(visuals: RenderVisuals) -> Option<ToolbarMotionFrame> {
+    visuals.motion.filter(|m| !m.is_identity())
+}
+
 const LAYER_COUNT: usize = 10;
 const LAYER_CANVAS: usize = 0;
 const LAYER_REGION: usize = 1;
@@ -153,8 +167,10 @@ enum LayerKey {
         rect: PhysicalRect,
         selected: SystemSnipAction,
         hovered: Option<SystemSnipAction>,
+        motion: Option<ToolbarMotionFrame>,
     },
     Toolbar {
+        motion: Option<ToolbarMotionFrame>,
         bar_rect: PhysicalRect,
         active_tool: Option<ToolKind>,
         arrow_group_tool: ToolKind,
@@ -170,6 +186,7 @@ enum LayerKey {
         qr_copied: bool,
     },
     StyleBar {
+        motion: Option<ToolbarMotionFrame>,
         bar_rect: PhysicalRect,
         tool: ToolKind,
         hovered_style: Option<StyleWidget>,
@@ -264,12 +281,154 @@ impl Default for MonitorRenderState {
     }
 }
 
+/// 工具栏运动簇的局部外包矩形（包含未偏移与偏移后位置，供离屏副本与脏区裁剪共用）。
+fn toolbar_motion_union(
+    session: &CaptureSession,
+    mb: PhysicalRect,
+    scale: f32,
+    motion: ToolbarMotionFrame,
+) -> Option<PhysicalRect> {
+    let mon_local = PhysicalRect::new(0, 0, mb.width, mb.height);
+    let mut base: Vec<PhysicalRect> = Vec::new();
+    if let Some(bar) = session.system_snip_layout() {
+        if bar.rect.intersect(&mb).is_some() {
+            push_clamped(
+                &mut base,
+                shadow_bounds(
+                    PhysicalRect::new(
+                        bar.rect.x - mb.x,
+                        bar.rect.y - mb.y,
+                        bar.rect.width,
+                        bar.rect.height,
+                    ),
+                    (3.0 * scale).round() as i32,
+                ),
+                mon_local,
+            );
+            if let Some((tip_rect, _)) = system_snip_tooltip(session, mb, scale) {
+                push_clamped(
+                    &mut base,
+                    shadow_bounds(tip_rect, (2.5 * scale).round() as i32),
+                    mon_local,
+                );
+            }
+        }
+    } else if session.selection.is_some() {
+        if let Some(layout) = session.toolbar_layout() {
+            if layout.bar_rect.intersect(&mb).is_some() {
+                collect_toolbar_bounds(session, &layout, mb, scale, mon_local, &mut base);
+            }
+        }
+        if let Some(layout) = session.style_bar_layout() {
+            if layout.bar_rect.intersect(&mb).is_some() {
+                collect_style_bar_bounds(
+                    &layout,
+                    session.popup_layout().as_ref(),
+                    mb,
+                    scale,
+                    mon_local,
+                    &mut base,
+                );
+            }
+        }
+    }
+    let mut result: Option<PhysicalRect> = None;
+    for r in base {
+        for cand in [
+            r,
+            PhysicalRect::new(r.x + motion.dx, r.y + motion.dy, r.width, r.height),
+        ] {
+            if let Some(c) = cand.intersect(&mon_local) {
+                result = Some(match result {
+                    Some(u) => u.union(&c),
+                    None => c,
+                });
+            }
+        }
+    }
+    result
+}
+
+/// 统一绘制截图工具栏簇（样式条 + 主工具栏，或 Win+Shift+S 顶栏）。
+/// 有运动偏移/透明度时在干净底图的离屏副本上绘制后整体淡入合成，保证全量与增量像素一致。
+fn draw_toolbar_cluster(
+    surface: &mut Surface<'_>,
+    session: &CaptureSession,
+    mb: PhysicalRect,
+    scale: f32,
+    motion: Option<ToolbarMotionFrame>,
+    texts: &mut Vec<TextRun>,
+) {
+    let Some(m) = motion.filter(|m| !m.is_identity()) else {
+        if session.selection.is_some() {
+            // 先画样式条再画主工具栏，保持原遮挡与文字顺序。
+            draw_style_bar(surface, session, mb, scale, texts);
+            draw_toolbar(surface, session, mb, scale, texts);
+        }
+        draw_system_snip_toolbar(surface, session, mb, scale, texts);
+        return;
+    };
+    let Some(region) = toolbar_motion_union(session, mb, scale, m) else {
+        return;
+    };
+    let (w, h) = (surface.width, surface.height);
+    let rx = region.x.max(0) as usize;
+    let ry = region.y.max(0) as usize;
+    let rw = (region.width as usize).min(w.saturating_sub(rx));
+    let rh = (region.height as usize).min(h.saturating_sub(ry));
+    if rw == 0 || rh == 0 {
+        return;
+    }
+    let mut scratch = vec![0u8; w * h * 4];
+    for row in 0..rh {
+        let src_off = ((ry + row) * w + rx) * 4;
+        scratch[src_off..src_off + rw * 4]
+            .copy_from_slice(&surface.bgra[src_off..src_off + rw * 4]);
+    }
+    {
+        let mut ps = Surface {
+            width: w,
+            height: h,
+            bgra: &mut scratch,
+            glass: surface.glass,
+        };
+        let shifted_mb = PhysicalRect::new(mb.x - m.dx, mb.y - m.dy, mb.width, mb.height);
+        let mut ptexts = Vec::with_capacity(8);
+        if session.system_snip_layout().is_some() {
+            draw_system_snip_toolbar(&mut ps, session, shifted_mb, scale, &mut ptexts);
+        } else if session.selection.is_some() {
+            draw_style_bar(&mut ps, session, shifted_mb, scale, &mut ptexts);
+            draw_toolbar(&mut ps, session, shifted_mb, scale, &mut ptexts);
+        }
+        for mut run in ptexts {
+            run.color.a = ((u32::from(run.color.a) * u32::from(m.alpha) + 127) / 255) as u8;
+            texts.push(run);
+        }
+    }
+    let inv = 255u32 - u32::from(m.alpha);
+    let a = u32::from(m.alpha);
+    for row in 0..rh {
+        let off = ((ry + row) * w + rx) * 4;
+        for i in (0..rw * 4).step_by(4) {
+            let d = &mut surface.bgra[off + i..off + i + 4];
+            let s = &scratch[off + i..off + i + 4];
+            d[0] = ((u32::from(s[0]) * a + u32::from(d[0]) * inv + 127) / 255) as u8;
+            d[1] = ((u32::from(s[1]) * a + u32::from(d[1]) * inv + 127) / 255) as u8;
+            d[2] = ((u32::from(s[2]) * a + u32::from(d[2]) * inv + 127) / 255) as u8;
+            d[3] = 255;
+        }
+    }
+}
+
 pub fn render_monitor(
     session: &CaptureSession,
     monitor: &MonitorInfo,
     cache: &MonitorCache,
     dst_bgra: &mut [u8],
+    visuals: RenderVisuals,
+    glass_cache: &GlassCache,
 ) -> Vec<TextRun> {
+    let active_motion = active_motion_of(visuals);
     let mb = monitor.bounds;
     let w = mb.width as usize;
     let h = mb.height as usize;
@@ -284,10 +443,17 @@ pub fn render_monitor(
         }
     }
 
+    let glass_src = visuals.glass.then(|| GlassSource {
+        snapshot: &session.snapshot,
+        sample_bounds: glass_sample_bounds(&session.snapshot, mb),
+        view_origin: rustpin_core::PhysicalPoint::new(mb.x, mb.y),
+        cache: glass_cache,
+    });
     let mut surface = Surface {
         width: w,
         height: h,
         bgra: dst_bgra,
+        glass: glass_src,
     };
     let mut texts = Vec::with_capacity(5);
 
@@ -308,12 +474,8 @@ pub fn render_monitor(
     }
     if session.selection.is_some() {
         draw_active_shape_handles(&mut surface, session, mb, scale, &mut texts);
-        // 先画样式条再画主工具栏：样式条翻到上方时不遮挡工具栏的提示气泡、下拉菜单和二维码卡片。
-        draw_style_bar(&mut surface, session, mb, scale, &mut texts);
-        draw_toolbar(&mut surface, session, mb, scale, &mut texts);
     }
-
-    draw_system_snip_toolbar(&mut surface, session, mb, scale, &mut texts);
+    draw_toolbar_cluster(&mut surface, session, mb, scale, active_motion, &mut texts);
 
     if session.show_ruler {
         draw_pixel_ruler(&mut surface, session, mb, scale, &mut texts);
@@ -395,7 +557,7 @@ fn draw_system_snip_toolbar(
     };
     let rect = local(bar.rect);
     surface.draw_soft_shadow(rect, theme.bar_radius, (3.0 * scale).round() as i32);
-    surface.fill_rounded_rect(rect, theme.bar_radius, TOOLBAR_BG);
+    surface.fill_panel_bg(rect, theme.bar_radius, 12.0 * scale, TOOLBAR_BG);
     surface.stroke_rounded_rect(rect, theme.bar_radius, theme.border_width, TOOLBAR_BORDER);
     draw_toolbar_grip(
         surface,
@@ -432,7 +594,10 @@ pub fn render_monitor_incremental(
     cache: &MonitorCache,
     dst_bgra: &mut [u8],
     state: &mut MonitorRenderState,
+    visuals: RenderVisuals,
+    glass_cache: &GlassCache,
 ) -> RenderOutput {
+    let active_motion = active_motion_of(visuals);
     let mb = monitor.bounds;
     let w = mb.width as usize;
     let h = mb.height as usize;
@@ -601,6 +766,7 @@ pub fn render_monitor_incremental(
         .filter(|bar| bar.rect.intersect(&mb).is_some())
     {
         curr_keys[LAYER_TOOLBAR] = LayerKey::SystemSnip {
+            motion: active_motion,
             rect: bar.rect,
             selected: bar.selected,
             hovered: bar.action_at(session.cursor),
@@ -646,6 +812,7 @@ pub fn render_monitor_incremental(
                         Default::default()
                     };
                 curr_keys[LAYER_TOOLBAR] = LayerKey::Toolbar {
+                    motion: active_motion,
                     bar_rect: layout.bar_rect,
                     active_tool: session.canvas.active_tool,
                     arrow_group_tool: session.arrow_group_tool,
@@ -692,6 +859,7 @@ pub fn render_monitor_incremental(
                         .unwrap_or(100);
                     let c = &session.canvas;
                     curr_keys[LAYER_STYLE_BAR] = LayerKey::StyleBar {
+                        motion: active_motion,
                         bar_rect: layout.bar_rect,
                         tool,
                         hovered_style: session.hovered_style,
@@ -839,9 +1007,15 @@ pub fn render_monitor_incremental(
         }
     }
 
+    if let Some(m) = active_motion {
+        if let Some(u) = toolbar_motion_union(session, mb, scale, m) {
+            push_clamped(&mut curr_rects[LAYER_TOOLBAR], u, mon_local);
+        }
+    }
+
     // 首帧未初始化时执行一次全屏渲染并保存状态。
     if !state.initialized {
-        let texts = render_monitor(session, monitor, cache, dst_bgra);
+        let texts = render_monitor(session, monitor, cache, dst_bgra, visuals, glass_cache);
         state.initialized = true;
         state.prev_highlight = curr_highlight;
         state.prev_keys = curr_keys;
@@ -946,10 +1120,17 @@ pub fn render_monitor_incremental(
         }
     }
 
+    let glass_src = visuals.glass.then(|| GlassSource {
+        snapshot: &session.snapshot,
+        sample_bounds: glass_sample_bounds(&session.snapshot, mb),
+        view_origin: rustpin_core::PhysicalPoint::new(mb.x, mb.y),
+        cache: glass_cache,
+    });
     let mut surface = Surface {
         width: w,
         height: h,
         bgra: dst_bgra,
+        glass: glass_src,
     };
 
     if redraw[LAYER_REGION] {
@@ -972,14 +1153,25 @@ pub fn render_monitor_incremental(
     if redraw[LAYER_SHAPE_HANDLES] && session.selection.is_some() {
         draw_active_shape_handles(&mut surface, session, mb, scale, &mut texts);
     }
-    if redraw[LAYER_STYLE_BAR] && session.selection.is_some() {
-        draw_style_bar(&mut surface, session, mb, scale, &mut texts);
-    }
-    if redraw[LAYER_TOOLBAR] {
-        if session.selection.is_some() {
-            draw_toolbar(&mut surface, session, mb, scale, &mut texts);
+    if active_motion.is_some() {
+        if redraw[LAYER_STYLE_BAR] || redraw[LAYER_TOOLBAR] {
+            if let Some(m) = active_motion {
+                if let Some(u) = toolbar_motion_union(session, mb, scale, m) {
+                    push_clamped(&mut dirty, u, mon_local);
+                }
+            }
+            draw_toolbar_cluster(&mut surface, session, mb, scale, active_motion, &mut texts);
         }
-        draw_system_snip_toolbar(&mut surface, session, mb, scale, &mut texts);
+    } else {
+        if redraw[LAYER_STYLE_BAR] && session.selection.is_some() {
+            draw_style_bar(&mut surface, session, mb, scale, &mut texts);
+        }
+        if redraw[LAYER_TOOLBAR] {
+            if session.selection.is_some() {
+                draw_toolbar(&mut surface, session, mb, scale, &mut texts);
+            }
+            draw_system_snip_toolbar(&mut surface, session, mb, scale, &mut texts);
+        }
     }
     if redraw[LAYER_RULER] && session.show_ruler {
         draw_pixel_ruler(&mut surface, session, mb, scale, &mut texts);
@@ -1310,9 +1502,25 @@ mod tests {
         let mut inc = vec![0u8; 1280 * 800 * 4];
         let mut full = vec![0u8; 1280 * 800 * 4];
         let mut state = MonitorRenderState::default();
+        let glass_cache = GlassCache::default();
         let mut check = |step: &str, session: &CaptureSession| {
-            let _ = render_monitor_incremental(session, &monitor, &cache, &mut inc, &mut state);
-            let _ = render_monitor(session, &monitor, &cache, &mut full);
+            let _ = render_monitor_incremental(
+                session,
+                &monitor,
+                &cache,
+                &mut inc,
+                &mut state,
+                RenderVisuals::default(),
+                &glass_cache,
+            );
+            let _ = render_monitor(
+                session,
+                &monitor,
+                &cache,
+                &mut full,
+                RenderVisuals::default(),
+                &glass_cache,
+            );
             if let Some(index) = inc.iter().zip(&full).position(|(a, b)| a != b) {
                 panic!(
                     "{step}: mismatch at pixel ({}, {}), channel {}: {} != {}",
@@ -1393,6 +1601,7 @@ mod tests {
         let mut inc_buf = vec![0u8; 1280 * 800 * 4];
         let mut ref_buf = vec![0u8; 1280 * 800 * 4];
         let mut state = MonitorRenderState::default();
+        let glass_cache = GlassCache::default();
 
         let assert_step = |step: &str,
                            session: &CaptureSession,
@@ -1400,8 +1609,23 @@ mod tests {
                            ref_buf: &mut [u8],
                            state: &mut MonitorRenderState| {
             let prev_snapshot = inc_buf.to_vec();
-            let out = render_monitor_incremental(session, &monitor, &cache, inc_buf, state);
-            let _ = render_monitor(session, &monitor, &cache, ref_buf);
+            let out = render_monitor_incremental(
+                session,
+                &monitor,
+                &cache,
+                inc_buf,
+                state,
+                RenderVisuals::default(),
+                &glass_cache,
+            );
+            let _ = render_monitor(
+                session,
+                &monitor,
+                &cache,
+                ref_buf,
+                RenderVisuals::default(),
+                &glass_cache,
+            );
             assert_eq!(inc_buf, ref_buf, "pixel mismatch at step: {step}");
 
             // 验证每一颗实际发生变化的像素均落入返回的 dirty_rects 中，保证局部 BitBlt 无残影。
@@ -1879,5 +2103,105 @@ mod tests {
         assert_eq!(texts.len(), 2);
         assert_eq!(texts[0].text, "lower-visible");
         assert_eq!(texts[1].text, "panel-own");
+    }
+
+    #[test]
+    fn glass_and_toolbar_motion_incremental_matches_full_render() {
+        let bounds = PhysicalRect::new(0, 0, 1280, 800);
+        let mut pixels = vec![0u8; 1280 * 800 * 4];
+        for y in 0..800usize {
+            for x in 0..1280usize {
+                let i = (y * 1280 + x) * 4;
+                pixels[i] = (x.wrapping_mul(7) % 251) as u8;
+                pixels[i + 1] = (y.wrapping_mul(11) % 239) as u8;
+                pixels[i + 2] = ((x + y) % 233) as u8;
+                pixels[i + 3] = 255;
+            }
+        }
+        let frame = CapturedFrame::new(bounds, pixels).unwrap();
+        let monitor = MonitorInfo {
+            id: 0,
+            name: "Glass".into(),
+            bounds,
+            dpi: 120,
+            is_primary: true,
+        };
+        let mut session = CaptureSession::new(
+            frame,
+            vec![monitor.clone()],
+            Vec::new(),
+            PhysicalPoint::new(300, 300),
+        );
+        session.selection = Some(PhysicalRect::new(180, 180, 760, 420));
+        session.canvas.active_tool = Some(ToolKind::Shape);
+        let cache = MonitorCache::build(&session.snapshot, &monitor);
+        let glass_cache = GlassCache::default();
+        let mut inc = vec![0u8; 1280 * 800 * 4];
+        let mut full = vec![0u8; 1280 * 800 * 4];
+        let mut state = MonitorRenderState::default();
+
+        let steps = [
+            ToolbarMotionFrame {
+                dx: 0,
+                dy: 10,
+                alpha: 40,
+            },
+            ToolbarMotionFrame {
+                dx: 3,
+                dy: 4,
+                alpha: 180,
+            },
+            ToolbarMotionFrame {
+                dx: 0,
+                dy: 0,
+                alpha: 255,
+            },
+        ];
+        for (idx, m) in steps.into_iter().enumerate() {
+            let visuals = RenderVisuals {
+                glass: true,
+                motion: Some(m),
+            };
+            let prev = inc.clone();
+            let out = render_monitor_incremental(
+                &session,
+                &monitor,
+                &cache,
+                &mut inc,
+                &mut state,
+                visuals,
+                &glass_cache,
+            );
+            let _ = render_monitor(&session, &monitor, &cache, &mut full, visuals, &glass_cache);
+            assert_eq!(inc, full, "glass/motion pixel mismatch at step {idx}");
+            for y in 0..800i32 {
+                for x in 0..1280i32 {
+                    let o = (y as usize * 1280 + x as usize) * 4;
+                    if inc[o..o + 4] != prev[o..o + 4] {
+                        assert!(
+                            out.dirty_rects
+                                .iter()
+                                .any(|r| r.contains(PhysicalPoint::new(x, y))),
+                            "step {idx}: changed pixel ({x},{y}) outside dirty_rects"
+                        );
+                    }
+                }
+            }
+        }
+
+        let plain = RenderVisuals {
+            glass: false,
+            motion: None,
+        };
+        let mut no_glass = vec![0u8; 1280 * 800 * 4];
+        let _ = render_monitor(
+            &session,
+            &monitor,
+            &cache,
+            &mut no_glass,
+            plain,
+            &glass_cache,
+        );
+        assert_ne!(inc, no_glass, "glass enabled should change toolbar pixels");
     }
 }

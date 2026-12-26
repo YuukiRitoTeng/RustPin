@@ -12,8 +12,10 @@ use std::mem::size_of;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Once;
+use std::time::Instant;
 
 use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect, Rgba};
+use rustpin_motion::{Animated, POP, SNAPPY};
 use rustpin_platform::{
     read_clipboard_content, save_png_with_dialog, write_image_to_clipboard,
     write_text_to_clipboard, ClipboardContent,
@@ -33,14 +35,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetCursorPos, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, IsWindow, IsWindowVisible,
-    LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu,
     UpdateLayeredWindow, CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE, HMENU, HTCAPTION, HTCLIENT,
     HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_SIZEALL, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNA,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, ULW_ALPHA, WM_ERASEBKGND,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_EX_LAYERED,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -53,6 +55,7 @@ pub const WM_PIN_ANNOTATE: u32 = WM_USER + 205;
 const PIN_CLASS: PCWSTR = w!("RustPin.PinWindow");
 const MAX_HISTORY: usize = 16;
 const THUMBNAIL_MAX_PX: i32 = 84;
+const TIMER_PIN_ANIM: usize = 91;
 
 const CMD_PIN_COPY: u32 = 2001;
 const CMD_PIN_SAVE: u32 = 2002;
@@ -245,9 +248,22 @@ pub fn active_pin_count() -> usize {
     ACTIVE_PINS.with(|v| v.borrow().len())
 }
 
+struct PinScaleAnim {
+    start: Instant,
+    scale_spring: Animated,
+    alpha_spring: Animated,
+    /// (光标屏幕 x, y, 光标处占贴图图像宽的分数 u, 高分数 v)
+    anchor: Option<(f64, f64, f64, f64)>,
+    center: (f64, f64),
+}
+
 struct PinState {
     frame: CapturedFrame,
     scale: f32,
+    target_scale: f32,
+    present_alpha: f32,
+    bilinear_only: bool,
+    anim: Option<PinScaleAnim>,
     opacity: u8,
     collapsed: bool,
     topmost: bool,
@@ -258,14 +274,18 @@ struct PinState {
 
 impl PinState {
     fn display_image_size(&self) -> (i32, i32) {
+        self.display_image_size_at(self.scale)
+    }
+
+    fn display_image_size_at(&self, scale: f32) -> (i32, i32) {
         let fw = self.frame.width() as f32;
         let fh = self.frame.height() as f32;
         if self.collapsed {
             let ratio = (THUMBNAIL_MAX_PX as f32 / fw.max(fh)).min(1.0);
             aspect_min_display_size(fw * ratio, fh * ratio, 24.0, THUMBNAIL_MAX_PX as f32)
         } else {
-            let w0 = fw * self.scale;
-            let h0 = fh * self.scale;
+            let w0 = fw * scale;
+            let h0 = fh * scale;
             aspect_min_display_size(w0, h0, 24.0, (w0.max(h0) * 4.0).max(1920.0))
         }
     }
@@ -288,9 +308,28 @@ pub fn spawn_pin_window(frame: CapturedFrame) -> Result<(), windows::core::Error
     let init_w = metrics.total_w(b.width as i32);
     let init_h = metrics.total_h(b.height as i32);
 
+    let anim_on = crate::motion::animations_enabled();
+    let center = (
+        f64::from(init_x) + f64::from(init_w) * 0.5,
+        f64::from(init_y) + f64::from(init_h) * 0.5,
+    );
     let state = Box::new(PinState {
         frame,
-        scale: 1.0,
+        scale: if anim_on { 0.92 } else { 1.0 },
+        target_scale: 1.0,
+        present_alpha: if anim_on { 0.0 } else { 1.0 },
+        bilinear_only: anim_on,
+        anim: if anim_on {
+            Some(PinScaleAnim {
+                start: Instant::now(),
+                scale_spring: Animated::new(0.92, 1.0, POP, 0.0),
+                alpha_spring: Animated::new(0.0, 1.0, POP, 0.0),
+                anchor: None,
+                center,
+            })
+        } else {
+            None
+        },
         opacity: MAX_PIN_OPACITY,
         collapsed: false,
         topmost: prefs.default_topmost,
@@ -340,6 +379,9 @@ pub fn spawn_pin_window(frame: CapturedFrame) -> Result<(), windows::core::Error
             }),
         );
         let _ = ShowWindow(hwnd, SW_SHOW);
+        if anim_on {
+            SetTimer(hwnd, TIMER_PIN_ANIM, 8, None);
+        }
     }
     ACTIVE_PINS.with(|v| v.borrow_mut().push(hwnd));
 
@@ -536,6 +578,10 @@ unsafe extern "system" fn pin_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_PIN_ANIM => {
+            step_pin_anim(hwnd, state);
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as i32;
             if delta == 0 {
@@ -551,8 +597,62 @@ unsafe extern "system" fn pin_wnd_proc(
                 set_pin_opacity(hwnd, state, opacity);
             } else if !state.collapsed {
                 let factor = if delta > 0 { 1.1 } else { 1.0 / 1.1 };
-                state.scale = (state.scale * factor).clamp(0.2, 5.0);
-                resize_centered(hwnd, state);
+                let new_target = (state.target_scale * factor).clamp(0.2, 5.0);
+                if crate::motion::animations_enabled() {
+                    let gx = (lparam.0 & 0xFFFF) as i16 as f64;
+                    let gy = ((lparam.0 >> 16) & 0xFFFF) as i16 as f64;
+                    let mut rc = RECT::default();
+                    let m = state.metrics();
+                    let (cur_w, cur_h) = state.display_image_size();
+                    let (u, v) = if GetWindowRect(hwnd, &mut rc).is_ok() {
+                        let img_x = f64::from(rc.left + m.img_offset_x());
+                        let img_y = f64::from(rc.top + m.img_offset_y());
+                        (
+                            ((gx - img_x) / f64::from(cur_w.max(1))).clamp(0.0, 1.0),
+                            ((gy - img_y) / f64::from(cur_h.max(1))).clamp(0.0, 1.0),
+                        )
+                    } else {
+                        (0.5, 0.5)
+                    };
+                    let anchor = Some((gx, gy, u, v));
+                    let now = state
+                        .anim
+                        .as_ref()
+                        .map(|a| a.start.elapsed().as_secs_f64())
+                        .unwrap_or(0.0);
+                    match &mut state.anim {
+                        Some(anim) => {
+                            anim.scale_spring.retarget(f64::from(new_target), now);
+                            anim.anchor = anchor;
+                        }
+                        None => {
+                            let center = (
+                                f64::from(rc.left + rc.right) * 0.5,
+                                f64::from(rc.top + rc.bottom) * 0.5,
+                            );
+                            state.anim = Some(PinScaleAnim {
+                                start: Instant::now(),
+                                scale_spring: Animated::new(
+                                    f64::from(state.scale),
+                                    f64::from(new_target),
+                                    SNAPPY,
+                                    0.0,
+                                ),
+                                alpha_spring: Animated::new(1.0, 1.0, SNAPPY, 0.0),
+                                anchor,
+                                center,
+                            });
+                        }
+                    }
+                    state.target_scale = new_target;
+                    state.bilinear_only = true;
+                    SetTimer(hwnd, TIMER_PIN_ANIM, 8, None);
+                    step_pin_anim(hwnd, state);
+                } else {
+                    state.target_scale = new_target;
+                    state.scale = new_target;
+                    resize_centered(hwnd, state);
+                }
             }
             LRESULT(0)
         }
@@ -579,6 +679,7 @@ unsafe extern "system" fn pin_wnd_proc(
             LRESULT(0)
         }
         WM_NCDESTROY => {
+            let _ = KillTimer(hwnd, TIMER_PIN_ANIM);
             let m = state.metrics();
             let mut rc = RECT::default();
             if GetWindowRect(hwnd, &mut rc).is_ok() {
@@ -870,6 +971,8 @@ pub fn post_annotation_request(hwnd: HWND, frame: CapturedFrame) -> windows::cor
 }
 
 unsafe fn reset_pin_view(hwnd: HWND, state: &mut PinState) {
+    finish_pin_anim_now(hwnd, state);
+    state.target_scale = 1.0;
     state.scale = 1.0;
     state.opacity = MAX_PIN_OPACITY;
     state.collapsed = false;
@@ -1026,6 +1129,61 @@ unsafe fn flip_pin_vertical(hwnd: HWND, state: &mut PinState) {
     present_layered_pin(hwnd, state, None);
 }
 
+fn pin_anim_pos(state: &PinState, img_w: i32, img_h: i32) -> POINT {
+    let m = state.metrics();
+    if let Some(anim) = &state.anim {
+        if let Some((cx, cy, u, v)) = anim.anchor {
+            return POINT {
+                x: (cx - u * f64::from(img_w)).round() as i32 - m.img_offset_x(),
+                y: (cy - v * f64::from(img_h)).round() as i32 - m.img_offset_y(),
+            };
+        }
+        let win_w = m.total_w(img_w);
+        let win_h = m.total_h(img_h);
+        return POINT {
+            x: (anim.center.0 - f64::from(win_w) * 0.5).round() as i32,
+            y: (anim.center.1 - f64::from(win_h) * 0.5).round() as i32,
+        };
+    }
+    POINT::default()
+}
+
+unsafe fn finish_pin_anim_now(hwnd: HWND, state: &mut PinState) {
+    let _ = KillTimer(hwnd, TIMER_PIN_ANIM);
+    state.anim = None;
+    state.scale = state.target_scale;
+    state.present_alpha = 1.0;
+    state.bilinear_only = false;
+}
+
+unsafe fn step_pin_anim(hwnd: HWND, state: &mut PinState) {
+    let Some(anim) = &mut state.anim else {
+        let _ = KillTimer(hwnd, TIMER_PIN_ANIM);
+        return;
+    };
+    let now = anim.start.elapsed().as_secs_f64();
+    if !crate::motion::animations_enabled() {
+        finish_pin_anim_now(hwnd, state);
+        present_layered_pin(hwnd, state, None);
+        return;
+    }
+    let settled = anim.scale_spring.settled_with(now, 0.0004, 0.003)
+        && anim.alpha_spring.settled_with(now, 0.002, 0.02);
+    if settled {
+        let (tw, th) = state.display_image_size_at(state.target_scale);
+        let pos = pin_anim_pos(state, tw, th);
+        finish_pin_anim_now(hwnd, state);
+        present_layered_pin(hwnd, state, Some(pos));
+        return;
+    }
+    state.scale = anim.scale_spring.value(now).clamp(0.05, 20.0) as f32;
+    state.present_alpha = anim.alpha_spring.value(now).clamp(0.0, 1.0) as f32;
+    state.bilinear_only = true;
+    let (img_w, img_h) = state.display_image_size();
+    let pos = pin_anim_pos(state, img_w, img_h);
+    present_layered_pin(hwnd, state, Some(pos));
+}
+
 unsafe fn resize_centered(hwnd: HWND, state: &PinState) {
     let mut rc = RECT::default();
     if GetWindowRect(hwnd, &mut rc).is_err() {
@@ -1059,6 +1217,7 @@ unsafe fn present_layered_pin(hwnd: HWND, state: &PinState, pos: Option<POINT>) 
         state.elevated_card,
         state.topmost,
         state.hovered,
+        state.bilinear_only,
     );
 
     let bmi = BITMAPINFO {
@@ -1107,7 +1266,9 @@ unsafe fn present_layered_pin(hwnd: HWND, state: &PinState, pos: Option<POINT>) 
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: (u16::from(opacity) * 255 / 100) as u8,
+            SourceConstantAlpha: (f32::from(opacity) * state.present_alpha)
+                .round()
+                .clamp(0.0, 255.0) as u8,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let _ = UpdateLayeredWindow(
@@ -1137,6 +1298,7 @@ fn compose_pin_card_premul(
     elevated_card: bool,
     topmost: bool,
     hovered: bool,
+    force_bilinear: bool,
 ) -> (i32, i32, Vec<u8>) {
     let m = PinChromeMetrics::for_style(elevated_card);
     let win_w = m.total_w(img_w);
@@ -1263,7 +1425,7 @@ fn compose_pin_card_premul(
                 let idx = (row_dst + img_x as usize + ix) * 4;
                 alpha_blend_over(&mut buf[idx..idx + 4], [s[0], s[1], s[2], s[3]]);
             }
-        } else if should_use_box_downscale(src_w, src_h, img_w, img_h) {
+        } else if !force_bilinear && should_use_box_downscale(src_w, src_h, img_w, img_h) {
             // 缩小到原尺寸 0.5 倍以下时先用盒式区域平均抑制摩尔纹与文字断笔，再做 alpha 混合。
             for ix in 0..img_w {
                 let (sb, sg, sr, sa) =
@@ -1603,7 +1765,7 @@ mod tests {
         }
         let frame = CapturedFrame::new(PhysicalRect::new(0, 0, w, h), dark).unwrap();
         let (win_w, win_h, buf) =
-            compose_pin_card_premul(&frame, w as i32, h as i32, true, true, false);
+            compose_pin_card_premul(&frame, w as i32, h as i32, true, true, false, false);
         let m = PinChromeMetrics::for_style(true);
         assert_eq!(win_w, m.total_w(w as i32));
         assert_eq!(win_h, m.total_h(h as i32));
