@@ -268,7 +268,6 @@ pub struct MonitorRenderState {
     prev_highlight: Option<PhysicalRect>,
     prev_keys: [LayerKey; LAYER_COUNT],
     prev_rects: [Vec<PhysicalRect>; LAYER_COUNT],
-    scratch_bgra: Vec<u8>,
 }
 
 impl Default for MonitorRenderState {
@@ -278,7 +277,6 @@ impl Default for MonitorRenderState {
             prev_highlight: None,
             prev_keys: std::array::from_fn(|_| LayerKey::None),
             prev_rects: std::array::from_fn(|_| Vec::new()),
-            scratch_bgra: Vec::new(),
         }
     }
 }
@@ -2135,7 +2133,7 @@ mod tests {
             PhysicalPoint::new(300, 300),
         );
         session.selection = Some(PhysicalRect::new(180, 180, 760, 420));
-        session.canvas.active_tool = Some(ToolKind::Rect);
+        session.canvas.active_tool = Some(ToolKind::Shape);
         let cache = MonitorCache::build(&session.snapshot, &monitor);
         let glass_cache = GlassCache::default();
         let mut inc = vec![0u8; 1280 * 800 * 4];

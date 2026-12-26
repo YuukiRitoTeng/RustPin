@@ -1758,6 +1758,9 @@ mod tests {
             pending_elements: Arc::new(Mutex::new(None)),
             qr_epoch: 0,
             pending_qr: Arc::new(Mutex::new(None)),
+            animator: ToolbarAnimator::new(false, 1.0),
+            glass_effect: false,
+            anim_timer_running: false,
         };
 
         let start = state.session.cursor;
