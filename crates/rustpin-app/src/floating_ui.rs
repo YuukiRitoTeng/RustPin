@@ -82,6 +82,12 @@ fn query_windows_version() -> Option<(u32, u32)> {
     }
 }
 
+/// Win11 22H2（build 22621）及以上支持 DWM 系统 Acrylic 背景。
+pub(crate) fn supports_acrylic_backdrop() -> bool {
+    query_windows_version()
+        .is_some_and(|(major, build)| major > 10 || (major == 10 && build >= 22621))
+}
+
 /// 判断当前 Windows 版本是否原生支持 `WDA_EXCLUDEFROMCAPTURE`（Windows 10 2004 / Build 19041+）。
 ///
 /// 在更早的 Win10（如 1809 LTSC / 1903 / 1909）上调用 `WDA_EXCLUDEFROMCAPTURE`（0x11）

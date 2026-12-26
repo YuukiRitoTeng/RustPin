@@ -22,7 +22,7 @@ use crate::theme::{
 };
 
 use super::{
-    ControlId, DropdownId, HitItem, InputId, NoticeKind, AI_PROTOCOL_OPTIONS,
+    ControlId, DropdownId, HitItem, InputId, NoticeKind, SliderId, AI_PROTOCOL_OPTIONS,
     ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS, ANNO_THICKNESS_OPTIONS,
     HISTORY_LIMIT_OPTIONS, OCR_OPTIONS, PIN_CARD_STYLE_OPTIONS, PIN_DBLCLK_OPTIONS,
     SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS, UPDATE_INTERVAL_OPTIONS, UPDATE_SOURCE_OPTIONS,
@@ -90,6 +90,84 @@ impl PageCtx<'_, '_> {
             + (8.0 * s).round() as i32
             + (34.0 * s).round() as i32
             + (12.0 * s).round() as i32
+    }
+
+    pub fn slider_row(
+        &mut self,
+        row_y: i32,
+        label: &str,
+        value_text: String,
+        frac: f32,
+        enabled: bool,
+        id: ControlId,
+        divider_below: bool,
+    ) {
+        let s = self.scale();
+        let ix = self.inner_x();
+        let iw = self.inner_w();
+        let row_h = self.pt.row_h;
+        let track_pad = (10.0 * s).round() as i32;
+        let label_w = (205.0 * s).round() as i32;
+        let value_w = (64.0 * s).round() as i32;
+        let track_x = ix + label_w;
+        let track_w = (iw - label_w - value_w - (12.0 * s).round() as i32).max(40);
+        let cy = row_y + row_h / 2;
+        let track_h = (5.0 * s).round().max(3.0) as i32;
+
+        self.texts.push(TextRun {
+            x: ix,
+            y: row_y,
+            width: label_w - (10.0 * s).round() as i32,
+            height: row_h,
+            text: label.into(),
+            style: TextStyle::UiBody,
+            align: TextAlign::Left,
+            color: if enabled { TOOLBAR_ICON } else { TEXT_HINT },
+        });
+        self.texts.push(TextRun {
+            x: ix + iw - value_w,
+            y: row_y,
+            width: value_w,
+            height: row_h,
+            text: value_text,
+            style: TextStyle::UiBodySemibold,
+            align: TextAlign::Right,
+            color: if enabled { TOOLBAR_ICON } else { TEXT_HINT },
+        });
+
+        let clamped = frac.clamp(0.0, 1.0);
+        let fill_w = (clamped * track_w as f32).round() as i32;
+        self.surface.fill_rounded_rect(
+            PhysicalRect::new(track_x, cy - track_h / 2, track_w as u32, track_h as u32),
+            track_h as f32 * 0.5,
+            TOOLBAR_HOVER,
+        );
+        if fill_w > 0 {
+            self.surface.fill_rounded_rect(
+                PhysicalRect::new(track_x, cy - track_h / 2, fill_w as u32, track_h as u32),
+                track_h as f32 * 0.5,
+                if enabled { self.pt.accent } else { TEXT_HINT },
+            );
+        }
+        let thumb_x = track_x as f32 + clamped * track_w as f32;
+        self.surface.fill_circle(thumb_x, cy as f32, 8.0 * s, WHITE);
+        self.surface.stroke_circle(
+            thumb_x,
+            cy as f32,
+            7.2 * s,
+            2.2 * s,
+            if enabled { self.pt.accent } else { TEXT_HINT },
+        );
+        let hit_rect = PhysicalRect::new(
+            track_x - track_pad,
+            row_y,
+            (track_w + track_pad * 2) as u32,
+            row_h as u32,
+        );
+        self.hits.push(HitItem { id, rect: hit_rect });
+        if divider_below {
+            self.draw_row_divider(row_y, row_h);
+        }
     }
 
     pub fn draw_row_divider(&mut self, row_y: i32, row_h: i32) {
@@ -490,6 +568,7 @@ pub(super) struct OverlaySnapshot<'a> {
     pub content_w: i32,
     pub scale: f32,
     pub tab_label: &'static str,
+    pub acrylic: bool,
     pub scroll_y: i32,
     pub saved_notice: Option<(NoticeKind, String)>,
     pub scrollbar_track: Option<PhysicalRect>,
@@ -515,13 +594,15 @@ pub(super) fn draw_overlay_layer(
     };
 
     // 1. 吸顶标题栏（含页面标题、分色自动淡出胶囊、滚动底部分隔线）
-    overlay_surface.fill_rect(
-        snap.side_w + 1,
-        0,
-        (snap.width - snap.side_w - 1).max(0),
-        snap.header_h,
-        PANEL_CANVAS_BG,
-    );
+    if !snap.acrylic {
+        overlay_surface.fill_rect(
+            snap.side_w + 1,
+            0,
+            (snap.width - snap.side_w - 1).max(0),
+            snap.header_h,
+            PANEL_CANVAS_BG,
+        );
+    }
     if snap.scroll_y > 0 {
         overlay_surface.fill_rect(
             snap.side_w + 1,

@@ -151,6 +151,8 @@ pub struct AppConfig {
     pub show_shortcut_guide: bool,
     pub ui_animation: bool,
     pub glass_effect: bool,
+    pub snip_lens_max_pct: u32,
+    pub snip_elasticity: u32,
     pub default_window_snap: bool,
     pub history_limit: usize,
     /// 所有可配置全局快捷键默认不绑定；Win+Shift+S 由独立系统截图钩子处理。
@@ -211,6 +213,8 @@ impl Default for AppConfig {
             show_shortcut_guide: true,
             ui_animation: true,
             glass_effect: true,
+            snip_lens_max_pct: 155,
+            snip_elasticity: 83,
             default_window_snap: false,
             history_limit: 50,
             hotkey_capture: String::new(),
@@ -463,6 +467,16 @@ impl AppConfig {
 
     /// 导出脱敏配置（清除 AI API Key，适合备份分享）。
     /// 读取配置中的主按钮色，手动编辑出错时回退默认蓝。
+    /// 顶栏最大放大倍数（1.00–2.00，滑块按百分数整数存储保持配置 Eq）。
+    pub fn snip_lens_max_factor(&self) -> f32 {
+        (self.snip_lens_max_pct.clamp(100, 200) as f32) / 100.0
+    }
+
+    /// JELLY 弹簧阻尼比 ζ：弹性 0% -> 1.0（不弹），100% -> 0.30（最弹）；83% -> 0.419 ≈ 0.42。
+    pub fn snip_jelly_zeta(&self) -> f64 {
+        1.0 - 0.7 * (self.snip_elasticity.min(100) as f64 / 100.0)
+    }
+
     pub fn theme_accent_rgba(&self) -> Rgba {
         parse_theme_color(&self.theme_button_color).unwrap_or(theme::ACCENT)
     }
@@ -610,6 +624,8 @@ impl AppConfig {
             self.show_shortcut_guide
         ));
         out.push_str(&format!("ui_animation = {}\n", self.ui_animation));
+        out.push_str(&format!("snip_lens_max_pct = {}\n", self.snip_lens_max_pct));
+        out.push_str(&format!("snip_elasticity = {}\n", self.snip_elasticity));
         out.push_str(&format!("glass_effect = {}\n", self.glass_effect));
         out.push_str(&format!(
             "default_window_snap = {}\n",
@@ -785,6 +801,16 @@ impl AppConfig {
                 "glass_effect" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.glass_effect = b;
+                    }
+                }
+                "snip_lens_max_pct" => {
+                    if let Ok(v) = val.parse::<u32>() {
+                        cfg.snip_lens_max_pct = v.clamp(100, 200);
+                    }
+                }
+                "snip_elasticity" => {
+                    if let Ok(v) = val.parse::<u32>() {
+                        cfg.snip_elasticity = v.clamp(0, 100);
                     }
                 }
                 "default_window_snap" => {
@@ -1561,6 +1587,8 @@ mod tests {
             show_shortcut_guide: false,
             ui_animation: false,
             glass_effect: false,
+            snip_lens_max_pct: 155,
+            snip_elasticity: 83,
             default_window_snap: true,
             history_limit: 80,
             hotkey_capture: "Ctrl+Alt+A".into(),

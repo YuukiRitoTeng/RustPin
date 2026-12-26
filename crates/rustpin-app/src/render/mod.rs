@@ -16,7 +16,7 @@ mod toolbar;
 
 pub(crate) use crate::icons::draw_toolbar_icon;
 use crate::icons::draw_toolbar_icon_sized;
-use crate::motion::{SnipRenderFrame, ToolbarMotionFrame, LENS_MAX};
+use crate::motion::{SnipRenderFrame, ToolbarMotionFrame};
 pub(crate) use glass::GlassCache;
 use glass::{glass_sample_bounds, GlassSource};
 pub(crate) use overlays::compute_region_pill_local_rect;
@@ -559,8 +559,8 @@ pub fn render_monitor(
 }
 
 fn max_snip_glass_local_rect(static_local: PhysicalRect) -> PhysicalRect {
-    let w = (static_local.width as f32 * 1.4).round() as i32;
-    let h = (static_local.height as f32 * LENS_MAX).round() as i32;
+    let w = (static_local.width as f32 * 1.6).round() as i32;
+    let h = (static_local.height as f32 * 2.0).round() as i32;
     let center2 = static_local.x * 2 + static_local.width as i32;
     PhysicalRect::new(
         (center2 - w) / 2,
@@ -2413,7 +2413,7 @@ mod tests {
         session.begin_system_snip();
         let bar = session.system_snip_layout().unwrap();
         let theme = ToolbarTheme::for_scale(120.0 / 96.0);
-        let base = crate::motion::SnipAnimator::new(true, &bar, &theme, session.cursor);
+        let base = crate::motion::SnipAnimator::new(true, &bar, &theme, session.cursor, 1.55, 0.42);
         let mut animator = base;
         let cache = MonitorCache::build(&session.snapshot, &monitor);
         let glass_cache = GlassCache::default();
@@ -2500,8 +2500,14 @@ mod tests {
                 session.begin_system_snip();
                 let bar = session.system_snip_layout().unwrap();
                 let theme = ToolbarTheme::for_scale(monitor.scale_factor());
-                let mut animator =
-                    crate::motion::SnipAnimator::new(true, &bar, &theme, session.cursor);
+                let mut animator = crate::motion::SnipAnimator::new(
+                    true,
+                    &bar,
+                    &theme,
+                    session.cursor,
+                    1.55,
+                    0.42,
+                );
                 let cache = MonitorCache::build(&session.snapshot, &monitor);
                 let glass_cache = GlassCache::default();
                 let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];

@@ -30,7 +30,7 @@ use crate::updater::CURRENT_VERSION;
 use super::controls::{draw_mini_checkerboard, InputAccessory, PageCtx, PathAction, PathKind};
 use super::{
     ActiveHotkeys, ControlId, DropdownId, HitItem, HotkeyTarget, InputId, PathField, SettingsTab,
-    AI_PROTOCOL_OPTIONS, ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS,
+    SliderId, AI_PROTOCOL_OPTIONS, ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS,
     ANNO_THICKNESS_OPTIONS, HISTORY_LIMIT_OPTIONS, OCR_OPTIONS, PIN_CARD_STYLE_OPTIONS,
     PIN_DBLCLK_OPTIONS, SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS, UPDATE_INTERVAL_OPTIONS,
     UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS, WATERMARK_OPACITY_OPTIONS,
@@ -160,8 +160,8 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
     let s = ctx.scale();
     let cfg = view.config;
 
-    // 卡片 1：截图检测、动画与毛玻璃引导
-    let card1_h = pt.card_pad_y * 2 + pt.row_h * 4;
+    // 卡片 1：截图检测、动画、Q 弹手感与毛玻璃引导
+    let card1_h = pt.card_pad_y * 2 + pt.row_h * 6;
     draw_panel_card(
         ctx.surface,
         PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card1_h as u32),
@@ -184,6 +184,28 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
         false,
         cfg.ui_animation,
         ControlId::CheckUiAnimation,
+        true,
+    );
+    ry += pt.row_h;
+    let max_pct = cfg.snip_lens_max_pct.clamp(100, 200);
+    ctx.slider_row(
+        ry,
+        "顶栏放大幅度（最大 1.00–2.00）",
+        format!("{:.2}", max_pct as f32 / 100.0),
+        (max_pct - 100) as f32 / 100.0,
+        cfg.ui_animation,
+        ControlId::Slider(SliderId::LensMax),
+        true,
+    );
+    ry += pt.row_h;
+    let el = cfg.snip_elasticity.min(100);
+    ctx.slider_row(
+        ry,
+        "顶栏弹性（0% 不弹 – 100% 最弹）",
+        format!("{el}%"),
+        el as f32 / 100.0,
+        cfg.ui_animation,
+        ControlId::Slider(SliderId::Elasticity),
         true,
     );
     ry += pt.row_h;

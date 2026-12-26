@@ -136,7 +136,6 @@ use rustpin_motion::Spring;
 use crate::session::SystemSnipLayout;
 use crate::theme::ToolbarTheme;
 
-pub(crate) const LENS_MAX: f32 = 1.55;
 pub(crate) const LENS_SIGMA: f32 = 1.1;
 pub(crate) const LENS_HYSTERESIS_DP: f32 = 24.0;
 pub(crate) const PRESS_SCALE_MUL: f64 = 0.86;
@@ -172,6 +171,8 @@ pub(crate) struct SnipRenderFrame {
 pub(crate) struct SnipAnimator {
     enabled: bool,
     start: Instant,
+    lens_max: f32,
+    jelly: Spring,
     drop_top: Animated,
     lens_x: Animated,
     scales: [Animated; 9],
@@ -214,6 +215,8 @@ impl SnipAnimator {
         Self {
             enabled,
             start: Instant::now(),
+            lens_max: lens_max.clamp(1.0, 2.0),
+            jelly,
             drop_top: Animated::new(
                 -f64::from(theme.bar_h + theme.margin),
                 f64::from(theme.margin),
@@ -269,7 +272,7 @@ impl SnipAnimator {
                     let cx = f64::from(r.x) + f64::from(r.width) * 0.5;
                     let d = (f64::from(cursor.x) - cx) / f64::from(r.width).max(1.0);
                     let mut target = 1.0
-                        + f64::from(LENS_MAX - 1.0)
+                        + f64::from(self.lens_max - 1.0)
                             * (-(d / f64::from(LENS_SIGMA)).powi(2) * 0.5).exp();
                     if pressed == Some(*a) {
                         target *= PRESS_SCALE_MUL;
@@ -343,7 +346,7 @@ impl SnipAnimator {
             if self.lens_inside {
                 let d = (lx - cx) / f64::from(r.width).max(1.0);
                 target = 1.0
-                    + f64::from(LENS_MAX - 1.0)
+                    + f64::from(self.lens_max - 1.0)
                         * (-(d / f64::from(LENS_SIGMA)).powi(2) * 0.5).exp();
             }
             if pressed == Some(base.buttons[i].0) {
@@ -353,7 +356,7 @@ impl SnipAnimator {
                 let spring = if now < self.press_until[i] {
                     PRESS_SPRING
                 } else {
-                    JELLY_SPRING
+                    self.jelly
                 };
                 self.scales[i].retarget_with(target, now, spring);
             }
