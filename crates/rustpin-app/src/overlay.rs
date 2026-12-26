@@ -4,7 +4,7 @@ use std::ptr::null_mut;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustpin_core::{CapturedFrame, MonitorInfo, PhysicalPoint, PhysicalRect};
 use rustpin_platform::{
@@ -13,6 +13,8 @@ use rustpin_platform::{
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
     GetUpdateRect, InvalidateRect, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -50,6 +52,7 @@ use crate::motion::{SnipAnimator, ToolbarAnimator, ToolbarMotionFrame};
 use crate::render::{
     render_monitor_incremental, GlassCache, MonitorCache, MonitorRenderState, RenderVisuals,
 };
+use crate::session::compute_system_snip_visual_layout;
 use crate::session::{
     ArrowHit, CaptureOutcome, CaptureSession, DragMode, HitTarget, PolylineHit, ResizeHandle,
     ShapeHit, SizeEditorClickResult, StyleAction, StylePopover, StyleWidget, SystemSnipAction,
@@ -64,6 +67,8 @@ const WM_SNAP_READY: u32 = WM_USER + 202;
 const WM_QR_READY: u32 = WM_USER + 207;
 const HOTKEY_ESC_OVERLAY: i32 = 0x5100;
 const TIMER_UI_ANIM: usize = 77;
+const WM_APP_FRAME: u32 = WM_USER + 210;
+const FRAME_SLEEP_MIN_MS: u64 = 14;
 
 const OVERLAY_CLASS: PCWSTR = w!("RustPin.OverlayWindow");
 static REGISTER_CLASS: Once = Once::new();
@@ -157,6 +162,46 @@ struct SharedState {
     time_period_active: bool,
     glass_effect: bool,
     anim_timer_running: bool,
+    frame_driver: Option<FrameDriver>,
+    dwm_frame_unavailable: bool,
+    last_anim_rect: Option<PhysicalRect>,
+}
+
+struct FrameDriver {
+    stop: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+fn frame_driver_loop(
+    hwnd_raw: isize,
+    stop: &AtomicBool,
+    pending: &AtomicBool,
+    failed: &AtomicBool,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        let t0 = Instant::now();
+        if unsafe { DwmFlush() }.is_err() {
+            failed.store(true, Ordering::Relaxed);
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_FRAME, WPARAM(0), LPARAM(0));
+            }
+            break;
+        }
+        if !stop.load(Ordering::Relaxed)
+            && !pending.swap(true, Ordering::Relaxed)
+            && unsafe { PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_FRAME, WPARAM(0), LPARAM(0)) }
+                .is_err()
+        {
+            pending.store(false, Ordering::Relaxed);
+            break;
+        }
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        if elapsed_ms < 4 {
+            std::thread::sleep(Duration::from_millis(FRAME_SLEEP_MIN_MS - elapsed_ms));
+        }
+    }
 }
 
 pub struct PinViewport {
@@ -244,6 +289,80 @@ impl SharedState {
         }
     }
 
+    fn ensure_anim_driver(&mut self, hwnd: HWND) {
+        if self
+            .frame_driver
+            .as_ref()
+            .is_some_and(|d| d.handle.is_finished())
+        {
+            if let Some(d) = self.frame_driver.take() {
+                let _ = d.handle.join();
+                if d.failed.load(Ordering::Relaxed) {
+                    self.dwm_frame_unavailable = true;
+                }
+            }
+        }
+        if self.dwm_frame_unavailable {
+            self.ensure_anim_timer(hwnd);
+            return;
+        }
+        if self.anim_timer_running {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_UI_ANIM);
+            }
+            self.anim_timer_running = false;
+        }
+        if self.frame_driver.is_some() {
+            return;
+        }
+        if !self.time_period_active {
+            unsafe { timeBeginPeriod(1) };
+            self.time_period_active = true;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let (s2, p2, f2) = (Arc::clone(&stop), Arc::clone(&pending), Arc::clone(&failed));
+        let hwnd_raw = hwnd.0 as isize;
+        let handle = std::thread::spawn(move || frame_driver_loop(hwnd_raw, &s2, &p2, &f2));
+        self.frame_driver = Some(FrameDriver {
+            stop,
+            pending,
+            failed,
+            handle,
+        });
+    }
+
+    fn stop_anim_driver(&mut self) {
+        if let Some(d) = self.frame_driver.take() {
+            d.stop.store(true, Ordering::Relaxed);
+        }
+        self.last_anim_rect = None;
+        let hwnds = self.windows.clone();
+        self.stop_anim_timer(hwnds.first().copied().unwrap_or(self.controller));
+        for h in hwnds {
+            unsafe {
+                let _ = KillTimer(h, TIMER_UI_ANIM);
+            }
+        }
+        self.anim_timer_running = false;
+    }
+
+    /// 非快门动画推进：仅失效上一帧与当前帧外包框并集，返回是否需要立即 UpdateWindow。
+    fn tick_toolbar_anim(&mut self, hwnd: HWND) -> (bool, Vec<HWND>) {
+        let (visuals, running) = self.current_visuals();
+        if running {
+            self.invalidate_anim_frame(visuals.motion, visuals.snip);
+        } else {
+            self.stop_anim_driver();
+            if self.dwm_frame_unavailable {
+                self.stop_anim_timer(hwnd);
+            }
+            self.invalidate_all();
+        }
+        (true, self.windows.clone())
+    }
+
     fn stop_anim_timer(&mut self, hwnd: HWND) {
         if self.anim_timer_running {
             unsafe {
@@ -313,7 +432,11 @@ impl SharedState {
     }
 
     /// 动画 tick 只标记工具栏簇（旧位置与新位置并集）为待重绘，不触发整屏 BitBlt。
-    fn invalidate_anim_frame(&mut self, motion: Option<ToolbarMotionFrame>) {
+    fn invalidate_anim_frame(
+        &mut self,
+        motion: Option<ToolbarMotionFrame>,
+        snip: Option<crate::motion::SnipRenderFrame>,
+    ) {
         self.render_epoch = self.render_epoch.wrapping_add(1);
         let (dx, dy) = motion.map(|m| (m.dx, m.dy)).unwrap_or((0, 0));
         for (i, &win_hwnd) in self.windows.iter().enumerate() {
@@ -338,8 +461,22 @@ impl SharedState {
             };
             if let Some(bar) = self.session.system_snip_layout() {
                 push_bar(bar.rect);
+                if let Some(f) = snip {
+                    let scales: [f32; 9] =
+                        std::array::from_fn(|i| f32::from(f.scales_milli[i]) / 1000.0);
+                    let vis = compute_system_snip_visual_layout(
+                        &bar,
+                        &ToolbarTheme::for_scale(self.snip_scale),
+                        &scales,
+                        f.bar_dy,
+                    );
+                    push_bar(vis.rect);
+                }
             } else if let Some(l) = self.session.toolbar_layout() {
                 push_bar(l.bar_rect);
+            }
+            if let Some(prev) = self.last_anim_rect {
+                push_bar(prev);
             }
             if let Some(l) = self.session.style_bar_layout() {
                 push_bar(l.bar_rect);
@@ -367,6 +504,22 @@ impl SharedState {
                 }
             }
         }
+        self.last_anim_rect = self.session.system_snip_layout().map(|bar| {
+            let r = if let Some(f) = snip {
+                let scales: [f32; 9] =
+                    std::array::from_fn(|i| f32::from(f.scales_milli[i]) / 1000.0);
+                compute_system_snip_visual_layout(
+                    &bar,
+                    &ToolbarTheme::for_scale(self.snip_scale),
+                    &scales,
+                    f.bar_dy,
+                )
+                .rect
+            } else {
+                bar.rect
+            };
+            PhysicalRect::new(r.x - 48, r.y - 48, r.width + 96, r.height + 96)
+        });
     }
 
     fn pin_view_offset(&self) -> PhysicalPoint {
@@ -477,6 +630,7 @@ impl OverlayInner {
     fn destroy_windows(&mut self) {
         {
             let mut st = self.shared.borrow_mut();
+            st.stop_anim_driver();
             if st.time_period_active {
                 unsafe { timeEndPeriod(1) };
                 st.time_period_active = false;
@@ -662,6 +816,9 @@ impl ActiveOverlay {
             time_period_active: false,
             glass_effect,
             anim_timer_running: false,
+            frame_driver: None,
+            dwm_frame_unavailable: false,
+            last_anim_rect: None,
         }));
 
         let mut ctx_vec = Vec::with_capacity(monitors.len());
@@ -776,7 +933,7 @@ impl ActiveOverlay {
         }
 
         if (init_running || init_snip_running) && !focus_hwnd.0.is_null() {
-            shared.borrow_mut().ensure_anim_timer(focus_hwnd);
+            shared.borrow_mut().ensure_anim_driver(focus_hwnd);
         }
 
         if shared.borrow().session.selection.is_some() && shared.borrow().pin_viewport.is_none() {
@@ -1012,12 +1169,37 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
                 return LRESULT(0);
             }
-            let (visuals, running) = shared.current_visuals();
-            if running {
-                shared.invalidate_anim_frame(visuals.motion);
-            } else {
-                shared.stop_anim_timer(hwnd);
-                shared.invalidate_all();
+            let (_, windows) = shared.tick_toolbar_anim(hwnd);
+            drop(shared);
+            for w in windows {
+                unsafe {
+                    let _ = UpdateWindow(w);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_FRAME => {
+            let mut shared = ctx.shared.borrow_mut();
+            if let Some(d) = &shared.frame_driver {
+                d.pending.store(false, Ordering::Relaxed);
+            }
+            if shared.shutter.is_some() {
+                return LRESULT(0);
+            }
+            if shared
+                .frame_driver
+                .as_ref()
+                .is_some_and(|d| d.failed.load(Ordering::Relaxed))
+            {
+                shared.dwm_frame_unavailable = true;
+                shared.ensure_anim_timer(hwnd);
+            }
+            let (_, windows) = shared.tick_toolbar_anim(hwnd);
+            drop(shared);
+            for w in windows {
+                unsafe {
+                    let _ = UpdateWindow(w);
+                }
             }
             LRESULT(0)
         }
@@ -1194,7 +1376,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     shared.pressed_snip = Some(action);
                     shared.session.on_mouse_move(pt);
                     SetCapture(hwnd);
-                    shared.ensure_anim_timer(hwnd);
+                    shared.ensure_anim_driver(hwnd);
                     shared.invalidate_all();
                 }
                 return LRESULT(0);
@@ -1267,8 +1449,23 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             shared.session.shift_down = shift_down;
             shared.session.on_mouse_move(pt);
-            if shared.snip_animator.is_some() {
-                shared.ensure_anim_timer(hwnd);
+            if shared
+                .snip_animator
+                .as_ref()
+                .is_some_and(|sn| sn.is_enabled())
+            {
+                if let Some(bar) = shared.session.system_snip_layout() {
+                    let pad =
+                        (crate::motion::LENS_HYSTERESIS_DP * shared.snip_scale).round() as i32 + 32;
+                    let near = bar.rect.x - pad <= pt.x
+                        && pt.x <= bar.rect.right() + pad
+                        && bar.rect.y - pad <= pt.y
+                        && pt.y <= bar.rect.bottom() + pad;
+                    if near || shared.frame_driver.is_some() {
+                        shared.ensure_anim_driver(hwnd);
+                        return LRESULT(0);
+                    }
+                }
             }
             shared.invalidate_all();
             LRESULT(0)
@@ -1284,7 +1481,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     if bar.action_at(pt) == Some(action) {
                         run_snip_action(hwnd, &mut shared, action, pt);
                     } else {
-                        shared.ensure_anim_timer(hwnd);
+                        shared.ensure_anim_driver(hwnd);
                         shared.invalidate_all();
                     }
                 }
@@ -1462,7 +1659,7 @@ fn run_snip_action(
                             work_area,
                         });
                         shared.pressed_snip = None;
-                        shared.ensure_anim_timer(hwnd);
+                        shared.ensure_anim_driver(hwnd);
                         shared.invalidate_all();
                     } else {
                         shared.finish(outcome);
@@ -1478,7 +1675,7 @@ fn run_snip_action(
         _ => {
             shared.session.choose_system_snip_action(action);
             shared.session.on_mouse_move(pt);
-            shared.ensure_anim_timer(hwnd);
+            shared.ensure_anim_driver(hwnd);
             shared.invalidate_all();
         }
     }
@@ -2010,6 +2207,9 @@ mod tests {
             time_period_active: false,
             glass_effect: false,
             anim_timer_running: false,
+            frame_driver: None,
+            dwm_frame_unavailable: false,
+            last_anim_rect: None,
         };
 
         let start = state.session.cursor;
@@ -2050,5 +2250,287 @@ mod tests {
             assert!(color.g < 200, "missing pen stroke at {point:?}");
         }
         assert_eq!(exported.bgra[exported.bgra.len() - 4..], marker);
+    }
+}
+
+#[cfg(test)]
+mod frame_pacing_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, EndPaint, GetDC, InvalidateRect, ReleaseDC, UpdateWindow, BITMAPINFO,
+        BITMAPINFOHEADER, PAINTSTRUCT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, RegisterClassW, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+        MSG, PM_REMOVE, SW_SHOW, WNDCLASSW, WS_OVERLAPPED,
+    };
+
+    struct BenchFrame {
+        t: Instant,
+        render_ms: f64,
+    }
+
+    struct BenchState {
+        back_dc: HDC,
+        back_bmp: HBITMAP,
+        prev_obj: windows::Win32::Graphics::Gdi::HGDIOBJ,
+        bgra: Vec<u8>,
+        session: CaptureSession,
+        cache: MonitorCache,
+        render_state: MonitorRenderState,
+        glass_cache: GlassCache,
+        fonts: FontSet,
+        animator: SnipAnimator,
+        base_bar: crate::session::SystemSnipLayout,
+        theme: ToolbarTheme,
+        cursor: PhysicalPoint,
+        frames: Vec<BenchFrame>,
+    }
+
+    thread_local! {
+        static BENCH: RefCell<Option<BenchState>> = const { RefCell::new(None) };
+        static BENCH_PENDING: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn bench_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_APP_FRAME => {
+                BENCH_PENDING.with(|p| {
+                    if let Some(flag) = p.borrow().as_ref() {
+                        flag.store(false, Ordering::Relaxed);
+                    }
+                });
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                    let _ = UpdateWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                BENCH.with(|slot| {
+                    if let Ok(mut g) = slot.try_borrow_mut() {
+                        if let Some(st) = g.as_mut() {
+                            let (f, _) =
+                                st.animator
+                                    .sample_live(&st.base_bar, &st.theme, st.cursor, None);
+                            let t0 = Instant::now();
+                            let out = render_monitor_incremental(
+                                &st.session,
+                                &st.session.monitors[0],
+                                &st.cache,
+                                &mut st.bgra,
+                                &mut st.render_state,
+                                RenderVisuals {
+                                    glass: true,
+                                    motion: None,
+                                    snip: Some(f),
+                                    shutter_alpha: None,
+                                },
+                                &st.glass_cache,
+                            );
+                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            st.fonts.draw_runs(st.back_dc, &out.texts);
+                            let _ = BitBlt(hdc, 0, 0, 1920, 1080, st.back_dc, 0, 0, SRCCOPY);
+                            st.frames.push(BenchFrame {
+                                t: Instant::now(),
+                                render_ms: ms,
+                            });
+                        }
+                    }
+                });
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    #[test]
+    #[ignore = "snip lens frame interval benchmark run explicitly on Wine/Windows"]
+    fn snip_lens_frame_interval_benchmark() {
+        unsafe {
+            let _ = timeBeginPeriod(1);
+            let hinst = GetModuleHandleW(None).unwrap();
+            let class = w!("RustPin.FramePacingBench");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(bench_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                class,
+                w!("frame bench"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                1920,
+                1080,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOW);
+
+            let monitor = MonitorInfo {
+                id: 0,
+                name: "bench".into(),
+                bounds: PhysicalRect::new(0, 0, 1920, 1080),
+                dpi: 96,
+                is_primary: true,
+            };
+            let frame = CapturedFrame {
+                bounds: monitor.bounds,
+                bgra: vec![0x80; 1920 * 1080 * 4],
+            };
+            let mut session = CaptureSession::new(
+                frame,
+                vec![monitor],
+                Vec::new(),
+                PhysicalPoint::new(960, 36),
+            );
+            session.begin_system_snip();
+            let base_bar = session.system_snip_layout().unwrap();
+            let theme = ToolbarTheme::for_scale(1.0);
+
+            let screen_dc = GetDC(None);
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let mut bits = std::ptr::null_mut();
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 1920,
+                    biHeight: -1080,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let prev_obj = SelectObject(mem_dc, bmp);
+            let cache = MonitorCache::build(&session.snapshot, &session.monitors[0]);
+            let anim = SnipAnimator::new(true, &base_bar, &theme, session.cursor, 1.30, 0.671);
+            BENCH.with(|slot| {
+                *slot.borrow_mut() = Some(BenchState {
+                    back_dc: mem_dc,
+                    back_bmp: bmp,
+                    prev_obj,
+                    bgra: vec![0u8; 1920 * 1080 * 4],
+                    session,
+                    cache,
+                    render_state: MonitorRenderState::default(),
+                    glass_cache: GlassCache::default(),
+                    fonts: FontSet::new(1.0),
+                    animator: anim,
+                    base_bar,
+                    theme,
+                    cursor: PhysicalPoint::new(960, 36),
+                    frames: Vec::new(),
+                });
+            });
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let pending = Arc::new(AtomicBool::new(false));
+            let failed = Arc::new(AtomicBool::new(false));
+            BENCH_PENDING.with(|p| *p.borrow_mut() = Some(Arc::clone(&pending)));
+            let (s2, p2, f2) = (Arc::clone(&stop), Arc::clone(&pending), Arc::clone(&failed));
+            let hwnd_raw = hwnd.0 as isize;
+            let handle = std::thread::spawn(move || frame_driver_loop(hwnd_raw, &s2, &p2, &f2));
+
+            let start = Instant::now();
+            let bar = BENCH.with(|s| {
+                let g = s.borrow();
+                let b = &g.as_ref().unwrap().base_bar;
+                crate::session::SystemSnipLayout {
+                    rect: b.rect,
+                    buttons: b.buttons,
+                    selected: b.selected,
+                }
+            });
+            let mut msg = MSG::default();
+            while start.elapsed().as_secs_f64() < 2.05 {
+                let t = start.elapsed().as_secs_f64();
+                let phase = ((t * 3.0).sin() * 0.5 + 0.5) as f32;
+                let cx = bar.rect.x + 20 + (phase * (bar.rect.width as f32 - 40.0)) as i32;
+                let cy = bar.rect.y + bar.rect.height as i32 / 2;
+                BENCH.with(|s| {
+                    if let Ok(mut g) = s.try_borrow_mut() {
+                        if let Some(st) = g.as_mut() {
+                            st.cursor = PhysicalPoint::new(cx, cy);
+                        }
+                    }
+                });
+                while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            stop.store(true, Ordering::Relaxed);
+            let _ = handle.join();
+
+            let (intervals_raw, renders, failed_flag) = BENCH.with(|s| {
+                let g = s.borrow();
+                let st = g.as_ref().unwrap();
+                let times: Vec<Instant> = st
+                    .frames
+                    .iter()
+                    .filter(|f| {
+                        f.t >= start + Duration::from_millis(150)
+                            && f.t <= start + Duration::from_millis(2000)
+                    })
+                    .map(|f| f.t)
+                    .collect();
+                let intervals: Vec<f64> = times
+                    .windows(2)
+                    .map(|w| (w[1] - w[0]).as_secs_f64() * 1000.0)
+                    .collect();
+                let renders: Vec<f64> = st.frames.iter().map(|f| f.render_ms).collect();
+                (intervals, renders, failed.load(Ordering::Relaxed))
+            });
+            let mut intervals = intervals_raw;
+            intervals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let mean = intervals.iter().sum::<f64>() / intervals.len().max(1) as f64;
+            let max = intervals.last().copied().unwrap_or(0.0);
+            let long_frames = intervals.iter().filter(|v| **v > 33.0).count();
+            let r_avg = renders.iter().sum::<f64>() / renders.len().max(1) as f64;
+            let mut r_sorted = renders;
+            r_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let r_p95 = r_sorted
+                .get((r_sorted.len() as f32 * 0.95) as usize)
+                .copied()
+                .unwrap_or(0.0);
+            println!(
+                "SNIP_FRAME_BENCH frames={} mean_interval_ms={:.3} max_interval_ms={:.3} over_33ms={} render_avg_ms={:.3} render_p95_ms={:.3} dwm_failed={}",
+                intervals.len(), mean, max, long_frames, r_avg, r_p95, failed_flag
+            );
+
+            BENCH.with(|s| {
+                let mut g = s.borrow_mut();
+                if let Some(st) = g.take() {
+                    let _ = SelectObject(st.back_dc, st.prev_obj);
+                    let _ = DeleteObject(st.back_bmp);
+                    let _ = DeleteDC(st.back_dc);
+                }
+            });
+            ReleaseDC(None, screen_dc);
+            let _ = DestroyWindow(hwnd);
+            let _ = timeEndPeriod(1);
+        }
     }
 }

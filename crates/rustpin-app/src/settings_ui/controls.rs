@@ -9,24 +9,18 @@
 use rustpin_core::{PhysicalRect, Rgba};
 
 use crate::config::AppConfig;
-use crate::floating_ui::{
-    draw_modern_button, draw_modern_checkbox, draw_modern_dropdown, draw_modern_input, ButtonStyle,
-    ButtonVariant,
-};
+use crate::floating_ui::{draw_modern_button, draw_modern_input, ButtonStyle, ButtonVariant};
 use crate::icons::{draw_eye_icon, draw_file_icon, draw_folder_icon};
 use crate::render::Surface;
 use crate::text::{TextAlign, TextRun, TextStyle};
-use crate::theme::{
-    PanelTheme, DANGER, DANGER_SOFT, PANEL_CANVAS_BG, PANEL_DIVIDER, SUCCESS_SOFT, SUCCESS_TEXT,
-    TEXT_HINT, TEXT_MUTED, TOOLBAR_HOVER, TOOLBAR_ICON, TOOLBAR_ICON_DISABLED, WHITE,
-};
+use crate::theme::{PanelTheme, DANGER, DANGER_SOFT, SUCCESS_SOFT, SUCCESS_TEXT, WHITE};
 
 use super::{
     ControlId, DropdownId, HitItem, InputId, NoticeKind, AI_PROTOCOL_OPTIONS,
     ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS, ANNO_THICKNESS_OPTIONS,
     HISTORY_LIMIT_OPTIONS, OCR_OPTIONS, PIN_CARD_STYLE_OPTIONS, PIN_DBLCLK_OPTIONS,
-    SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS, UPDATE_INTERVAL_OPTIONS, UPDATE_SOURCE_OPTIONS,
-    WATERMARK_ANGLE_OPTIONS, WATERMARK_OPACITY_OPTIONS,
+    SAVE_NAME_FORMAT_OPTIONS, SETTINGS_THEME_OPTIONS, SNAP_MODE_OPTIONS, UPDATE_INTERVAL_OPTIONS,
+    UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS, WATERMARK_OPACITY_OPTIONS,
 };
 
 /// 输入框行右侧可选附属控件（目前仅用于 API Key 明文显示/隐藏切换）。
@@ -64,6 +58,13 @@ pub(super) struct PageCtx<'a, 'b> {
     pub hovered: Option<ControlId>,
     pub open_dropdown: Option<(DropdownId, PhysicalRect)>,
     pub focused_input: Option<InputId>,
+    pub toggle_anim: Option<(ControlId, f32)>,
+}
+
+fn lerp_color(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    Rgba::new(ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b), ch(a.a, b.a))
 }
 
 impl PageCtx<'_, '_> {
@@ -121,7 +122,11 @@ impl PageCtx<'_, '_> {
             text: label.into(),
             style: TextStyle::UiBody,
             align: TextAlign::Left,
-            color: if enabled { TOOLBAR_ICON } else { TEXT_HINT },
+            color: if enabled {
+                self.pt.text_primary
+            } else {
+                self.pt.text_hint
+            },
         });
         self.texts.push(TextRun {
             x: ix + iw - value_w,
@@ -131,7 +136,11 @@ impl PageCtx<'_, '_> {
             text: value_text,
             style: TextStyle::UiBodySemibold,
             align: TextAlign::Left,
-            color: if enabled { TOOLBAR_ICON } else { TEXT_HINT },
+            color: if enabled {
+                self.pt.text_primary
+            } else {
+                self.pt.text_hint
+            },
         });
 
         let clamped = frac.clamp(0.0, 1.0);
@@ -139,13 +148,17 @@ impl PageCtx<'_, '_> {
         self.surface.fill_rounded_rect(
             PhysicalRect::new(track_x, cy - track_h / 2, track_w as u32, track_h as u32),
             track_h as f32 * 0.5,
-            TOOLBAR_HOVER,
+            self.pt.divider,
         );
         if fill_w > 0 {
             self.surface.fill_rounded_rect(
                 PhysicalRect::new(track_x, cy - track_h / 2, fill_w as u32, track_h as u32),
                 track_h as f32 * 0.5,
-                if enabled { self.pt.accent } else { TEXT_HINT },
+                if enabled {
+                    self.pt.accent
+                } else {
+                    self.pt.text_hint
+                },
             );
         }
         let thumb_x = track_x as f32 + clamped * track_w as f32;
@@ -155,7 +168,11 @@ impl PageCtx<'_, '_> {
             cy as f32,
             7.2 * s,
             2.2 * s,
-            if enabled { self.pt.accent } else { TEXT_HINT },
+            if enabled {
+                self.pt.accent
+            } else {
+                self.pt.text_hint
+            },
         );
         let hit_rect = PhysicalRect::new(
             track_x - track_pad,
@@ -164,7 +181,7 @@ impl PageCtx<'_, '_> {
             row_h as u32,
         );
         self.hits.push(HitItem { id, rect: hit_rect });
-        self.draw_row_divider(row_y, row_h);
+        self.draw_row_divider(row_y, row_h + (20.0 * s).round() as i32);
     }
 
     pub fn draw_row_divider(&mut self, row_y: i32, row_h: i32) {
@@ -173,7 +190,7 @@ impl PageCtx<'_, '_> {
             row_y + row_h - 1,
             self.inner_w(),
             1,
-            PANEL_DIVIDER,
+            self.pt.divider,
         );
     }
 
@@ -185,9 +202,9 @@ impl PageCtx<'_, '_> {
             width: self.content_w,
             height: (30.0 * s).round() as i32,
             text: title.into(),
-            style: TextStyle::UiBodySemibold,
+            style: TextStyle::UiCaption,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: self.pt.text_hint,
         });
     }
 
@@ -195,7 +212,7 @@ impl PageCtx<'_, '_> {
         &mut self,
         row_y: i32,
         label: &str,
-        bold: bool,
+        _bold: bool,
         checked: bool,
         id: ControlId,
         divider_below: bool,
@@ -203,33 +220,40 @@ impl PageCtx<'_, '_> {
         let s = self.scale();
         let ix = self.inner_x();
         let iw = self.inner_w();
-        let row_rect = PhysicalRect::new(ix, row_y, iw as u32, self.pt.row_h as u32);
-        let is_hov = self.hovered == Some(id);
-        draw_modern_checkbox(
-            self.surface,
-            ix,
-            row_y + self.pt.row_h / 2,
-            checked,
-            is_hov,
-            self.pt,
-        );
+        let row_h = self.pt.row_h;
+        let row_rect = PhysicalRect::new(ix, row_y, iw as u32, row_h as u32);
+        let sw_w = (38.0 * s).round() as i32;
+        let sw_h = (22.0 * s).round() as i32;
         self.texts.push(TextRun {
-            x: ix + self.pt.checkbox_sz + (12.0 * s).round() as i32,
+            x: ix,
             y: row_y,
-            width: (iw - self.pt.checkbox_sz - (16.0 * s).round() as i32).max(100),
-            height: self.pt.row_h,
+            width: (iw - sw_w - (24.0 * s).round() as i32).max(80),
+            height: row_h,
             text: label.into(),
-            style: if bold {
-                TextStyle::UiBodySemibold
-            } else {
-                TextStyle::UiBody
-            },
+            style: TextStyle::UiBody,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: self.pt.text_primary,
         });
+        let frac = self
+            .toggle_anim
+            .and_then(|(aid, f)| if aid == id { Some(f) } else { None })
+            .unwrap_or(if checked { 1.0 } else { 0.0 })
+            .clamp(0.0, 1.0);
+        let sx = self.content_x + self.content_w - self.pt.card_pad_x - sw_w;
+        let sy = row_y + (row_h - sw_h) / 2;
+        self.surface.fill_rounded_rect(
+            PhysicalRect::new(sx, sy, sw_w as u32, sw_h as u32),
+            sw_h as f32 * 0.5,
+            lerp_color(self.pt.toggle_off_bg, self.pt.accent, frac),
+        );
+        let margin = 3.0 * s;
+        let kr = sw_h as f32 * 0.5 - margin;
+        let cx = sx as f32 + margin + kr + frac * (sw_w as f32 - 2.0 * (margin + kr));
+        self.surface
+            .fill_circle(cx, sy as f32 + sw_h as f32 * 0.5, kr, WHITE);
         self.hits.push(HitItem { id, rect: row_rect });
         if divider_below {
-            self.draw_row_divider(row_y, self.pt.row_h);
+            self.draw_row_divider(row_y, row_h + (20.0 * s).round() as i32);
         }
     }
 
@@ -240,14 +264,16 @@ impl PageCtx<'_, '_> {
         val_label: &str,
         dd_id: DropdownId,
         divider_below: bool,
+        hint_below: bool,
     ) {
         let s = self.scale();
         let ix = self.inner_x();
         let dd_w = self.pt.dropdown_w.min(self.inner_w() / 2);
         let dd_x = self.content_x + self.content_w - self.pt.card_pad_x - dd_w;
+        let row_h = self.pt.row_h;
         let dd_rect = PhysicalRect::new(
             dd_x,
-            row_y + (self.pt.row_h - self.pt.dropdown_h) / 2,
+            row_y + (row_h - self.pt.dropdown_h) / 2,
             dd_w as u32,
             self.pt.dropdown_h as u32,
         );
@@ -255,29 +281,60 @@ impl PageCtx<'_, '_> {
             x: ix,
             y: row_y,
             width: (dd_x - ix - (12.0 * s).round() as i32).max(80),
-            height: self.pt.row_h,
+            height: row_h,
             text: label.into(),
             style: TextStyle::UiBody,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: self.pt.text_primary,
         });
         let is_open = self.open_dropdown.is_some_and(|(id, _)| id == dd_id);
         let is_hov = self.hovered == Some(ControlId::Dropdown(dd_id));
-        draw_modern_dropdown(
-            self.surface,
+        self.surface
+            .fill_rounded_rect(dd_rect, self.pt.ctrl_radius, self.pt.input_bg);
+        self.surface.stroke_rounded_rect(
             dd_rect,
-            val_label,
-            is_open,
-            is_hov,
-            self.pt,
-            self.texts,
+            self.pt.ctrl_radius,
+            if is_open { 1.4 } else { 1.0 },
+            if is_open || is_hov {
+                self.pt.accent
+            } else {
+                self.pt.control_border
+            },
         );
+        let pad = (12.0 * s).round() as i32;
+        self.texts.push(TextRun {
+            x: dd_rect.x + pad,
+            y: dd_rect.y,
+            width: (dd_rect.width as i32 - pad - (28.0 * s).round() as i32).max(20),
+            height: dd_rect.height as i32,
+            text: val_label.into(),
+            style: TextStyle::UiBody,
+            align: TextAlign::LeftEllipsis,
+            color: self.pt.text_primary,
+        });
+        let cx = dd_rect.right() as f32 - 16.0 * s;
+        let cy = dd_rect.y as f32 + dd_rect.height as f32 * 0.5;
+        let c = self.pt.text_hint;
+        self.surface
+            .draw_line_aa(cx - 3.5 * s, cy - 2.2 * s, cx, cy - 5.2 * s, 1.4 * s, c);
+        self.surface
+            .draw_line_aa(cx, cy - 5.2 * s, cx + 3.5 * s, cy - 2.2 * s, 1.4 * s, c);
+        self.surface
+            .draw_line_aa(cx - 3.5 * s, cy + 2.2 * s, cx, cy + 5.2 * s, 1.4 * s, c);
+        self.surface
+            .draw_line_aa(cx, cy + 5.2 * s, cx + 3.5 * s, cy + 2.2 * s, 1.4 * s, c);
         self.hits.push(HitItem {
             id: ControlId::Dropdown(dd_id),
             rect: dd_rect,
         });
         if divider_below {
-            self.draw_row_divider(row_y, self.pt.row_h);
+            let dh = row_h
+                + if hint_below {
+                    (20.0 * s).round() as i32
+                } else {
+                    0
+                };
+            self.draw_row_divider(row_y, dh);
         }
     }
 
@@ -293,6 +350,7 @@ impl PageCtx<'_, '_> {
         disabled: bool,
         id: ControlId,
         divider_below: bool,
+        hint_below: bool,
     ) {
         let s = self.scale();
         let ix = self.inner_x();
@@ -312,7 +370,7 @@ impl PageCtx<'_, '_> {
             text: label.into(),
             style: TextStyle::UiBody,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: self.pt.text_primary,
         });
         draw_modern_button(
             self.surface,
@@ -330,7 +388,13 @@ impl PageCtx<'_, '_> {
             self.hits.push(HitItem { id, rect: btn_rc });
         }
         if divider_below {
-            self.draw_row_divider(row_y, self.pt.row_h);
+            let dh = self.pt.row_h
+                + if hint_below {
+                    (20.0 * s).round() as i32
+                } else {
+                    0
+                };
+            self.draw_row_divider(row_y, dh);
         }
     }
 
@@ -374,7 +438,7 @@ impl PageCtx<'_, '_> {
             text: label.into(),
             style: TextStyle::UiBody,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: self.pt.text_primary,
         });
 
         let mut bx = btns_start_x;
@@ -406,16 +470,16 @@ impl PageCtx<'_, '_> {
         let well_y = header_y + header_h + mid_gap;
         let well_rc = PhysicalRect::new(ix, well_y, iw as u32, well_h as u32);
         self.surface
-            .fill_rounded_rect(well_rc, self.pt.ctrl_radius, PANEL_CANVAS_BG);
+            .fill_rounded_rect(well_rc, self.pt.ctrl_radius, self.pt.input_bg);
         self.surface
             .stroke_rounded_rect(well_rc, self.pt.ctrl_radius, 1.0, self.pt.border);
 
         let trimmed = value.trim();
         let is_empty = trimmed.is_empty();
         let icon_color = if is_empty {
-            TOOLBAR_ICON_DISABLED
+            self.pt.text_hint
         } else {
-            TEXT_HINT
+            self.pt.text_muted
         };
         let icon_cx = ix as f32 + 18.0 * s;
         let icon_cy = well_y as f32 + well_h as f32 * 0.5;
@@ -441,11 +505,15 @@ impl PageCtx<'_, '_> {
                 TextStyle::UiRegular
             },
             align: TextAlign::LeftEllipsis,
-            color: if is_empty { TEXT_HINT } else { TEXT_MUTED },
+            color: if is_empty {
+                self.pt.text_hint
+            } else {
+                self.pt.text_muted
+            },
         });
 
         if divider_below {
-            self.draw_row_divider(row_y, total_h);
+            self.draw_row_divider(row_y, total_h + (20.0 * s).round() as i32);
         }
         total_h
     }
@@ -478,7 +546,7 @@ impl PageCtx<'_, '_> {
             text: label.into(),
             style: TextStyle::UiBody,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: self.pt.text_primary,
         });
         let inp_rc = PhysicalRect::new(
             ix + lbl_w,
@@ -506,7 +574,7 @@ impl PageCtx<'_, '_> {
         );
         if value.is_empty() && !is_foc {
             if let Some(last) = self.texts.last_mut() {
-                last.color = TEXT_HINT;
+                last.color = self.pt.text_hint;
             }
         }
         self.hits.push(HitItem {
@@ -524,7 +592,11 @@ impl PageCtx<'_, '_> {
                     self.pt.dropdown_h as u32,
                 );
                 let is_hov = self.hovered == Some(id);
-                let bg = if is_hov { TOOLBAR_HOVER } else { WHITE };
+                let bg = if is_hov {
+                    self.pt.hover_bg
+                } else {
+                    self.pt.input_bg
+                };
                 let border = if is_hov || visible {
                     self.pt.accent
                 } else {
@@ -542,7 +614,7 @@ impl PageCtx<'_, '_> {
                     if visible || is_hov {
                         self.pt.accent
                     } else {
-                        TOOLBAR_ICON
+                        self.pt.text_primary
                     },
                 );
                 self.hits.push(HitItem { id, rect: erc });
@@ -564,8 +636,8 @@ pub(super) struct OverlaySnapshot<'a> {
     pub content_x: i32,
     pub content_w: i32,
     pub scale: f32,
-    pub tab_label: &'static str,
-    pub acrylic: bool,
+    pub breadcrumb: String,
+    pub pt: PanelTheme,
     pub scroll_y: i32,
     pub saved_notice: Option<(NoticeKind, String)>,
     pub scrollbar_track: Option<PhysicalRect>,
@@ -584,29 +656,22 @@ pub(super) fn draw_overlay_layer(
     overlay_hits: &mut Vec<HitItem>,
 ) {
     let s = snap.scale;
-    let pt = PanelTheme {
-        accent: snap.config.theme_accent_rgba(),
-        border: snap.config.theme_border_color_rgba(),
-        ..PanelTheme::for_scale(s)
-    };
+    let pt = snap.pt;
 
-    // 1. 吸顶标题栏（含页面标题、分色自动淡出胶囊、滚动底部分隔线）
-    if !snap.acrylic {
-        overlay_surface.fill_rect(
-            snap.side_w + 1,
-            0,
-            (snap.width - snap.side_w - 1).max(0),
-            snap.header_h,
-            PANEL_CANVAS_BG,
-        );
-    }
+    overlay_surface.fill_rect(
+        snap.side_w + 1,
+        0,
+        (snap.width - snap.side_w - 1).max(0),
+        snap.header_h,
+        pt.canvas_bg,
+    );
     if snap.scroll_y > 0 {
         overlay_surface.fill_rect(
             snap.side_w + 1,
             snap.header_h - 1,
             (snap.width - snap.side_w - 1).max(0),
             1,
-            snap.config.theme_border_color_rgba(),
+            pt.divider,
         );
     }
     let title_h = (34.0 * s).round() as i32;
@@ -616,10 +681,10 @@ pub(super) fn draw_overlay_layer(
         y: title_y,
         width: (snap.content_w / 2).max(120),
         height: title_h,
-        text: snap.tab_label.into(),
-        style: TextStyle::UiTitle,
+        text: snap.breadcrumb.clone(),
+        style: TextStyle::UiBodySemibold,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: pt.text_primary,
     });
     if let Some((kind, notice)) = snap.saved_notice.as_ref() {
         let nw = (268.0 * s).round().min(snap.content_w as f32 * 0.56) as i32;
@@ -687,6 +752,13 @@ pub(super) fn draw_overlay_layer(
     };
     let cfg = snap.config;
     let (labels, selected_idx): (Vec<&str>, usize) = match dd_id {
+        DropdownId::SettingsTheme => (
+            SETTINGS_THEME_OPTIONS.iter().map(|(_, l)| *l).collect(),
+            SETTINGS_THEME_OPTIONS
+                .iter()
+                .position(|(k, _)| *k == cfg.settings_theme)
+                .unwrap_or(0),
+        ),
         DropdownId::HistoryLimit => (
             HISTORY_LIMIT_OPTIONS.iter().map(|(_, l)| *l).collect(),
             HISTORY_LIMIT_OPTIONS
@@ -800,7 +872,7 @@ pub(super) fn draw_overlay_layer(
     };
     let pop_rect = PhysicalRect::new(anchor.x, pop_y, anchor.width, pop_h as u32);
     overlay_surface.draw_soft_shadow(pop_rect, 8.0 * s, (3.0 * s).round() as i32);
-    overlay_surface.fill_rounded_rect(pop_rect, 8.0 * s, WHITE);
+    overlay_surface.fill_rounded_rect(pop_rect, 8.0 * s, pt.card_bg);
     overlay_surface.stroke_rounded_rect(pop_rect, 8.0 * s, 1.0, pt.border);
 
     for (i, label) in labels.iter().enumerate() {
@@ -816,7 +888,7 @@ pub(super) fn draw_overlay_layer(
         if is_sel {
             overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, snap.config.theme_accent_rgba());
         } else if is_hov {
-            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, TOOLBAR_HOVER);
+            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, pt.hover_bg);
         }
         overlay_texts.push(TextRun {
             x: opt_rect.x + (10.0 * s).round() as i32,
@@ -830,7 +902,7 @@ pub(super) fn draw_overlay_layer(
                 TextStyle::UiBody
             },
             align: TextAlign::LeftEllipsis,
-            color: if is_sel { WHITE } else { TOOLBAR_ICON },
+            color: if is_sel { WHITE } else { pt.text_primary },
         });
         overlay_hits.push(HitItem { id, rect: opt_rect });
     }

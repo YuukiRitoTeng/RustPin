@@ -522,11 +522,12 @@ pub(crate) fn panel_theme_for_config(scale: f32, config: &crate::config::AppConf
 }
 /// 绘制统一风格的面板白色圆角卡片容器。
 pub(crate) fn draw_panel_card(surface: &mut Surface<'_>, rect: PhysicalRect, pt: PanelTheme) {
-    surface.fill_rounded_rect(rect, pt.card_radius, WHITE);
+    surface.fill_rounded_rect(rect, pt.card_radius, pt.card_bg);
     surface.stroke_rounded_rect(rect, pt.card_radius, 1.0, pt.border);
 }
 
 /// 绘制圆角复选框（选中时使用主题色和白色对勾）。
+#[allow(dead_code)]
 pub(crate) fn draw_modern_checkbox(
     surface: &mut Surface<'_>,
     x: i32,
@@ -544,7 +545,7 @@ pub(crate) fn draw_modern_checkbox(
         let cyf = r.y as f32 + sz as f32 * 0.5;
         draw_checkmark_icon(surface, cx, cyf, sz as f32 * 0.85, WHITE);
     } else {
-        surface.fill_rounded_rect(r, radius, WHITE);
+        surface.fill_rounded_rect(r, radius, pt.input_bg);
         surface.stroke_rounded_rect(
             r,
             radius,
@@ -559,6 +560,7 @@ pub(crate) fn draw_modern_checkbox(
 }
 
 /// 绘制现代化圆角下拉选择框。
+#[allow(dead_code)]
 pub(crate) fn draw_modern_dropdown(
     surface: &mut Surface<'_>,
     rect: PhysicalRect,
@@ -568,7 +570,7 @@ pub(crate) fn draw_modern_dropdown(
     pt: PanelTheme,
     texts: &mut Vec<TextRun>,
 ) {
-    surface.fill_rounded_rect(rect, pt.ctrl_radius, WHITE);
+    surface.fill_rounded_rect(rect, pt.ctrl_radius, pt.input_bg);
     let border = if open || hovered {
         pt.accent
     } else {
@@ -584,7 +586,7 @@ pub(crate) fn draw_modern_dropdown(
         text: label.into(),
         style: TextStyle::UiBody,
         align: TextAlign::LeftEllipsis,
-        color: TOOLBAR_ICON,
+        color: pt.text_primary,
     });
     draw_chevron(
         surface,
@@ -621,7 +623,7 @@ pub(crate) fn draw_modern_button(
     let (bg, border, fg) = match style.variant {
         ButtonVariant::Primary => {
             if style.disabled {
-                (TOOLBAR_HOVER, None, TOOLBAR_ICON_DISABLED)
+                (pt.hover_bg, None, pt.text_hint)
             } else if style.hovered {
                 (pt.accent_hover, None, WHITE)
             } else {
@@ -630,16 +632,16 @@ pub(crate) fn draw_modern_button(
         }
         ButtonVariant::Secondary => {
             if style.disabled {
-                (TOOLBAR_HOVER, Some(pt.border), TOOLBAR_ICON_DISABLED)
+                (pt.hover_bg, Some(pt.border), pt.text_hint)
             } else if style.hovered {
-                (TOOLBAR_HOVER, Some(pt.control_border), TOOLBAR_ICON)
+                (pt.hover_bg, Some(pt.control_border), pt.text_primary)
             } else {
-                (WHITE, Some(pt.control_border), TOOLBAR_ICON)
+                (pt.input_bg, Some(pt.control_border), pt.text_primary)
             }
         }
         ButtonVariant::Danger => {
             if style.disabled {
-                (TOOLBAR_HOVER, None, TOOLBAR_ICON_DISABLED)
+                (pt.hover_bg, None, pt.text_hint)
             } else if style.hovered {
                 (DANGER_BTN_HOVER, None, WHITE)
             } else {
@@ -674,11 +676,11 @@ pub(crate) fn draw_modern_input(
     pt: PanelTheme,
     texts: &mut Vec<TextRun>,
 ) {
-    surface.fill_rounded_rect(rect, pt.ctrl_radius, WHITE);
+    surface.fill_rounded_rect(rect, pt.ctrl_radius, pt.input_bg);
     let border = if focused {
         pt.accent
     } else if hovered {
-        TEXT_HINT
+        pt.text_hint
     } else {
         pt.control_border
     };
@@ -698,7 +700,7 @@ pub(crate) fn draw_modern_input(
             text: value.to_string(),
             style: TextStyle::UiBody,
             align: TextAlign::LeftEllipsis,
-            color: TOOLBAR_ICON,
+            color: pt.text_primary,
         });
     }
 }

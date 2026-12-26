@@ -1073,8 +1073,8 @@ pub(crate) fn draw_settings_icon(
     color: Rgba,
 ) {
     let box_px = ui_icon_box_px(scale);
-    let hs = stroke_half(box_px, SW);
-    let hs_d = stroke_half(box_px, SW_DETAIL);
+    let hs = stroke_half(box_px, 1.5);
+    let hs_d = hs;
 
     match kind {
         SettingsIconKind::System => {
@@ -1097,17 +1097,21 @@ pub(crate) fn draw_settings_icon(
             });
         }
         SettingsIconKind::Annotation => {
-            draw_toolbar_icon_sized(
-                surface,
-                ToolbarAction::Tool(ToolKind::Pen),
-                cx,
-                cy,
-                box_px,
-                color,
-            );
+            rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+                let tube =
+                    (sd_segment(p, Vec2::new(6.8, 17.2), Vec2::new(17.2, 6.8)) - 2.7).abs() - hs;
+                let tip = sd_segment(p, Vec2::new(4.6, 19.4), Vec2::new(6.4, 17.6)) - hs_d;
+                let band = sd_segment(p, Vec2::new(14.8, 5.2), Vec2::new(18.8, 9.2)) - hs_d;
+                tube.min(tip).min(band)
+            });
         }
         SettingsIconKind::Save => {
-            draw_toolbar_icon_sized(surface, ToolbarAction::Save, cx, cy, box_px, color);
+            rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+                let body = sd_rounded_box(p, Vec2::new(12.0, 12.4), 8.0, 8.0, 1.8).abs() - hs;
+                let slot = sd_segment(p, Vec2::new(7.2, 8.8), Vec2::new(16.8, 8.8)) - hs_d;
+                let dot = (sd_circle(p, Vec2::new(12.0, 15.8), 2.4)).abs() - hs_d;
+                body.min(slot).min(dot)
+            });
         }
         SettingsIconKind::Ocr => {
             rasterize_sdf(surface, cx, cy, box_px, color, |p| {
