@@ -667,6 +667,7 @@ pub(crate) fn draw_modern_button(
 }
 
 /// 绘制现代化圆角单行输入框（支持聚焦蓝框与输入光标提示）。
+#[allow(dead_code)]
 pub(crate) fn draw_modern_input(
     surface: &mut Surface<'_>,
     rect: PhysicalRect,

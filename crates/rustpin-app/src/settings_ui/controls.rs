@@ -9,12 +9,14 @@
 use rustpin_core::{PhysicalRect, Rgba};
 
 use crate::config::AppConfig;
-use crate::floating_ui::{draw_modern_button, draw_modern_input, ButtonStyle, ButtonVariant};
+use crate::floating_ui::{ButtonStyle, ButtonVariant};
 use crate::icons::{draw_eye_icon, draw_file_icon, draw_folder_icon};
 use crate::render::Surface;
 use crate::text::{measure_text_width, TextAlign, TextRun, TextStyle};
 use crate::theme::{PanelTheme, DANGER, DANGER_SOFT, SUCCESS_SOFT, SUCCESS_TEXT, WHITE};
 
+use super::kit::{self, KitTokens};
+use super::kit::{draw_button as draw_modern_button, draw_input as draw_modern_input};
 use super::{
     ControlId, DropdownId, HitItem, InputId, NoticeKind, AI_PROTOCOL_OPTIONS,
     ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS, ANNO_THICKNESS_OPTIONS,
@@ -61,12 +63,6 @@ pub(super) struct PageCtx<'a, 'b> {
     pub toggle_anim: Option<(ControlId, f32)>,
 }
 
-fn lerp_color(a: Rgba, b: Rgba, t: f32) -> Rgba {
-    let t = t.clamp(0.0, 1.0);
-    let ch = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
-    Rgba::new(ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b), ch(a.a, b.a))
-}
-
 impl PageCtx<'_, '_> {
     #[inline]
     pub fn scale(&self) -> f32 {
@@ -103,113 +99,68 @@ impl PageCtx<'_, '_> {
         id: ControlId,
     ) {
         let s = self.scale();
+        let t = KitTokens::new(s, self.pt.canvas_bg.r < 128);
         let ix = self.inner_x();
         let iw = self.inner_w();
         let row_h = self.pt.row_h;
-        let track_pad = (10.0 * s).round() as i32;
-        let label_w = (190.0 * s).round() as i32;
-        let value_w = (56.0 * s).round() as i32;
+        let track_pad = t.px(10.0);
+        let label_w = t.px(190.0).min(iw / 2).max(80);
+        let value_w = t.px(56.0);
         let track_x = ix + label_w;
-        let track_w = (iw - label_w - value_w - (12.0 * s).round() as i32).max(40);
+        let track_w = (iw - label_w - value_w - t.px(12.0)).max(40);
         let cy = row_y + row_h / 2;
-        let track_h = (4.5 * s).round().max(3.0) as i32;
 
+        kit::draw_row_label(
+            self.texts,
+            ix,
+            row_y,
+            (track_x - ix - t.px(10.0)).max(40),
+            label,
+            enabled,
+            s,
+            &t,
+        );
+        let tw_px = measure_text_width(&value_text, TextStyle::UiRegular, s).ceil() as i32;
+        let val_w = tw_px.min(value_w).max(12);
         self.texts.push(TextRun {
-            x: ix,
-            y: row_y + (8.0 * s).round() as i32,
-            width: label_w - (10.0 * s).round() as i32,
-            height: (20.0 * s).round() as i32,
-            text: label.into(),
-            style: TextStyle::UiRegular,
-            align: TextAlign::Left,
-            color: if enabled {
-                self.pt.text_primary
-            } else {
-                self.pt.text_hint
-            },
-        });
-        self.texts.push(TextRun {
-            x: ix + iw - value_w,
-            y: cy - (10.0 * s).round() as i32,
-            width: value_w,
-            height: (20.0 * s).round() as i32,
+            x: ix + iw - val_w,
+            y: cy - t.px(10.0),
+            width: val_w,
+            height: t.px(20.0).max(16),
             text: value_text,
-            style: TextStyle::UiBodySemibold,
-            align: TextAlign::Left,
-            color: if enabled {
-                self.pt.text_primary
-            } else {
-                self.pt.text_hint
-            },
+            style: TextStyle::UiRegular,
+            align: TextAlign::LeftEllipsis,
+            color: if enabled { t.text_muted } else { t.text_dim },
         });
 
-        let clamped = frac.clamp(0.0, 1.0);
-        let fill_w = (clamped * track_w as f32).round() as i32;
-        self.surface.fill_rounded_rect(
-            PhysicalRect::new(track_x, cy - track_h / 2, track_w as u32, track_h as u32),
-            track_h as f32 * 0.5,
-            self.pt.divider,
-        );
-        if fill_w > 0 {
-            self.surface.fill_rounded_rect(
-                PhysicalRect::new(track_x, cy - track_h / 2, fill_w as u32, track_h as u32),
-                track_h as f32 * 0.5,
-                if enabled {
-                    self.pt.accent
-                } else {
-                    self.pt.text_hint
-                },
-            );
-        }
-        let thumb_x = track_x as f32 + clamped * track_w as f32;
-        self.surface.fill_circle(thumb_x, cy as f32, 7.0 * s, WHITE);
-        self.surface.stroke_circle(
-            thumb_x,
-            cy as f32,
-            6.2 * s,
-            2.0 * s,
-            if enabled {
-                self.pt.accent
-            } else {
-                self.pt.text_hint
-            },
-        );
+        kit::draw_slider_track_thumb(self.surface, track_x, track_w, cy, frac, enabled, s, &t);
         let hit_rect = PhysicalRect::new(
             track_x - track_pad,
-            cy - (14.0 * s) as i32,
+            cy - t.px(14.0),
             (track_w + track_pad * 2) as u32,
-            (28.0 * s) as u32,
+            t.px(28.0) as u32,
         );
         self.hits.push(HitItem { id, rect: hit_rect });
         self.draw_row_divider(row_y, row_h);
     }
 
     pub fn draw_row_divider(&mut self, row_y: i32, row_h: i32) {
-        self.surface.fill_rect(
+        let s = self.scale();
+        let t = KitTokens::new(s, self.pt.canvas_bg.r < 128);
+        kit::draw_row_divider(
+            self.surface,
             self.inner_x(),
-            row_y + row_h - 1,
+            row_y + row_h,
             self.inner_w(),
-            1,
-            self.pt.divider,
+            s,
+            &t,
         );
     }
 
     pub fn draw_section_title(&mut self, y: i32, title: &str) {
         let s = self.scale();
-        self.texts.push(TextRun {
-            x: self.content_x,
-            y,
-            width: self.content_w,
-            height: (20.0 * s).round() as i32,
-            text: title.into(),
-            style: TextStyle::UiCaption,
-            align: TextAlign::Left,
-            color: if self.pt.canvas_bg.r < 128 {
-                self.pt.text_hint
-            } else {
-                Rgba::new(0x9A, 0xA0, 0xAB, 0xFF)
-            },
-        });
+        let t = KitTokens::new(s, self.pt.canvas_bg.r < 128);
+        kit::draw_group_title(self.texts, self.content_x, y, self.content_w, title, s, &t);
     }
 
     pub fn checkbox_row(
@@ -222,45 +173,45 @@ impl PageCtx<'_, '_> {
         divider_below: bool,
     ) {
         let s = self.scale();
+        let t = KitTokens::new(s, self.pt.canvas_bg.r < 128);
         let ix = self.inner_x();
         let iw = self.inner_w();
         let row_h = self.pt.row_h;
         let row_rect = PhysicalRect::new(ix, row_y, iw as u32, row_h as u32);
-        let sw_w = (32.0 * s).round() as i32;
-        let sw_h = (18.0 * s).round() as i32;
-        self.texts.push(TextRun {
-            x: ix,
-            y: row_y + (8.0 * s).round() as i32,
-            width: (iw - sw_w - (24.0 * s).round() as i32).max(80),
-            height: (20.0 * s).round() as i32,
-            text: label.into(),
-            style: TextStyle::UiRegular,
-            align: TextAlign::Left,
-            color: self.pt.text_primary,
-        });
+        let sw_w = t.px(32.0);
+        let sw_h = t.px(18.0);
+        let inner_r = self.content_x + self.content_w - self.pt.card_pad_x;
+        kit::draw_row_label(
+            self.texts,
+            ix,
+            row_y,
+            (inner_r - sw_w - t.px(24.0) - ix).max(80),
+            label,
+            true,
+            s,
+            &t,
+        );
         let frac = self
             .toggle_anim
             .and_then(|(aid, f)| if aid == id { Some(f) } else { None })
             .unwrap_or(if checked { 1.0 } else { 0.0 })
             .clamp(0.0, 1.0);
-        let sx = self.content_x + self.content_w - self.pt.card_pad_x - sw_w;
+        let sx = inner_r - sw_w;
         let sy = row_y + (row_h - sw_h) / 2;
-        self.surface.fill_rounded_rect(
+        kit::draw_toggle(
+            self.surface,
             PhysicalRect::new(sx, sy, sw_w as u32, sw_h as u32),
-            sw_h as f32 * 0.5,
-            lerp_color(self.pt.toggle_off_bg, self.pt.accent, frac),
+            frac,
+            s,
+            &t,
         );
-        let margin = 2.5 * s;
-        let kr = sw_h as f32 * 0.5 - margin;
-        let cx = sx as f32 + margin + kr + frac * (sw_w as f32 - 2.0 * (margin + kr));
-        self.surface
-            .fill_circle(cx, sy as f32 + sw_h as f32 * 0.5, kr, WHITE);
         self.hits.push(HitItem { id, rect: row_rect });
         if divider_below {
             self.draw_row_divider(row_y, row_h);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn dropdown_row(
         &mut self,
         row_y: i32,
@@ -271,111 +222,108 @@ impl PageCtx<'_, '_> {
         hint_below: bool,
     ) {
         let s = self.scale();
+        let t = KitTokens::new(s, self.pt.canvas_bg.r < 128);
         let ix = self.inner_x();
-        let inner_r = self.content_x + self.content_w - self.pt.card_pad_x;
+        let iw = self.inner_w();
         let row_h = self.pt.row_h;
-        let cy = row_y + row_h / 2;
-        let dd_w = self.pt.dropdown_w.min(self.inner_w() / 2);
+        let inner_r = self.content_x + self.content_w - self.pt.card_pad_x;
+        let dd_w = t.px(150.0).min(iw / 2).max(80);
         let dd_x = inner_r - dd_w;
-        let (ty, th) = if hint_below {
-            (row_y + (8.0 * s).round() as i32, (20.0 * s).round() as i32)
+        let cy = row_y + row_h / 2;
+        if hint_below {
+            kit::draw_row_label(
+                self.texts,
+                ix,
+                row_y,
+                (dd_x - ix - t.px(16.0)).max(60),
+                label,
+                true,
+                s,
+                &t,
+            );
         } else {
-            (row_y, row_h)
-        };
-        let chev_cx = inner_r as f32 - 8.0 * s;
-        let val_right = (chev_cx - 10.0 * s).round() as i32;
-        let val_w = (measure_text_width(val_label, TextStyle::UiBody, s).ceil() as i32).max(12);
-        let val_x = (val_right - val_w).max(dd_x);
-        self.texts.push(TextRun {
-            x: ix,
-            y: ty,
-            width: (val_x - ix - (12.0 * s).round() as i32).max(60),
-            height: th,
-            text: label.into(),
-            style: TextStyle::UiRegular,
-            align: TextAlign::Left,
-            color: self.pt.text_primary,
-        });
+            self.texts.push(TextRun {
+                x: ix,
+                y: cy - t.px(10.0),
+                width: (dd_x - ix - t.px(16.0)).max(60),
+                height: t.px(20.0).max(16),
+                text: label.into(),
+                style: TextStyle::UiRegular,
+                align: TextAlign::Left,
+                color: t.text_primary,
+            });
+        }
         let is_open = self.open_dropdown.is_some_and(|(id, _)| id == dd_id);
         let is_hov = self.hovered == Some(ControlId::Dropdown(dd_id));
-        if is_hov || is_open {
-            let hrc = PhysicalRect::new(
-                dd_x,
-                row_y + (row_h - (32.0 * s).round() as i32) / 2,
-                dd_w as u32,
-                (32.0 * s).round() as u32,
-            );
-            self.surface
-                .fill_rounded_rect(hrc, 6.0 * s, self.pt.hover_bg);
-        }
-        self.texts.push(TextRun {
-            x: val_x,
-            y: cy - (10.0 * s).round() as i32,
-            width: (val_right - val_x).max(12),
-            height: (20.0 * s).round() as i32,
-            text: val_label.into(),
-            style: TextStyle::UiRegular,
-            align: TextAlign::LeftEllipsis,
-            color: if is_open || is_hov {
-                self.pt.accent
-            } else {
-                self.pt.text_muted
-            },
-        });
-        let c = if self.pt.text_primary.r < 0x80 {
-            rustpin_core::Rgba::new(0x9A, 0x9E, 0xA6, 0xFF)
-        } else {
-            self.pt.text_hint
-        };
-        let cyf = cy as f32;
-        self.surface.draw_line_aa(
-            chev_cx - 3.2 * s,
-            cyf - 1.55 * s,
-            chev_cx,
-            cyf - 3.95 * s,
-            0.85 * s,
-            c,
-        );
-        self.surface.draw_line_aa(
-            chev_cx,
-            cyf - 3.95 * s,
-            chev_cx + 3.2 * s,
-            cyf - 1.55 * s,
-            0.85 * s,
-            c,
-        );
-        self.surface.draw_line_aa(
-            chev_cx - 3.2 * s,
-            cyf + 1.55 * s,
-            chev_cx,
-            cyf + 3.95 * s,
-            0.85 * s,
-            c,
-        );
-        self.surface.draw_line_aa(
-            chev_cx,
-            cyf + 3.95 * s,
-            chev_cx + 3.2 * s,
-            cyf + 1.55 * s,
-            0.85 * s,
-            c,
-        );
-        let hit_rect = PhysicalRect::new(
-            dd_x,
-            row_y + (row_h - (32.0 * s).round() as i32) / 2,
-            dd_w as u32,
-            (32.0 * s).round() as u32,
+        kit::draw_dropdown_control(
+            self.surface,
+            self.texts,
+            inner_r,
+            cy,
+            val_label,
+            is_hov || is_open,
+            s,
+            &t,
         );
         self.hits.push(HitItem {
             id: ControlId::Dropdown(dd_id),
-            rect: hit_rect,
+            rect: PhysicalRect::new(dd_x, row_y, dd_w as u32, row_h as u32),
         });
         if divider_below {
             self.draw_row_divider(row_y, row_h);
         }
     }
 
-    /// 左侧标签 + 右侧单个操作按钮的标准行。
+    pub fn theme_segmented_row(&mut self, row_y: i32, current_key: &str, divider_below: bool) {
+        let s = self.scale();
+        let t = KitTokens::new(s, self.pt.canvas_bg.r < 128);
+        let ix = self.inner_x();
+        let row_h = self.pt.row_h;
+        let inner_r = self.content_x + self.content_w - self.pt.card_pad_x;
+        let (outer, segs) = kit::theme_segment_rects(inner_r, row_y, row_h, s);
+        kit::draw_row_label(
+            self.texts,
+            ix,
+            row_y,
+            (outer.x - ix - t.px(16.0)).max(80),
+            "设置窗口主题",
+            true,
+            s,
+            &t,
+        );
+        let selected_idx = match current_key {
+            "system" => 0,
+            "dark" => 2,
+            _ => 1,
+        };
+        let seg_ids = [
+            ControlId::ThemeSegment(0),
+            ControlId::ThemeSegment(1),
+            ControlId::ThemeSegment(2),
+        ];
+        kit::draw_segmented_visual(
+            self.surface,
+            self.texts,
+            outer,
+            &segs,
+            ["跟随系统", "浅色", "深色"],
+            selected_idx,
+            self.hovered,
+            seg_ids,
+            s,
+            &t,
+        );
+        for (i, rc) in segs.iter().enumerate() {
+            self.hits.push(HitItem {
+                id: seg_ids[i],
+                rect: *rc,
+            });
+        }
+        if divider_below {
+            self.draw_row_divider(row_y, row_h);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn action_row(
         &mut self,
@@ -400,7 +348,7 @@ impl PageCtx<'_, '_> {
             self.pt.btn_h as u32,
         );
         let (ty, th) = if hint_below {
-            (row_y + (8.0 * s).round() as i32, (20.0 * s).round() as i32)
+            (row_y + (5.0 * s).round() as i32, (26.0 * s).round() as i32)
         } else {
             (row_y, self.pt.row_h)
         };
@@ -583,7 +531,7 @@ impl PageCtx<'_, '_> {
             }
         };
         let inp_w = (self.inner_w() - lbl_w - acc_w - gap).max(140);
-        let inp_h = (24.0 * s).round() as i32;
+        let inp_h = (28.0 * s).round() as i32;
         self.texts.push(TextRun {
             x: ix,
             y: if hint_below {
@@ -604,7 +552,7 @@ impl PageCtx<'_, '_> {
         });
         let inp_rc = PhysicalRect::new(
             ix + lbl_w,
-            row_y + (6.0 * s).round() as i32,
+            row_y + (self.pt.row_h - inp_h) / 2,
             inp_w as u32,
             inp_h as u32,
         );
@@ -683,21 +631,22 @@ pub(super) struct OverlaySnapshot<'a> {
     pub height: i32,
     pub side_w: i32,
     pub header_h: i32,
-    pub content_x: i32,
-    pub content_w: i32,
     pub scale: f32,
     pub breadcrumb: String,
+    pub canvas_bg: Rgba,
     pub pt: PanelTheme,
     pub saved_notice: Option<(NoticeKind, String)>,
     pub scrollbar_track: Option<PhysicalRect>,
     pub scrollbar_thumb: Option<PhysicalRect>,
+    pub scrollbar_alpha: f32,
     pub dragging_sb: bool,
+    pub scrolled: bool,
     pub open_dropdown: Option<(DropdownId, PhysicalRect)>,
     pub hovered: Option<ControlId>,
     pub config: &'a AppConfig,
 }
 
-/// 第二阶段顶层合成：依次绘制吸顶标题栏、现代半透明滚动条与悬浮下拉菜单。
+/// 第二阶段顶层合成：吸顶标题带、自动隐藏覆盖滚动条与悬浮下拉菜单。
 pub(super) fn draw_overlay_layer(
     snap: &OverlaySnapshot<'_>,
     overlay_surface: &mut Surface<'_>,
@@ -705,129 +654,38 @@ pub(super) fn draw_overlay_layer(
     overlay_hits: &mut Vec<HitItem>,
 ) {
     let s = snap.scale;
-    let pt = snap.pt;
-
-    overlay_surface.fill_rect(
-        snap.side_w + 1,
-        0,
-        (snap.width - snap.side_w - 1).max(0),
+    let t = KitTokens::new(s, snap.pt.canvas_bg.r < 128);
+    kit::draw_title_bar(
+        overlay_surface,
+        overlay_texts,
+        overlay_hits,
+        snap.width,
+        snap.side_w,
         snap.header_h,
-        pt.canvas_bg,
+        &snap.breadcrumb,
+        snap.canvas_bg,
+        s,
+        &t,
+        snap.hovered,
     );
-    let mut crumb_parts = snap.breadcrumb.splitn(2, '›');
-    let crumb_left = crumb_parts.next().unwrap_or("").trim();
-    let crumb_right = crumb_parts.next().unwrap_or("").trim();
-    let crumb_y = (14.4 * s).round() as i32;
-    overlay_texts.push(TextRun {
-        x: snap.content_x,
-        y: crumb_y,
-        width: (34.0 * s).round() as i32,
-        height: (20.0 * s).round() as i32,
-        text: crumb_left.to_string(),
-        style: TextStyle::UiRegular,
-        align: TextAlign::Left,
-        color: pt.text_muted,
-    });
-    overlay_texts.push(TextRun {
-        x: snap.content_x + (24.0 * s).round() as i32,
-        y: crumb_y,
-        width: (24.0 * s).round() as i32,
-        height: (20.0 * s).round() as i32,
-        text: "›".to_string(),
-        style: TextStyle::UiRegular,
-        align: TextAlign::Center,
-        color: pt.text_muted,
-    });
-    overlay_texts.push(TextRun {
-        x: snap.content_x + (46.4 * s).round() as i32,
-        y: crumb_y,
-        width: (snap.content_w / 2).max(120),
-        height: (20.0 * s).round() as i32,
-        text: crumb_right.to_string(),
-        style: TextStyle::UiRegular,
-        align: TextAlign::Left,
-        color: pt.text_primary,
-    });
-    let btn_cy = 25.6 * s;
-    let btn_s = (28.0 * s).round() as i32;
-    let centers = [
-        (ControlId::WinMin, snap.width as f32 - 84.0 * s),
-        (ControlId::WinMax, snap.width as f32 - 55.5 * s),
-        (ControlId::WinClose, snap.width as f32 - 27.0 * s),
-    ];
-    for (id, cx) in centers {
-        let rc = PhysicalRect::new(
-            (cx - btn_s as f32 * 0.5).round() as i32,
-            (btn_cy - btn_s as f32 * 0.5).round() as i32,
-            btn_s as u32,
-            btn_s as u32,
+    if snap.scrolled {
+        overlay_surface.fill_rect(
+            snap.side_w + 1,
+            snap.header_h - 1,
+            (snap.width - snap.side_w - 1).max(0),
+            1,
+            t.divider,
         );
-        let is_hov = snap.hovered == Some(id);
-        if is_hov {
-            let bg = if id == ControlId::WinClose {
-                Rgba::new(0xC4, 0x2B, 0x1C, 0xFF)
-            } else {
-                pt.hover_bg
-            };
-            overlay_surface.fill_rounded_rect(rc, 6.0 * s, bg);
-        }
-        let col = if id == ControlId::WinClose && is_hov {
-            WHITE
-        } else {
-            pt.text_primary
-        };
-        match id {
-            ControlId::WinMin => {
-                overlay_surface.draw_line_aa(
-                    cx - 5.0 * s,
-                    btn_cy,
-                    cx + 5.0 * s,
-                    btn_cy,
-                    1.2 * s,
-                    col,
-                );
-            }
-            ControlId::WinMax => {
-                overlay_surface.stroke_rounded_rect(
-                    PhysicalRect::new(
-                        (cx - 5.0 * s) as i32,
-                        (btn_cy - 5.0 * s) as i32,
-                        (10.0 * s) as u32,
-                        (10.0 * s) as u32,
-                    ),
-                    0.5 * s,
-                    1.1 * s,
-                    col,
-                );
-            }
-            _ => {
-                overlay_surface.draw_line_aa(
-                    cx - 4.5 * s,
-                    btn_cy - 4.5 * s,
-                    cx + 4.5 * s,
-                    btn_cy + 4.5 * s,
-                    1.2 * s,
-                    col,
-                );
-                overlay_surface.draw_line_aa(
-                    cx + 4.5 * s,
-                    btn_cy - 4.5 * s,
-                    cx - 4.5 * s,
-                    btn_cy + 4.5 * s,
-                    1.2 * s,
-                    col,
-                );
-            }
-        }
-        overlay_hits.push(HitItem { id, rect: rc });
     }
     if let Some((kind, notice)) = snap.saved_notice.as_ref() {
-        let nw = (268.0 * s).round().min(snap.content_w as f32 * 0.56) as i32;
-        let nh = (28.0 * s).round() as i32;
+        let nw = (268.0 * s)
+            .round()
+            .min((snap.width - snap.side_w) as f32 * 0.56) as i32;
+        let nh = t.px(28.0).max(22);
         let nr = PhysicalRect::new(
-            snap.content_x + snap.content_w - nw,
+            snap.width - nw - t.px(112.0),
             (snap.header_h - nh) / 2,
-            nw as u32,
+            nw.max(80) as u32,
             nh as u32,
         );
         let (bg, fg, prefix) = match kind {
@@ -836,52 +694,51 @@ pub(super) fn draw_overlay_layer(
         };
         overlay_surface.fill_rounded_rect(nr, nh as f32 * 0.5, bg);
         overlay_texts.push(TextRun {
-            x: nr.x + (10.0 * s).round() as i32,
+            x: nr.x + t.px(10.0),
             y: nr.y,
-            width: (nw - (20.0 * s).round() as i32).max(40),
+            width: (nw - t.px(20.0)).max(40),
             height: nh,
             text: format!("{prefix} {notice}"),
-            style: TextStyle::UiCaption,
+            style: TextStyle::UiSmall,
             align: TextAlign::Center,
             color: fg,
         });
     }
 
-    // 2. 右侧现代半透明滚动条
-    if let (Some(track), Some(thumb)) = (snap.scrollbar_track, snap.scrollbar_thumb) {
-        let active_sb = snap.dragging_sb
-            || matches!(
-                snap.hovered,
-                Some(ControlId::ScrollbarThumb | ControlId::ScrollbarTrack)
-            );
-        if active_sb {
-            let tr_vis = PhysicalRect::new(thumb.x, track.y, thumb.width, track.height);
+    if snap.scrollbar_alpha > 0.01 {
+        if let (Some(track), Some(thumb)) = (snap.scrollbar_track, snap.scrollbar_thumb) {
+            let active_sb = snap.dragging_sb
+                || matches!(
+                    snap.hovered,
+                    Some(ControlId::ScrollbarThumb | ControlId::ScrollbarTrack)
+                );
+            let col = if active_sb {
+                t.scrollbar_active
+            } else {
+                t.scrollbar
+            };
             overlay_surface.fill_rounded_rect(
-                tr_vis,
+                thumb,
                 thumb.width as f32 * 0.5,
-                Rgba::new(0xCB, 0xD5, 0xE1, 0x60),
+                kit::with_opacity(col, snap.scrollbar_alpha),
             );
+            overlay_hits.push(HitItem {
+                id: ControlId::ScrollbarTrack,
+                rect: track,
+            });
+            let hit_thumb = PhysicalRect::new(
+                (thumb.x - t.px(4.0)).max(0),
+                thumb.y,
+                ((thumb.width as i32) + t.px(8.0)) as u32,
+                thumb.height,
+            );
+            overlay_hits.push(HitItem {
+                id: ControlId::ScrollbarThumb,
+                rect: hit_thumb,
+            });
         }
-        let thumb_col = if snap.dragging_sb {
-            Rgba::new(0x47, 0x55, 0x69, 0xDC)
-        } else if active_sb {
-            Rgba::new(0x64, 0x74, 0x8B, 0xC8)
-        } else {
-            Rgba::new(0x94, 0xA3, 0xB8, 0x92)
-        };
-        overlay_surface.fill_rounded_rect(thumb, thumb.width as f32 * 0.5, thumb_col);
-        overlay_hits.push(HitItem {
-            id: ControlId::ScrollbarTrack,
-            rect: track,
-        });
-        let hit_thumb = PhysicalRect::new(thumb.x - 4, thumb.y, thumb.width + 8, thumb.height);
-        overlay_hits.push(HitItem {
-            id: ControlId::ScrollbarThumb,
-            rect: hit_thumb,
-        });
     }
 
-    // 3. 顶层悬浮下拉选项菜单
     let Some((dd_id, anchor)) = snap.open_dropdown else {
         return;
     };
@@ -997,50 +854,20 @@ pub(super) fn draw_overlay_layer(
         ),
     };
 
-    let pad = (6.0 * s).round() as i32;
-    let row_h = (34.0 * s).round() as i32;
-    let pop_h = pad * 2 + row_h * labels.len() as i32;
-    let pop_y = if anchor.bottom() + 4 + pop_h <= snap.height - 8 {
-        anchor.bottom() + 4
-    } else {
-        (anchor.y - 4 - pop_h).max(snap.header_h + 4)
-    };
-    let pop_rect = PhysicalRect::new(anchor.x, pop_y, anchor.width, pop_h as u32);
-    overlay_surface.draw_soft_shadow(pop_rect, 8.0 * s, (3.0 * s).round() as i32);
-    overlay_surface.fill_rounded_rect(pop_rect, 8.0 * s, pt.input_bg);
-    overlay_surface.stroke_rounded_rect(pop_rect, 8.0 * s, 1.0, pt.border);
-
-    for (i, label) in labels.iter().enumerate() {
-        let opt_rect = PhysicalRect::new(
-            pop_rect.x + pad,
-            pop_rect.y + pad + i as i32 * row_h,
-            (pop_rect.width as i32 - pad * 2).max(20) as u32,
-            row_h as u32,
-        );
-        let id = ControlId::DropdownOption(dd_id, i);
-        let is_sel = i == selected_idx;
-        let is_hov = snap.hovered == Some(id);
-        if is_sel {
-            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, pt.nav_active_bg);
-        } else if is_hov {
-            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, pt.hover_bg);
-        }
-        overlay_texts.push(TextRun {
-            x: opt_rect.x + (10.0 * s).round() as i32,
-            y: opt_rect.y,
-            width: (opt_rect.width as i32 - (20.0 * s).round() as i32).max(20),
-            height: row_h,
-            text: (*label).into(),
-            style: if is_sel {
-                TextStyle::UiBodySemibold
-            } else {
-                TextStyle::UiBody
-            },
-            align: TextAlign::LeftEllipsis,
-            color: if is_sel { pt.accent } else { pt.text_primary },
-        });
-        overlay_hits.push(HitItem { id, rect: opt_rect });
-    }
+    kit::popup_options_view(
+        overlay_surface,
+        overlay_texts,
+        overlay_hits,
+        dd_id,
+        &labels,
+        selected_idx,
+        anchor,
+        snap.width,
+        snap.height,
+        snap.hovered,
+        s,
+        &t,
+    );
 }
 
 /// 在圆角小色块底部绘制轻量棋盘格（用于展示半透明自定义色板颜色）。

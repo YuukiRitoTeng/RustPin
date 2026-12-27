@@ -14,11 +14,13 @@ use rustpin_core::PhysicalRect;
 use rustpin_ocr::create_engine;
 use rustpin_platform::MAX_EXTRA_CAPTURE_HOTKEYS;
 
+use super::kit::{
+    draw_button as draw_modern_button, draw_card_panel as draw_panel_card,
+    draw_input as draw_modern_input, draw_row_hint,
+};
 use crate::canvas::COLOR_PALETTE;
 use crate::config::{AnnotationPrefs, AppConfig};
-use crate::floating_ui::{
-    draw_modern_button, draw_modern_input, draw_panel_card, ButtonStyle, ButtonVariant,
-};
+use crate::floating_ui::{ButtonStyle, ButtonVariant};
 use crate::icons::{draw_app_icon, draw_github_icon};
 use crate::text::{measure_text_width, TextAlign, TextRun, TextStyle};
 use crate::theme::{DANGER, SUCCESS_SOFT, SUCCESS_TEXT};
@@ -29,9 +31,8 @@ use super::{
     ActiveHotkeys, ControlId, DropdownId, HitItem, HotkeyTarget, InputId, PathField, SettingsTab,
     SliderId, AI_PROTOCOL_OPTIONS, ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS,
     ANNO_THICKNESS_OPTIONS, HISTORY_LIMIT_OPTIONS, OCR_OPTIONS, PIN_CARD_STYLE_OPTIONS,
-    PIN_DBLCLK_OPTIONS, SAVE_NAME_FORMAT_OPTIONS, SETTINGS_THEME_OPTIONS, SNAP_MODE_OPTIONS,
-    UPDATE_INTERVAL_OPTIONS, UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS,
-    WATERMARK_OPACITY_OPTIONS,
+    PIN_DBLCLK_OPTIONS, SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS, UPDATE_INTERVAL_OPTIONS,
+    UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS, WATERMARK_OPACITY_OPTIONS,
 };
 
 /// 供分页绘制只读访问的运行时状态视图（解耦对 `SettingsState` 内部可变字段的借用冲突）。
@@ -73,22 +74,14 @@ fn hint_h_px(_s: f32) -> i32 {
 
 fn hint_line(ctx: &mut PageCtx<'_, '_>, y: i32, text: &str) {
     let s = ctx.scale();
-    ctx.texts.push(TextRun {
-        x: ctx.inner_x(),
-        y,
-        width: ctx.inner_w(),
-        height: (16.0 * s).round() as i32,
-        text: text.into(),
-        style: TextStyle::UiCaption,
-        align: TextAlign::LeftEllipsis,
-        color: ctx.pt.text_hint,
-    });
+    let t = super::kit::KitTokens::new(s, ctx.pt.canvas_bg.r < 128);
+    draw_row_hint(ctx.texts, ctx.inner_x(), y, ctx.inner_w(), text, s, &t);
 }
 
 fn group_hdr(ctx: &mut PageCtx<'_, '_>, cy: i32, title: &str, sub: Option<&str>) -> i32 {
     let s = ctx.scale();
-    ctx.draw_section_title(cy + (2.5 * s).round() as i32, title);
-    let mut next = cy + (29.0 * s).round() as i32;
+    ctx.draw_section_title(cy, title);
+    let mut next = cy + (26.0 * s).round() as i32;
     if let Some(sub) = sub {
         ctx.texts.push(TextRun {
             x: ctx.content_x,
@@ -120,7 +113,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     let rh = pt.row_h;
     let hh = 0;
     let pad = pt.card_pad_y;
-    let gap = (13.4 * s).round() as i32;
+    let gap = (16.0 * s).round() as i32;
 
     cy = group_hdr(ctx, cy, "启动与通知", None);
     let hs = [rh + hh; 2];
@@ -137,7 +130,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     );
     hint_line(
         ctx,
-        ry + (30.5 * s).round() as i32,
+        ry + (29.0 * s).round() as i32,
         "登录当前 Windows 账户后在后台自动运行 RustPin",
     );
     ry += hs[0];
@@ -151,7 +144,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     );
     hint_line(
         ctx,
-        ry + (30.5 * s).round() as i32,
+        ry + (29.0 * s).round() as i32,
         "启动完成后在系统托盘弹出就绪提示",
     );
     cy += card1_h + gap;
@@ -171,7 +164,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     );
     hint_line(
         ctx,
-        r2 + (30.5 * s).round() as i32,
+        r2 + (29.0 * s).round() as i32,
         "为截图工具栏、提示气泡及 Win11 设置窗口启用模糊半透明效果",
     );
     r2 += hs[0];
@@ -185,7 +178,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     );
     hint_line(
         ctx,
-        r2 + (30.5 * s).round() as i32,
+        r2 + (29.0 * s).round() as i32,
         "为顶栏 Q 弹、工具栏与提示通知启用弹性过渡；贴图保持即时响应",
     );
     r2 += hs[1];
@@ -200,7 +193,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     );
     hint_line(
         ctx,
-        r2 + (30.5 * s).round() as i32,
+        r2 + (29.0 * s).round() as i32,
         "Win+Shift+S 顶栏指针滑过时图标的最大放大倍数（1.00–2.00）",
     );
     r2 += hs[2];
@@ -215,26 +208,14 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     );
     hint_line(
         ctx,
-        r2 + (30.5 * s).round() as i32,
+        r2 + (29.0 * s).round() as i32,
         "数值越高回弹越明显（0% 无回弹，100% 最弹）",
     );
     r2 += hs[3];
-    let theme_label = SETTINGS_THEME_OPTIONS
-        .iter()
-        .find(|(k, _)| *k == cfg.settings_theme)
-        .map(|(_, l)| *l)
-        .unwrap_or("深色");
-    ctx.dropdown_row(
-        r2,
-        "设置窗口主题",
-        theme_label,
-        DropdownId::SettingsTheme,
-        false,
-        true,
-    );
+    ctx.theme_segmented_row(r2, &cfg.settings_theme, false);
     hint_line(
         ctx,
-        r2 + (30.5 * s).round() as i32,
+        r2 + (29.0 * s).round() as i32,
         "深色 / 浅色 / 跟随 Windows 系统模式",
     );
     cy + card2_h
@@ -247,7 +228,7 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
     let rh = pt.row_h;
     let hh = 0;
     let pad = pt.card_pad_y;
-    let gap = (13.4 * s).round() as i32;
+    let gap = (16.0 * s).round() as i32;
 
     cy = group_hdr(ctx, cy, "截图交互", None);
     let hs = [rh + hh; 2];
@@ -269,7 +250,7 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
     );
     hint_line(
         ctx,
-        ry + (30.5 * s).round() as i32,
+        ry + (29.0 * s).round() as i32,
         "截图时自动识别窗口内控件或仅吸附顶层窗口",
     );
     ry += hs[0];
@@ -283,7 +264,7 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
     );
     hint_line(
         ctx,
-        ry + (30.5 * s).round() as i32,
+        ry + (29.0 * s).round() as i32,
         "唤起截图时在屏幕角落展示常用操作提示，靠近鼠标时自动避让",
     );
     cy += card1_h + gap;
@@ -308,7 +289,7 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
     );
     hint_line(
         ctx,
-        r2 + (30.5 * s).round() as i32,
+        r2 + (29.0 * s).round() as i32,
         "选择贴图窗口外围的阴影与高亮风格",
     );
     r2 += hs[0];
@@ -327,7 +308,7 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
     );
     hint_line(
         ctx,
-        r2 + (30.5 * s).round() as i32,
+        r2 + (29.0 * s).round() as i32,
         "鼠标左键双击桌面贴图时触发的快捷动作",
     );
     r2 += hs[1];
@@ -341,7 +322,7 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
     );
     hint_line(
         ctx,
-        r2 + (30.5 * s).round() as i32,
+        r2 + (29.0 * s).round() as i32,
         "贴到桌面时自动保持在所有普通窗口最上层",
     );
     cy + card2_h
@@ -553,7 +534,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -
     let hh = 0;
     let path_h = ctx.path_row_height();
     let pad = pt.card_pad_y;
-    let gap = (13.4 * s).round() as i32;
+    let gap = (16.0 * s).round() as i32;
 
     cy = group_hdr(ctx, cy, "截图保存", None);
     let hs = [rh + hh, path_h + hh, rh + hh, rh + hh];
@@ -570,7 +551,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -
     );
     hint_line(
         ctx,
-        ry + (30.5 * s).round() as i32,
+        ry + (29.0 * s).round() as i32,
         "复制或贴图时自动保存一份 PNG 到默认目录",
     );
     ry += hs[0];
@@ -620,7 +601,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -
     );
     hint_line(
         ctx,
-        ry + (30.5 * s).round() as i32,
+        ry + (29.0 * s).round() as i32,
         "自动保存或另存时使用的文件名规则",
     );
     ry += hs[2];
@@ -675,7 +656,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -
 
     hint_line(
         ctx,
-        ry + (30.5 * s).round() as i32,
+        ry + (29.0 * s).round() as i32,
         "文件名开头的自定义前缀，右侧为示例文件名",
     );
     cy += card1_h + gap;
@@ -700,7 +681,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -
     );
     hint_line(
         ctx,
-        r2 + (30.5 * s).round() as i32,
+        r2 + (29.0 * s).round() as i32,
         "超出上限后自动清理最早的本地历史记录",
     );
     r2 += hs[0];
@@ -763,7 +744,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -
     );
     hint_line(
         ctx,
-        r3 + (30.5 * s).round() as i32,
+        r3 + (29.0 * s).round() as i32,
         "将当前全部偏好保存为配置文件，便于换机同步",
     );
     r3 += hs[0];
@@ -780,7 +761,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -
     );
     hint_line(
         ctx,
-        r3 + (30.5 * s).round() as i32,
+        r3 + (29.0 * s).round() as i32,
         "从已有配置文件恢复偏好并立即生效",
     );
     r3 += hs[1];
@@ -797,7 +778,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -
     );
     hint_line(
         ctx,
-        r3 + (30.5 * s).round() as i32,
+        r3 + (29.0 * s).round() as i32,
         "恢复全部默认偏好，首次点击后需再次确认",
     );
     cy + card3_h
@@ -955,7 +936,7 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
             );
             hint_line(
                 ctx,
-                r + (30.5 * s).round() as i32,
+                r + (29.0 * s).round() as i32,
                 "自动查找本机已安装的本地 OCR 组件与运行库",
             );
             let top2 = group_hdr(
@@ -1869,7 +1850,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
     );
     hint_line(
         ctx,
-        ry + (30.5 * s).round() as i32,
+        ry + (29.0 * s).round() as i32,
         "定期在后台静默检查新版本",
     );
     ry += pt.row_h + (20.0 * s).round() as i32;
@@ -1905,7 +1886,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
     );
     hint_line(
         ctx,
-        r2 + (30.5 * s).round() as i32,
+        r2 + (29.0 * s).round() as i32,
         "快速查看配置文件、历史缓存与日志文件",
     );
     r2 += pt.row_h + (20.0 * s).round() as i32;
@@ -1922,7 +1903,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
     );
     hint_line(
         ctx,
-        r2 + (30.5 * s).round() as i32,
+        r2 + (29.0 * s).round() as i32,
         "打包系统环境与最近错误日志，方便反馈问题",
     );
     next_cy + uc2_h
