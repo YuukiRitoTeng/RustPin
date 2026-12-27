@@ -710,9 +710,212 @@ impl AppController {
     }
 }
 
+fn run_snip_bar_bench(seconds: f64, out_csv: &str) -> Result<String, String> {
+    use std::time::Duration;
+    use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEINPUT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetSystemMetrics, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+
+    unsafe { timeBeginPeriod(1) };
+    let monitors = enumerate_monitors().map_err(|e| format!("monitors: {e}"))?;
+    if monitors.is_empty() {
+        return Err("no monitors".into());
+    }
+    let snapshot = capture_desktop(&monitors).map_err(|e| format!("capture: {e}"))?;
+    let snap_rects = enumerate_visible_windows(snapshot.bounds);
+    let cfg = crate::config::AppConfig::default();
+    let options = OverlayOptions {
+        show_shortcut_guide: cfg.show_shortcut_guide,
+        default_window_snap: cfg.default_window_snap,
+        quick_copy_mode: true,
+        system_snip_mode: true,
+        last_selection: None,
+        initial_selection: None,
+        annotation_prefs: cfg.annotation.clone(),
+        pin_viewport: None,
+        ui_animation: true,
+        glass_effect: cfg.glass_effect,
+        snip_lens_max: cfg.snip_lens_max_factor(),
+        snip_jelly_zeta: cfg.snip_jelly_zeta() as f32,
+    };
+    let overlay = ActiveOverlay::start(
+        windows::Win32::Foundation::HWND::default(),
+        monitors,
+        snapshot,
+        snap_rects,
+        options,
+    )
+    .map_err(|e| format!("overlay start: {e}"))?;
+    let bar_rect = overlay
+        .system_snip_bar_rect()
+        .ok_or_else(|| "system snip bar layout missing".to_string())?;
+
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        let move_to = |x: i32, y: i32| {
+            let nx = (((x - vx) as i64 * 65535) / i64::from(vw.max(1) - 1).max(1)) as i32;
+            let ny = (((y - vy) as i64 * 65535) / i64::from(vh.max(1) - 1).max(1)) as i32;
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: nx,
+                        dy: ny,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+        };
+
+        let start = Instant::now();
+        let total_secs = seconds + 0.45;
+        let amp = (bar_rect.width as f32 * 0.46).round() as i32;
+        let cx = bar_rect.x + bar_rect.width as i32 / 2;
+        let cy = bar_rect.y + bar_rect.height as i32 / 2;
+        let mut msg = MSG::default();
+        let mut started_log = false;
+        let mut last_move = Instant::now();
+        while start.elapsed().as_secs_f64() < total_secs {
+            let t = start.elapsed().as_secs_f64();
+            if !started_log && t >= 0.45 {
+                crate::overlay::start_snip_bar_frame_log();
+                started_log = true;
+            }
+            if last_move.elapsed().as_millis() >= 3 {
+                let phase = t * std::f64::consts::PI * 2.0 * 2.2;
+                let x = cx + (phase.sin() * amp as f64).round() as i32;
+                move_to(x, cy);
+                last_move = Instant::now();
+            }
+            while PeekMessageW(
+                &mut msg,
+                windows::Win32::Foundation::HWND::default(),
+                0,
+                0,
+                PM_REMOVE,
+            )
+            .as_bool()
+            {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (rows, segs, dwm_fails, timer_fb) = crate::overlay::stop_snip_bar_frame_log();
+
+        let mut csv = String::from("interval_ms,compose_ms\n");
+        let mut intervals: Vec<f64> = Vec::new();
+        let mut costs: Vec<f64> = Vec::new();
+        for (iv, c) in &rows {
+            csv.push_str(&format!("{iv:.3},{c:.3}\n"));
+            intervals.push(*iv);
+            costs.push(*c);
+        }
+        std::fs::write(out_csv, csv).map_err(|e| format!("write csv: {e}"))?;
+        // CSV 已写完，保持光标静止并再驱动 2.5s 供外部抓稳定帧截图
+        let hold_start = Instant::now();
+        let hold_cx = bar_rect.x + bar_rect.width as i32 / 2;
+        let hold_cy = bar_rect.y + bar_rect.height as i32 / 2;
+        move_to(hold_cx, hold_cy);
+        while hold_start.elapsed().as_secs_f64() < 2.5 {
+            while PeekMessageW(
+                &mut msg,
+                windows::Win32::Foundation::HWND::default(),
+                0,
+                0,
+                PM_REMOVE,
+            )
+            .as_bool()
+            {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(overlay);
+        timeEndPeriod(1);
+        let mut seg_avg = [0.0f64; 4];
+        for s in &segs {
+            for k in 0..4 {
+                seg_avg[k] += s[k];
+            }
+        }
+        let sn = segs.len().max(1) as f64;
+        for v in &mut seg_avg {
+            *v /= sn;
+        }
+        intervals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        costs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let n = intervals.len().max(1);
+        let median = intervals.get(n / 2).copied().unwrap_or(0.0);
+        let max_iv = intervals.last().copied().unwrap_or(0.0);
+        let over33 = intervals.iter().filter(|v| **v > 33.0).count();
+        let avg_cost = costs.iter().sum::<f64>() / n as f64;
+        let p95_cost = costs
+            .get((n as f32 * 0.95) as usize)
+            .copied()
+            .unwrap_or(0.0);
+        let max_cost = costs.last().copied().unwrap_or(0.0);
+        Ok(format!(
+            "BENCH_SUMMARY frames={} median_interval_ms={:.3} mean_interval_ms={:.3} max_interval_ms={:.3} over_33ms={} avg_compose_ms={:.3} p95_compose_ms={:.3} max_compose_ms={:.3} seg_sdf={:.3} seg_draw={:.3} seg_text={:.3} seg_ulw={:.3} dwm_avg_ms={:.3} dwm_fails={} timer_fallback={} csv={}",
+            rows.len(), median, intervals.iter().sum::<f64>() / n as f64, max_iv, over33, avg_cost, p95_cost, max_cost, seg_avg[0], seg_avg[1], seg_avg[2], seg_avg[3], crate::overlay::dwm_flush_avg_ms(), dwm_fails, timer_fb, out_csv
+        ))
+    }
+}
+
 fn main() {
     logging::init_logging();
     enable_per_monitor_v2();
+
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--render-settings") {
+        let tab = args.get(2).map(String::as_str).unwrap_or("通用");
+        let theme = args.get(3).map(String::as_str).unwrap_or("light");
+        let scale = args
+            .get(4)
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(1.25);
+        let out = args.get(5).map(String::as_str).unwrap_or("settings.png");
+        match settings_ui::render_settings_to_png(tab, theme, scale, out) {
+            Ok(()) => {
+                println!("RENDER_OK {out}");
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("RENDER_ERR {err}");
+                std::process::exit(2);
+            }
+        }
+    }
+    if args.get(1).map(String::as_str) == Some("--bench-snipbar") {
+        let secs = args
+            .get(2)
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(3.0);
+        let out = args.get(3).map(String::as_str).unwrap_or("snip-bench.csv");
+        match run_snip_bar_bench(secs, out) {
+            Ok(summary) => {
+                println!("{summary}");
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("BENCH_ERR {err}");
+                std::process::exit(3);
+            }
+        }
+    }
 
     let _instance = match SingleInstance::acquire() {
         Ok(lock) => lock,

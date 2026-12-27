@@ -540,7 +540,7 @@ fn hsv_to_rgba(h: f32, s: f32, v: f32) -> Rgba {
 }
 
 #[inline]
-fn sd_rounded_box(dx: f32, dy: f32, radius: f32) -> f32 {
+pub(crate) fn sd_rounded_box(dx: f32, dy: f32, radius: f32) -> f32 {
     let ox = dx.max(0.0);
     let oy = dy.max(0.0);
     let outside = (ox * ox + oy * oy).sqrt();

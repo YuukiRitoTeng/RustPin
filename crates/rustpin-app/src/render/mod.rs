@@ -114,6 +114,7 @@ pub struct RenderVisuals {
     pub motion: Option<ToolbarMotionFrame>,
     pub snip: Option<SnipRenderFrame>,
     pub shutter_alpha: Option<u8>,
+    pub snip_bar_external: bool,
 }
 
 fn active_motion_of(visuals: RenderVisuals) -> Option<ToolbarMotionFrame> {
@@ -356,6 +357,7 @@ fn toolbar_motion_union(
 
 /// 统一绘制截图工具栏簇（样式条 + 主工具栏，或 Win+Shift+S 顶栏）。
 /// 有运动偏移/透明度时在干净底图的离屏副本上绘制后整体淡入合成，保证全量与增量像素一致。
+#[allow(clippy::too_many_arguments)]
 fn draw_toolbar_cluster(
     surface: &mut Surface<'_>,
     session: &CaptureSession,
@@ -363,6 +365,7 @@ fn draw_toolbar_cluster(
     scale: f32,
     motion: Option<ToolbarMotionFrame>,
     snip: Option<SnipRenderFrame>,
+    snip_bar_external: bool,
     texts: &mut Vec<TextRun>,
 ) {
     let Some(m) = motion.filter(|m| !m.is_identity()) else {
@@ -371,7 +374,9 @@ fn draw_toolbar_cluster(
             draw_style_bar(surface, session, mb, scale, texts);
             draw_toolbar(surface, session, mb, scale, texts);
         }
-        draw_system_snip_toolbar(surface, session, mb, scale, snip, texts);
+        if !snip_bar_external {
+            draw_system_snip_toolbar(surface, session, mb, scale, snip, texts);
+        }
         return;
     };
     let Some(region) = toolbar_motion_union(session, mb, scale, m) else {
@@ -523,6 +528,7 @@ pub fn render_monitor(
         scale,
         active_motion,
         visuals.snip,
+        visuals.snip_bar_external,
         &mut texts,
     );
 
@@ -915,7 +921,7 @@ pub fn render_monitor_incremental(
     // 3: 主工具栏 + 悬浮气泡 / 下拉切换菜单层
     if let Some(bar) = session
         .system_snip_layout()
-        .filter(|bar| bar.rect.intersect(&mb).is_some())
+        .filter(|bar| !visuals.snip_bar_external && bar.rect.intersect(&mb).is_some())
     {
         curr_keys[LAYER_TOOLBAR] = LayerKey::SystemSnip {
             motion: active_motion,
@@ -1327,6 +1333,7 @@ pub fn render_monitor_incremental(
                 scale,
                 active_motion,
                 visuals.snip,
+                visuals.snip_bar_external,
                 &mut texts,
             );
         }
@@ -1338,7 +1345,16 @@ pub fn render_monitor_incremental(
             if session.selection.is_some() {
                 draw_toolbar(&mut surface, session, mb, scale, &mut texts);
             }
-            draw_system_snip_toolbar(&mut surface, session, mb, scale, visuals.snip, &mut texts);
+            if !visuals.snip_bar_external {
+                draw_system_snip_toolbar(
+                    &mut surface,
+                    session,
+                    mb,
+                    scale,
+                    visuals.snip,
+                    &mut texts,
+                );
+            }
         }
     }
     if redraw[LAYER_RULER] && session.show_ruler {
@@ -1643,6 +1659,366 @@ fn blit_cached_background(
 
     let local = PhysicalRect::new(sel.x - mb.x, sel.y - mb.y, sel.width, sel.height);
     copy_rect_from_snapshot(dst_bgra, &session.snapshot, cache, mb.width as usize, local);
+}
+
+/// 顶栏独立 layered 窗口合成缓存：阴影 LUT 与 9 个气泡精灵只算一次，稳态每帧零 DirectWrite。
+type TipSprite = (i32, i32, i32, Vec<u8>);
+
+pub(crate) struct SnipBarCache {
+    shadow_lut: Vec<u8>,
+    shadow_lut_scale: u32,
+    tips: Vec<Option<TipSprite>>,
+}
+
+impl Default for SnipBarCache {
+    fn default() -> Self {
+        Self {
+            shadow_lut: Vec::new(),
+            shadow_lut_scale: 0,
+            tips: vec![None; 9],
+        }
+    }
+}
+
+#[inline]
+fn bar_sdf(px: f32, py: f32, r: PhysicalRect, rad: f32) -> f32 {
+    let cx = r.x as f32 + r.width as f32 * 0.5;
+    let cy = r.y as f32 + r.height as f32 * 0.5;
+    let dx = (px - cx).abs() - (r.width as f32 * 0.5 - rad);
+    let dy = (py - cy).abs() - (r.height as f32 * 0.5 - rad);
+    let dxp = dx.max(0.0);
+    let dyp = dy.max(0.0);
+    (dxp * dxp + dyp * dyp).sqrt() + dx.max(dy).min(0.0) - rad
+}
+
+const SNIP_TIP_ACTIONS: [SystemSnipAction; 9] = [
+    SystemSnipAction::Copy,
+    SystemSnipAction::FullScreen,
+    SystemSnipAction::Save,
+    SystemSnipAction::Pin,
+    SystemSnipAction::Translate,
+    SystemSnipAction::LongScreenshot,
+    SystemSnipAction::RecordScreen,
+    SystemSnipAction::Edit,
+    SystemSnipAction::Cancel,
+];
+
+/// 在独立一次性 DIB 上首次 BindDC 绘制气泡卡片与文字，避免 D2D 主 DIB 纹理缓存与 CPU 写入互相覆盖。
+fn build_tooltip_sprite(
+    action: SystemSnipAction,
+    tw: i32,
+    th: i32,
+    tpad: i32,
+    scale: f32,
+    theme: &ToolbarTheme,
+) -> Option<TipSprite> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    let spw = (tw + tpad * 2).max(1);
+    let sph = (th + tpad * 2).max(1);
+    unsafe {
+        let tmp_dc = CreateCompatibleDC(None);
+        if tmp_dc.is_invalid() {
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: tw.max(1),
+                biHeight: -th.max(1),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bmp = CreateDIBSection(tmp_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let Ok(bmp) = bmp else {
+            let _ = DeleteDC(tmp_dc);
+            return None;
+        };
+        let prev = SelectObject(tmp_dc, bmp);
+        if bits.is_null() {
+            SelectObject(tmp_dc, prev);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(tmp_dc);
+            return None;
+        }
+        let card_bytes = (tw.max(1) * th.max(1) * 4) as usize;
+        let card_buf = std::slice::from_raw_parts_mut(bits as *mut u8, card_bytes);
+        card_buf.fill(0);
+        let mut texts = Vec::with_capacity(4);
+        {
+            let mut surface = Surface::new(tw.max(1) as usize, th.max(1) as usize, card_buf);
+            let (label, keys) = action.tooltip_parts();
+            let local_rect = PhysicalRect::new(0, 0, tw.max(1) as u32, th.max(1) as u32);
+            draw_tooltip_card(
+                &mut surface,
+                local_rect,
+                label,
+                keys,
+                scale,
+                false,
+                &mut texts,
+            );
+        }
+        let gdi_fonts = crate::text::FontSet::new(scale).with_gdi_only();
+        gdi_fonts.draw_runs(tmp_dc, &texts);
+        let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+
+        let trad = theme.tooltip_radius.max(1.0);
+        let card_r = PhysicalRect::new(0, 0, tw.max(1) as u32, th.max(1) as u32);
+        let mut sprite = vec![0u8; spw as usize * sph as usize * 4];
+        for sy in 0..sph {
+            for sx in 0..spw {
+                let sidx = (sy as usize * spw as usize + sx as usize) * 4;
+                let d = bar_sdf(
+                    sx as f32 + 0.5 - tpad as f32,
+                    sy as f32 + 0.5 - tpad as f32,
+                    card_r,
+                    trad,
+                );
+                if d < -0.5 {
+                    continue;
+                }
+                let t = d.max(0.0) / (4.5 * scale);
+                sprite[sidx + 3] = (36.0 * (-0.5 * t * t).exp()).round() as u8;
+            }
+        }
+        for cy in 0..th {
+            for cx in 0..tw {
+                let cov =
+                    (0.5 - bar_sdf(cx as f32 + 0.5, cy as f32 + 0.5, card_r, trad)).clamp(0.0, 1.0);
+                let sidx = ((cy + tpad) as usize * spw as usize + (cx + tpad) as usize) * 4;
+                let didx = (cy as usize * tw as usize + cx as usize) * 4;
+                let bg = f32::from(sprite[sidx + 3]) * (1.0 - cov);
+                for c in 0..3 {
+                    sprite[sidx + c] = (f32::from(card_buf[didx + c]) * cov).round() as u8;
+                }
+                sprite[sidx + 3] = (cov * 255.0 + bg).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        SelectObject(tmp_dc, prev);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(tmp_dc);
+        Some((spw, sph, tpad, sprite))
+    }
+}
+
+/// 顶栏独立 layered 窗口的单帧合成：毛玻璃仅画在圆角栏内，栏与气泡外为预乘阴影（alpha 渐变为 0）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compose_snip_bar_into_dib(
+    session: &CaptureSession,
+    scale: f32,
+    win_bounds: PhysicalRect,
+    frame: Option<SnipRenderFrame>,
+    glass_on: bool,
+    glass_cache: &GlassCache,
+    _fonts: &crate::text::FontSet,
+    _mem_dc: windows::Win32::Graphics::Gdi::HDC,
+    dst_bgra: &mut [u8],
+    cache: &mut SnipBarCache,
+) -> [f64; 3] {
+    let Some(bar) = session.system_snip_layout() else {
+        dst_bgra.fill(0);
+        return [0.0; 3];
+    };
+    let (w, h) = (win_bounds.width as usize, win_bounds.height as usize);
+    if w == 0 || h == 0 || dst_bgra.len() < w * h * 4 {
+        return [0.0; 3];
+    }
+    let theme = ToolbarTheme::for_scale(scale);
+    let (vis, scales) = system_snip_visual_layout(&bar, &theme, frame);
+    let to_local = |r: PhysicalRect| {
+        PhysicalRect::new(r.x - win_bounds.x, r.y - win_bounds.y, r.width, r.height)
+    };
+    let bar_local = to_local(vis.rect);
+    let tip_visual = system_snip_tooltip_visual(session, win_bounds, scale, Some(&vis));
+
+    dst_bgra[..w * h * 4].fill(0);
+    if cache.shadow_lut_scale != scale.to_bits() || cache.shadow_lut.is_empty() {
+        let mut lut = vec![0u8; 65];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            let t = (i as f32) / (4.5 * scale);
+            *slot = (46.0 * (-0.5 * t * t).exp()).round() as u8;
+        }
+        cache.shadow_lut = lut;
+        cache.shadow_lut_scale = scale.to_bits();
+    }
+
+    let t_draw0 = std::time::Instant::now();
+    {
+        let mut surface = Surface::new(w, h, &mut dst_bgra[..w * h * 4]);
+        if glass_on {
+            surface.glass = Some(GlassSource {
+                snapshot: &session.snapshot,
+                sample_bounds: glass_sample_bounds(&session.snapshot, win_bounds),
+                view_origin: rustpin_core::PhysicalPoint::new(win_bounds.x, win_bounds.y),
+                cache: glass_cache,
+            });
+        }
+        let rect = bar_local;
+        let max_local = max_snip_glass_local_rect(to_local(bar.rect));
+        if surface.glass.is_some() {
+            surface.fill_panel_bg_cropped(
+                rect,
+                max_local,
+                theme.bar_radius,
+                12.0 * scale,
+                TOOLBAR_BG,
+            );
+        } else {
+            surface.fill_rounded_rect(rect, theme.bar_radius, TOOLBAR_BG);
+        }
+        surface.stroke_rounded_rect(rect, theme.bar_radius, theme.border_width, TOOLBAR_BORDER);
+        draw_toolbar_grip(
+            &mut surface,
+            rect.x as f32 + 12.0 * scale,
+            rect.y as f32 + rect.height as f32 * 0.5,
+            scale,
+        );
+        let sel_local = match frame {
+            Some(f) => to_local(f.sel_rect),
+            None => to_local(
+                bar.buttons
+                    .iter()
+                    .find(|(a, _)| *a == bar.selected)
+                    .map(|(_, r)| *r)
+                    .unwrap_or(bar.buttons[0].1),
+            ),
+        };
+        surface.fill_rounded_rect(sel_local, theme.btn_radius, TOOLBAR_ACTIVE);
+        let hovered = bar.action_at(session.cursor);
+        for (i, (action, btn_rect)) in vis.buttons.iter().enumerate() {
+            let b_local = to_local(*btn_rect);
+            draw_toolbar_button_bg(
+                &mut surface,
+                b_local,
+                false,
+                hovered == Some(*action),
+                false,
+                theme,
+            );
+            let alpha = frame.map(|f| f.alpha[i]).unwrap_or(255);
+            if alpha == 0 {
+                continue;
+            }
+            let mut color = toolbar_icon_color(*action == bar.selected, false);
+            color.a = ((u32::from(color.a) * u32::from(alpha) + 127) / 255) as u8;
+            let box_px = 20.0 * theme.icon_scale * scales[i];
+            draw_toolbar_icon_sized(
+                &mut surface,
+                action.icon_action(),
+                b_local.x as f32 + b_local.width as f32 * 0.5,
+                b_local.y as f32 + b_local.height as f32 * 0.5,
+                box_px,
+                color,
+            );
+        }
+    }
+
+    // 仅遍历栏矩形外接框：内部不透明，边缘预乘，外部写预乘黑阴影（颜色恒为 0）。
+    let radius = theme.bar_radius.max(1.0);
+    let lut = &cache.shadow_lut;
+    let shadow_span = (12.0 * scale) as i32;
+    let x_lo = (bar_local.x - shadow_span).max(0);
+    let x_hi = bar_local.right().min(w as i32);
+    let y_lo = (bar_local.y - shadow_span).max(0);
+    let y_hi = bar_local.bottom().min(h as i32);
+    for py in y_lo..y_hi {
+        for px_x in x_lo..x_hi {
+            let d = bar_sdf(px_x as f32 + 0.5, py as f32 + 0.5, bar_local, radius);
+            let idx = (py as usize * w + px_x as usize) * 4;
+            if d < -0.5 {
+                dst_bgra[idx + 3] = 255;
+                continue;
+            }
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                let li = (d - 1.5 * scale) as i32;
+                let sa = if li < 0 {
+                    lut[0]
+                } else if li as usize >= lut.len() {
+                    0
+                } else {
+                    lut[li as usize]
+                };
+                dst_bgra[idx] = 0;
+                dst_bgra[idx + 1] = 0;
+                dst_bgra[idx + 2] = 0;
+                dst_bgra[idx + 3] = sa;
+            } else {
+                let a = (cov * 255.0 + 0.5) as u32;
+                dst_bgra[idx] = ((u32::from(dst_bgra[idx]) * a + 127) / 255) as u8;
+                dst_bgra[idx + 1] = ((u32::from(dst_bgra[idx + 1]) * a + 127) / 255) as u8;
+                dst_bgra[idx + 2] = ((u32::from(dst_bgra[idx + 2]) * a + 127) / 255) as u8;
+                dst_bgra[idx + 3] = a as u8;
+            }
+        }
+    }
+    let draw_ms = t_draw0.elapsed().as_secs_f64() * 1000.0;
+
+    let t_text0 = std::time::Instant::now();
+    if let Some((tip_rect, action)) = tip_visual {
+        let tw = tip_rect.width as i32;
+        let th = tip_rect.height as i32;
+        let aidx = SNIP_TIP_ACTIONS
+            .iter()
+            .position(|a| *a == action)
+            .unwrap_or(0);
+        if cache.tips[aidx].is_none() {
+            let tpad = (8.0 * scale).round() as i32 + 2;
+            if let Some(sp) = build_tooltip_sprite(action, tw, th, tpad, scale, &theme) {
+                cache.tips[aidx] = Some(sp);
+            }
+        }
+        if let Some((spw, sph, tpad, sprite)) = &cache.tips[aidx] {
+            let ox = tip_rect.x - *tpad;
+            let oy = tip_rect.y - *tpad;
+            for sy in 0..*sph {
+                let dy = oy + sy;
+                if dy < 0 || dy >= h as i32 {
+                    continue;
+                }
+                let sx0 = (-ox).max(0);
+                let sx1 = (*spw).min(w as i32 - ox);
+                if sx1 <= sx0 {
+                    continue;
+                }
+                let src_row = &sprite[(sy as usize * *spw as usize + sx0 as usize) * 4..]
+                    [..(sx1 - sx0) as usize * 4];
+                let dst_row = &mut dst_bgra[(dy as usize * w + (ox + sx0) as usize) * 4..]
+                    [..(sx1 - sx0) as usize * 4];
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    let sa = u32::from(s[3]);
+                    if sa == 0 {
+                        continue;
+                    }
+                    if sa == 255 {
+                        *d = [s[0], s[1], s[2], 255];
+                    } else {
+                        let inv = 255 - sa;
+                        for c in 0..3 {
+                            d[c] = ((u32::from(s[c]) + u32::from(d[c]) * inv + 127) / 255) as u8;
+                        }
+                        let da = u32::from(d[3]);
+                        d[3] = (sa + (da * inv + 127) / 255).min(255) as u8;
+                    }
+                }
+            }
+        }
+    }
+    let text_ms = t_text0.elapsed().as_secs_f64() * 1000.0;
+    [0.0, draw_ms, text_ms]
 }
 
 #[cfg(test)]
@@ -2331,6 +2707,7 @@ mod tests {
                 motion: Some(m),
                 snip: None,
                 shutter_alpha: None,
+                snip_bar_external: false,
             };
             let prev = inc.clone();
             let out = render_monitor_incremental(
@@ -2365,6 +2742,7 @@ mod tests {
             motion: None,
             snip: None,
             shutter_alpha: None,
+            snip_bar_external: false,
         };
         let mut no_glass = vec![0u8; 1280 * 800 * 4];
         let _ = render_monitor(
@@ -2425,6 +2803,7 @@ mod tests {
                 motion: None,
                 snip: Some(frame),
                 shutter_alpha: None,
+                snip_bar_external: false,
             };
             let prev = inc.clone();
             let out = render_monitor_incremental(
@@ -2519,6 +2898,7 @@ mod tests {
                     motion: None,
                     snip: Some(f0),
                     shutter_alpha: None,
+                    snip_bar_external: false,
                 };
                 let _ = render_monitor_incremental(
                     &session,
@@ -2551,6 +2931,7 @@ mod tests {
                         motion: None,
                         snip: Some(f),
                         shutter_alpha: None,
+                        snip_bar_external: false,
                     };
                     session.on_mouse_move(cur);
                     let _ = render_monitor_incremental(
@@ -2589,6 +2970,7 @@ mod tests {
                         motion: None,
                         snip: Some(frame),
                         shutter_alpha: None,
+                        snip_bar_external: false,
                     };
                     let _ = render_monitor_incremental(
                         &session,

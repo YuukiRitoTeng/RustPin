@@ -983,8 +983,7 @@ impl FontSet {
         }
     }
 
-    #[cfg(test)]
-    pub fn with_gdi_only(mut self) -> Self {
+    pub(crate) fn with_gdi_only(mut self) -> Self {
         self.prefer_gdi = true;
         self
     }
