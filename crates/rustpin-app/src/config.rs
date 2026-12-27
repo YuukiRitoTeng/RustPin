@@ -1679,6 +1679,21 @@ mod tests {
     }
 
     #[test]
+    fn settings_translucent_defaults_false_and_roundtrips() {
+        let defaults = AppConfig::from_toml_str("");
+        assert!(!defaults.settings_translucent);
+        assert!(!AppConfig::default().settings_translucent);
+        let cfg = AppConfig {
+            settings_translucent: true,
+            ..AppConfig::default()
+        };
+        let toml = cfg.to_toml_string();
+        assert!(toml.contains("settings_translucent = true"));
+        assert!(AppConfig::from_toml_str(&toml).settings_translucent);
+        assert!(!AppConfig::from_toml_str("glass_effect = true\n").settings_translucent);
+    }
+
+    #[test]
     fn update_settings_migrate_old_configs_and_keep_new_frequency() {
         let defaults = AppConfig::from_toml_str("");
         assert!(defaults.auto_check_update);
