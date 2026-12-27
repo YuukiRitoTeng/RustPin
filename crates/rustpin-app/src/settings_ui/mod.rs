@@ -30,14 +30,14 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWM_SYSTEMBACKDROP_TYPE,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_SYSTEMBACKDROP_TYPE,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject,
-    EndPaint, GetTextFaceW, InvalidateRect, ScreenToClient, SelectObject, SetBkColor, SetTextColor,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL,
-    HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    EndPaint, GetMonitorInfoW, GetTextFaceW, InvalidateRect, MonitorFromWindow, ScreenToClient,
+    SelectObject, SetBkColor, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -54,15 +54,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsZoomed, KillTimer, MoveWindow,
     PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
-    EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT,
+    EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WM_USER, WNDCLASSW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
-    WS_VISIBLE,
+    MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::canvas::COLOR_PALETTE;
@@ -1105,7 +1105,10 @@ fn open_settings_window_inner(
             Default::default(),
             SETTINGS_CLASS,
             w!("RustPin 配置"),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                WS_OVERLAPPEDWINDOW.0 & !WS_CAPTION.0,
+            ) | WS_CLIPCHILDREN
+                | WS_VISIBLE,
             x,
             y,
             win_w,
@@ -1116,6 +1119,19 @@ fn open_settings_window_inner(
             None,
         )?
     };
+    unsafe {
+        let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, cur_style & !(WS_CAPTION.0 as isize));
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
     apply_window_app_icon(hwnd);
     unsafe {
         let pref: u32 = 2;
@@ -1404,9 +1420,10 @@ fn draw_tab_icon(surface: &mut Surface<'_>, tab: SettingsTab, cx: f32, cy: f32, 
 }
 
 fn apply_settings_acrylic(hwnd: HWND, active: bool) {
-    if !crate::floating_ui::supports_acrylic_backdrop() || hwnd.0.is_null() {
+    if hwnd.0.is_null() {
         return;
     }
+    let active = active && crate::floating_ui::supports_acrylic_backdrop();
     unsafe {
         let margins = if active {
             MARGINS {
@@ -1419,7 +1436,7 @@ fn apply_settings_acrylic(hwnd: HWND, active: bool) {
             MARGINS {
                 cxLeftWidth: 0,
                 cxRightWidth: 0,
-                cyTopHeight: 0,
+                cyTopHeight: 1,
                 cyBottomHeight: 0,
             }
         };
@@ -1434,14 +1451,6 @@ fn apply_settings_acrylic(hwnd: HWND, active: bool) {
             DWMWA_SYSTEMBACKDROP_TYPE,
             (&backdrop as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
             size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-        );
-        // DWMWA_COLOR_DEFAULT：去掉写死/自定义 caption 色，让标题栏随系统背景融合。
-        let caption_default: u32 = 0xFFFF_FFFF;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CAPTION_COLOR,
-            (&caption_default as *const u32).cast(),
-            size_of::<u32>() as u32,
         );
     }
 }
@@ -2155,7 +2164,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     return LRESULT(HTTOP as isize);
                 }
             }
-            if pt.y < (46.0 * s) as i32 {
+            if pt.y < (49.5 * s) as i32 {
                 let cy = 25.6 * s;
                 let max_cx = w as f32 - 55.5 * s;
                 let min_cx = w as f32 - 84.0 * s;
@@ -2295,6 +2304,17 @@ unsafe extern "system" fn settings_wnd_proc(
                 .unwrap_or(1.0);
             mmi.ptMinTrackSize.x = (740.0 * s).round() as i32;
             mmi.ptMinTrackSize.y = (520.0 * s).round() as i32;
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                mmi.ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                mmi.ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                mmi.ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+                mmi.ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+            }
             LRESULT(0)
         }
         WM_SIZE => {
