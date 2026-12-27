@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use rustpin_core::{PhysicalPoint, PhysicalRect, Rgba};
+use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect, Rgba};
 use rustpin_ocr::{detect_local_ocr_paths, AiVisionOcrEngine};
 use rustpin_platform::{
     format_hotkey, parse_hotkey, pick_file_dialog, pick_folder_dialog, save_file_dialog,
@@ -25,14 +25,17 @@ use rustpin_platform::{
 };
 use tracing::{error, info};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, ERROR_SUCCESS, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE, DWM_SYSTEMBACKDROP_TYPE,
+    DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWM_SYSTEMBACKDROP_TYPE,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject,
-    EndPaint, GetTextFaceW, InvalidateRect, SelectObject, SetBkColor, SetTextColor,
+    EndPaint, GetTextFaceW, InvalidateRect, ScreenToClient, SelectObject, SetBkColor, SetTextColor,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL,
     HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
@@ -48,23 +51,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer, MoveWindow, PostMessageW,
-    PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsZoomed, KillTimer, MoveWindow,
+    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
-    EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HTCLIENT, MINMAXINFO, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
-    WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WNDCLASSW, WNDPROC,
-    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WM_USER, WNDCLASSW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WS_VISIBLE,
 };
 
 use crate::canvas::COLOR_PALETTE;
 use crate::config::{apply_auto_start, AnnotationPrefs, AppConfig, DataDirSwitchOutcome};
 use crate::floating_ui::{
-    apply_cursor, apply_window_app_icon, blit_surface_with_overlay, draw_modern_button,
-    mouse_point, track_mouse_leave, window_scale_factor, ButtonStyle, ButtonVariant, CursorKind,
-    WM_MOUSELEAVE,
+    apply_cursor, apply_window_app_icon, blit_surface_with_overlay, mouse_point, track_mouse_leave,
+    window_scale_factor, CursorKind, WM_MOUSELEAVE,
 };
 use crate::icons::{draw_settings_icon, SettingsIconKind};
 use crate::render::Surface;
@@ -296,6 +301,9 @@ pub(super) enum SliderId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ControlId {
+    WinMin,
+    WinMax,
+    WinClose,
     SearchResult(usize),
     Tab(SettingsTab),
     ResetDefaults,
@@ -501,20 +509,24 @@ fn settings_panel_theme(scale: f32, cfg: &AppConfig) -> PanelTheme {
         crate::floating_ui::panel_theme_for_config(s, cfg)
     };
     let mut pt = PanelTheme {
-        sidebar_w: (240.0 * s).round() as i32,
-        content_pad: (24.0 * s).round() as i32,
+        sidebar_w: (200.0 * s).round() as i32,
+        content_pad: (20.0 * s).round() as i32,
         card_radius: 8.0 * s,
-        card_pad_x: (20.0 * s).round() as i32,
-        row_h: (50.0 * s).round() as i32,
+        card_pad_x: (14.0 * s).round() as i32,
+        card_pad_y: 0,
+        row_h: (54.0 * s).round() as i32,
+        btn_h: (28.0 * s).round() as i32,
+        dropdown_h: (24.0 * s).round() as i32,
+        ctrl_radius: 6.0 * s,
         accent: if dark {
             Rgba::new(0x3D, 0x7B, 0xFD, 0xFF)
         } else {
-            base.accent
+            Rgba::new(0x2B, 0x66, 0xD2, 0xFF)
         },
         accent_hover: if dark {
             Rgba::new(0x2E, 0x6B, 0xEB, 0xFF)
         } else {
-            base.accent_hover
+            Rgba::new(0x24, 0x59, 0xBC, 0xFF)
         },
         ..base
     };
@@ -533,8 +545,19 @@ fn settings_panel_theme(scale: f32, cfg: &AppConfig) -> PanelTheme {
         pt.border = Rgba::new(0x34, 0x36, 0x3C, 0xFF);
         pt.control_border = Rgba::new(0x40, 0x43, 0x4C, 0xFF);
     } else {
-        pt.nav_active_bg = Rgba::new(0xE6, 0xF0, 0xFF, 0xFF);
-        pt.toggle_off_bg = Rgba::new(0xD8, 0xDE, 0xE8, 0xFF);
+        pt.card_bg = Rgba::new(0xF3, 0xF3, 0xF4, 0xFF);
+        pt.canvas_bg = Rgba::new(0xFB, 0xFB, 0xFC, 0xFF);
+        pt.input_bg = WHITE;
+        pt.text_primary = Rgba::new(0x24, 0x27, 0x2E, 0xFF);
+        pt.text_muted = Rgba::new(0x5C, 0x63, 0x70, 0xFF);
+        pt.text_hint = Rgba::new(0x5C, 0x63, 0x70, 0xFF);
+        pt.divider = Rgba::new(0xE2, 0xE2, 0xE3, 0xFF);
+        pt.hover_bg = Rgba::new(0xEC, 0xEC, 0xEE, 0xFF);
+        pt.nav_active_bg = Rgba::new(0xE9, 0xE9, 0xEA, 0xFF);
+        pt.toggle_off_bg = Rgba::new(0xD1, 0xD1, 0xD2, 0xFF);
+        pt.key_bg = Rgba::new(0xE9, 0xE9, 0xEA, 0xFF);
+        pt.border = Rgba::new(0xE2, 0xE2, 0xE3, 0xFF);
+        pt.control_border = Rgba::new(0xD8, 0xD8, 0xDC, 0xFF);
     }
     pt
 }
@@ -543,7 +566,7 @@ fn sidebar_bg_color(dark: bool) -> Rgba {
     if dark {
         Rgba::new(0x23, 0x25, 0x2A, 0xFF)
     } else {
-        WHITE
+        Rgba::new(0xF3, 0xF3, 0xF4, 0xFF)
     }
 }
 
@@ -553,13 +576,13 @@ fn colorref_of(c: Rgba) -> COLORREF {
 
 fn search_box_rect(scale: f32) -> PhysicalRect {
     let s = scale.clamp(1.0, 3.0);
-    let nav_pad = (12.0 * s).round() as i32;
-    let side_w = (240.0 * s).round() as i32;
+    let nav_pad = (8.0 * s).round() as i32;
+    let side_w = (200.0 * s).round() as i32;
     PhysicalRect::new(
         nav_pad,
-        (12.0 * s).round() as i32,
+        (10.0 * s).round() as i32,
         (side_w - nav_pad * 2) as u32,
-        (34.0 * s).round() as u32,
+        (29.0 * s).round() as u32,
     )
 }
 
@@ -567,10 +590,10 @@ fn search_edit_inner_rect(scale: f32) -> PhysicalRect {
     let s = scale.clamp(1.0, 3.0);
     let b = search_box_rect(s);
     PhysicalRect::new(
-        b.x + (30.0 * s).round() as i32,
-        b.y + (5.0 * s).round() as i32,
-        (b.width as i32 - (38.0 * s).round() as i32).max(40) as u32,
-        (b.height as i32 - (10.0 * s).round() as i32).max(16) as u32,
+        b.x + (25.0 * s).round() as i32,
+        b.y + (4.0 * s).round() as i32,
+        (b.width as i32 - (32.0 * s).round() as i32).max(40) as u32,
+        (b.height as i32 - (8.0 * s).round() as i32).max(16) as u32,
     )
 }
 
@@ -841,6 +864,7 @@ struct SettingsState {
     search_edit: HWND,
     edit_brush: HBRUSH,
     edit_brush_dark: Option<bool>,
+    search_brush: HBRUSH,
     search_query: String,
     highlight_row: Option<(ControlId, Instant)>,
     pending_scroll_to: Option<ControlId>,
@@ -1071,8 +1095,8 @@ fn open_settings_window_inner(
     let sx = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let sy = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let scale = window_scale_factor(HWND::default());
-    let win_w = ((900.0 * scale).round() as i32).min(sx - 64).max(720);
-    let win_h = ((650.0 * scale).round() as i32).min(sy - 80).max(520);
+    let win_w = ((800.0 * scale).round() as i32).min(sx - 64).max(720);
+    let win_h = ((560.0 * scale).round() as i32).min(sy - 80).max(520);
     let x = ((sx - win_w) / 2).max(16);
     let y = ((sy - win_h) / 2).max(16);
 
@@ -1093,6 +1117,15 @@ fn open_settings_window_inner(
         )?
     };
     apply_window_app_icon(hwnd);
+    unsafe {
+        let pref: u32 = 2;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&pref as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
+    }
 
     let scale = window_scale_factor(hwnd);
     let mut rc = RECT::default();
@@ -1178,6 +1211,7 @@ fn open_settings_window_inner(
             search_edit,
             edit_brush: HBRUSH::default(),
             edit_brush_dark: None,
+            search_brush: HBRUSH::default(),
             search_query: String::new(),
             highlight_row: None,
             pending_scroll_to: None,
@@ -1469,6 +1503,155 @@ fn slider_value_from_x(
     }
 }
 
+fn offscreen_settings_state(
+    scale: f32,
+    w: i32,
+    h: i32,
+    cfg: AppConfig,
+    tab: SettingsTab,
+) -> SettingsState {
+    SettingsState {
+        hwnd: HWND::default(),
+        inline_edit: HWND::default(),
+        search_edit: HWND::default(),
+        edit_brush: HBRUSH::default(),
+        edit_brush_dark: None,
+        search_brush: HBRUSH::default(),
+        search_query: String::new(),
+        highlight_row: None,
+        pending_scroll_to: None,
+        toggle_anim: None,
+        inline_edit_font: windows::Win32::Graphics::Gdi::HFONT::default(),
+        syncing_edit: false,
+        scale,
+        width: w,
+        height: h,
+        fonts: FontSet::new_ui_family(scale, settings_font_family()),
+        bgra: vec![0u8; (w as usize) * (h as usize) * 4],
+        config: cfg,
+        active_hotkeys: ActiveHotkeys {
+            system_snip: true,
+            capture: "F1".into(),
+            capture_extra: Vec::new(),
+            quick_copy: None,
+            delayed_capture: None,
+            pin: None,
+            toggle_pins: None,
+        },
+        recording_hotkey: None,
+        tab,
+        scroll_y: 0,
+        max_scroll: 0,
+        scrollbar_track: None,
+        scrollbar_thumb: None,
+        dragging_scrollbar: None,
+        dragging_slider: None,
+        acrylic_active: false,
+        acrylic_synced_cfg: Some(false),
+        hovered: None,
+        open_dropdown: None,
+        focused_input: None,
+        tracking: false,
+        confirm_reset: false,
+        show_ai_api_key: false,
+        saved_notice: None,
+        ai_testing: false,
+        ai_test_status: None,
+        update_checking: false,
+        update_status: None,
+        update_available: None,
+        update_installing: false,
+        download_progress: None,
+        update_events: None,
+        hits: Vec::new(),
+        on_saved: Box::new(|_| {
+            (
+                ActiveHotkeys {
+                    system_snip: true,
+                    capture: String::new(),
+                    capture_extra: Vec::new(),
+                    quick_copy: None,
+                    delayed_capture: None,
+                    pin: None,
+                    toggle_pins: None,
+                },
+                None,
+            )
+        }),
+    }
+}
+
+pub fn render_settings_to_png(
+    tab_label: &str,
+    theme: &str,
+    scale: f32,
+    out_path: &str,
+) -> Result<(), String> {
+    let tab = SettingsTab::ALL
+        .into_iter()
+        .find(|t| t.label() == tab_label)
+        .or(match tab_label {
+            "system" | "general" => Some(SettingsTab::System),
+            "capture" => Some(SettingsTab::Capture),
+            "annotation" => Some(SettingsTab::Annotation),
+            "save" => Some(SettingsTab::Save),
+            "ocr" => Some(SettingsTab::Ocr),
+            "shortcuts" => Some(SettingsTab::Shortcuts),
+            "about" => Some(SettingsTab::About),
+            _ => None,
+        })
+        .ok_or_else(|| format!("未知设置页: {tab_label}"))?;
+    let s = scale.clamp(0.5, 3.0);
+    let w = (800.0 * s).round() as i32;
+    let h = (560.0 * s).round() as i32;
+    let cfg = AppConfig {
+        settings_theme: theme.to_string(),
+        ..AppConfig::default()
+    };
+    let mut st = offscreen_settings_state(s, w, h, cfg, tab);
+    st.acrylic_active = false;
+    unsafe {
+        let screen_dc = windows::Win32::Graphics::Gdi::GetDC(HWND::default());
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let mut bits = std::ptr::null_mut();
+        let bmi = windows::Win32::Graphics::Gdi::BITMAPINFO {
+            bmiHeader: windows::Win32::Graphics::Gdi::BITMAPINFOHEADER {
+                biSize: size_of::<windows::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: windows::Win32::Graphics::Gdi::BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let bmp = windows::Win32::Graphics::Gdi::CreateDIBSection(
+            mem_dc,
+            &bmi,
+            windows::Win32::Graphics::Gdi::DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        )
+        .map_err(|e| e.to_string())?;
+        let prev = windows::Win32::Graphics::Gdi::SelectObject(mem_dc, bmp);
+        render_settings_inner(&mut st, mem_dc);
+        let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+        let frame = CapturedFrame {
+            bounds: PhysicalRect::new(0, 0, w as u32, h as u32),
+            bgra: px.to_vec(),
+        };
+        let png = frame.encode_png().map_err(|e| e.to_string())?;
+        std::fs::write(out_path, png).map_err(|e| e.to_string())?;
+        windows::Win32::Graphics::Gdi::SelectObject(mem_dc, prev);
+        let _ = windows::Win32::Graphics::Gdi::DeleteObject(bmp);
+        let _ = DeleteDC(mem_dc);
+        let _ = windows::Win32::Graphics::Gdi::ReleaseDC(HWND::default(), screen_dc);
+    }
+    Ok(())
+}
+
 fn render_settings(st: &mut SettingsState, hdc: HDC) {
     sync_acrylic(st);
     render_settings_inner(st, hdc);
@@ -1513,7 +1696,6 @@ fn render_settings_inner(st: &mut SettingsState, hdc: HDC) {
         scale: s,
         breadcrumb,
         pt,
-        scroll_y: st.scroll_y,
         saved_notice: st.saved_notice.clone(),
         scrollbar_track: st.scrollbar_track,
         scrollbar_thumb: st.scrollbar_thumb,
@@ -1561,8 +1743,8 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
     let pt = settings_panel_theme(st.scale, &st.config);
     let s = pt.scale;
     let side_w = pt.sidebar_w;
-    let header_h = (60.0 * s).round() as i32;
-    let scrollbar_reserve = (12.0 * s).round() as i32;
+    let header_h = (49.5 * s).round() as i32;
+    let scrollbar_reserve = 0;
     let content_x = side_w + pt.content_pad;
     let content_w = (w - side_w - pt.content_pad * 2 - scrollbar_reserve).max(320);
 
@@ -1574,7 +1756,7 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
 
         // 1. 左右两栏底色与分隔线（Acrylic 时铺预乘半透明底色让模糊透出）
-        let bg_alpha = if dark { 216 } else { 204 };
+        let bg_alpha = if dark { 216 } else { 235 };
         if st.acrylic_active {
             let mut sc = sidebar_bg_color(dark);
             sc.a = bg_alpha;
@@ -1602,38 +1784,37 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
 
         // 搜索框外框（原生 EDIT 位于内部）
         let sb = search_box_rect(s);
-        surface.fill_rounded_rect(sb, 7.0 * s, pt.input_bg);
-        surface.stroke_rounded_rect(sb, 7.0 * s, 1.0, pt.control_border);
-        let mg_cx = sb.x as f32 + 15.0 * s;
-        let mg_cy = sb.y as f32 + sb.height as f32 * 0.5 - 1.0 * s;
+        surface.fill_rounded_rect(sb, 6.0 * s, pt.nav_active_bg);
+        let mg_cx = sb.x as f32 + 14.5 * s;
+        let mg_cy = sb.y as f32 + sb.height as f32 * 0.5;
         if st.search_query.is_empty() {
             texts.push(TextRun {
-                x: sb.x + (30.0 * s).round() as i32,
+                x: sb.x + (25.0 * s).round() as i32,
                 y: sb.y,
-                width: (sb.width as i32 - (38.0 * s).round() as i32).max(40),
+                width: (sb.width as i32 - (34.0 * s).round() as i32).max(40),
                 height: sb.height as i32,
                 text: "搜索设置".into(),
-                style: TextStyle::UiBody,
+                style: TextStyle::UiRegular,
                 align: TextAlign::Left,
                 color: pt.text_hint,
             });
         }
-        surface.stroke_circle(mg_cx, mg_cy, 5.0 * s, 1.5 * s, pt.text_hint);
+        surface.stroke_circle(mg_cx, mg_cy, 4.6 * s, 1.4 * s, pt.text_hint);
         surface.draw_line_aa(
-            mg_cx + 3.6 * s,
-            mg_cy + 3.6 * s,
-            mg_cx + 6.5 * s,
-            mg_cy + 6.5 * s,
-            1.5 * s,
+            mg_cx + 3.3 * s,
+            mg_cy + 3.3 * s,
+            mg_cx + 5.8 * s,
+            mg_cy + 5.8 * s,
+            1.4 * s,
             pt.text_hint,
         );
 
         // 2. 左侧导航菜单项
-        let nav_pad = (12.0 * s).round() as i32;
-        let nav_h = (36.0 * s).round() as i32;
-        let nav_gap = (4.0 * s).round() as i32;
+        let nav_pad = (8.0 * s).round() as i32;
+        let nav_h = (30.0 * s).round() as i32;
+        let nav_gap = (1.0 * s).round() as i32;
         let nav_w = (side_w - nav_pad * 2).max(60);
-        let mut ny = sb.bottom() + (12.0 * s).round() as i32;
+        let mut ny = sb.bottom() + (8.0 * s).round() as i32;
         let has_update_badge = st.config.auto_check_update
             && (st.update_available.is_some() || cached_available_update().is_some());
         for tab in SettingsTab::ALL {
@@ -1645,23 +1826,19 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
             } else if hovered {
                 surface.fill_rounded_rect(rect, 6.0 * s, pt.hover_bg);
             }
-            let fg = if active {
-                pt.text_primary
-            } else {
-                pt.text_muted
-            };
+            let fg = pt.text_primary;
             draw_tab_icon(
                 &mut surface,
                 tab,
-                rect.x as f32 + 20.0 * s,
+                rect.x as f32 + 16.0 * s,
                 rect.y as f32 + rect.height as f32 * 0.5,
-                s,
+                0.8 * s,
                 fg,
             );
             texts.push(TextRun {
-                x: rect.x + (38.0 * s).round() as i32,
+                x: rect.x + (32.0 * s).round() as i32,
                 y: rect.y,
-                width: (nav_w - (46.0 * s).round() as i32).max(40),
+                width: (nav_w - (40.0 * s).round() as i32).max(40),
                 height: nav_h,
                 text: tab.label().into(),
                 style: TextStyle::UiBody,
@@ -1684,43 +1861,8 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
             ny += nav_h + nav_gap;
         }
 
-        // 左下角珊瑚红「恢复所有默认设置」按钮（支持二次点击防误触确认）
-        let reset_h = (38.0 * s).round() as i32;
-        let reset_rect = PhysicalRect::new(
-            nav_pad,
-            (h - nav_pad - reset_h).max(ny + 8),
-            nav_w as u32,
-            reset_h as u32,
-        );
-        let reset_label = if st.confirm_reset {
-            "再次点击确认恢复"
-        } else {
-            "恢复所有默认设置"
-        };
-        let reset_variant = if st.confirm_reset || st.hovered == Some(ControlId::ResetDefaults) {
-            ButtonVariant::Danger
-        } else {
-            ButtonVariant::Secondary
-        };
-        draw_modern_button(
-            &mut surface,
-            reset_rect,
-            reset_label,
-            ButtonStyle {
-                variant: reset_variant,
-                hovered: st.hovered == Some(ControlId::ResetDefaults) || st.confirm_reset,
-                disabled: false,
-            },
-            pt,
-            &mut texts,
-        );
-        st.hits.push(HitItem {
-            id: ControlId::ResetDefaults,
-            rect: reset_rect,
-        });
-
         // 3. 右侧可滚动内容区（按分页分发渲染）
-        let start_y = header_h + (10.0 * s).round() as i32 - st.scroll_y;
+        let start_y = header_h - st.scroll_y;
         let content_hit_start = st.hits.len();
         let tab = st.tab;
         let search_q = st.search_query.trim().to_string();
@@ -1952,6 +2094,85 @@ unsafe extern "system" fn settings_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_NCCALCSIZE if wparam.0 != 0 => LRESULT(0),
+        WM_NCACTIVATE => LRESULT(1),
+        WM_NCLBUTTONDOWN if wparam.0 == HTMAXBUTTON as usize => {
+            unsafe {
+                if IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_NCHITTEST => {
+            let (s, w, h, zoomed) = SETTINGS_WIN.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map(|st| {
+                        (st.scale, st.width, st.height, unsafe {
+                            IsZoomed(hwnd).as_bool()
+                        })
+                    })
+                    .unwrap_or((1.0, 800, 560, false))
+            });
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut pt);
+            }
+            if !zoomed {
+                let b = (5.0 * s).round() as i32;
+                let left = pt.x < b;
+                let right = pt.x >= w - b;
+                let top = pt.y < b && pt.y >= 0;
+                let bottom = pt.y >= h - b;
+                if left && top {
+                    return LRESULT(HTTOPLEFT as isize);
+                }
+                if right && top {
+                    return LRESULT(HTTOPRIGHT as isize);
+                }
+                if left && bottom {
+                    return LRESULT(HTBOTTOMLEFT as isize);
+                }
+                if right && bottom {
+                    return LRESULT(HTBOTTOMRIGHT as isize);
+                }
+                if left {
+                    return LRESULT(HTLEFT as isize);
+                }
+                if right {
+                    return LRESULT(HTRIGHT as isize);
+                }
+                if bottom {
+                    return LRESULT(HTBOTTOM as isize);
+                }
+                if top {
+                    return LRESULT(HTTOP as isize);
+                }
+            }
+            if pt.y < (46.0 * s) as i32 {
+                let cy = 25.6 * s;
+                let max_cx = w as f32 - 55.5 * s;
+                let min_cx = w as f32 - 84.0 * s;
+                let close_cx = w as f32 - 27.0 * s;
+                if (pt.x as f32 - max_cx).abs() < 15.0 * s && (pt.y as f32 - cy).abs() < 15.0 * s {
+                    return LRESULT(HTMAXBUTTON as isize);
+                }
+                if ((pt.x as f32 - min_cx).abs() < 15.0 * s
+                    || (pt.x as f32 - close_cx).abs() < 15.0 * s)
+                    && (pt.y as f32 - cy).abs() < 15.0 * s
+                {
+                    return LRESULT(HTCLIENT as isize);
+                }
+                return LRESULT(HTCAPTION as isize);
+            }
+            LRESULT(HTCLIENT as isize)
+        }
         WM_DPICHANGED => {
             if lparam.0 != 0 {
                 let sug = &*(lparam.0 as *const RECT);
@@ -1998,6 +2219,7 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut _);
+            let ctrl_hwnd = HWND(lparam.0 as *mut _);
             let mut brush = HBRUSH::default();
             SETTINGS_WIN.with(|slot| {
                 if let Ok(mut guard) = slot.try_borrow_mut() {
@@ -2008,12 +2230,22 @@ unsafe extern "system" fn settings_wnd_proc(
                             if !st.edit_brush.0.is_null() {
                                 let _ = DeleteObject(st.edit_brush);
                             }
+                            if !st.search_brush.0.is_null() {
+                                let _ = DeleteObject(st.search_brush);
+                            }
                             st.edit_brush = CreateSolidBrush(colorref_of(pt.input_bg));
+                            st.search_brush = CreateSolidBrush(colorref_of(pt.nav_active_bg));
                             st.edit_brush_dark = Some(dark);
                         }
-                        SetBkColor(hdc, colorref_of(pt.input_bg));
-                        SetTextColor(hdc, colorref_of(pt.text_primary));
-                        brush = st.edit_brush;
+                        if ctrl_hwnd == st.search_edit {
+                            SetBkColor(hdc, colorref_of(pt.nav_active_bg));
+                            SetTextColor(hdc, colorref_of(pt.text_primary));
+                            brush = st.search_brush;
+                        } else {
+                            SetBkColor(hdc, colorref_of(pt.input_bg));
+                            SetTextColor(hdc, colorref_of(pt.text_primary));
+                            brush = st.edit_brush;
+                        }
                     }
                 }
             });
@@ -2363,6 +2595,19 @@ unsafe extern "system" fn settings_wnd_proc(
                                 let _ = SetFocus(hwnd);
                             }
                         }
+                        Some((ControlId::WinMin, _)) => {
+                            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+                        }
+                        Some((ControlId::WinMax, _)) => unsafe {
+                            if IsZoomed(hwnd).as_bool() {
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                            } else {
+                                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                            }
+                        },
+                        Some((ControlId::WinClose, _)) => {
+                            let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                        }
                         Some((ControlId::Tab(tab), _)) => {
                             st.open_dropdown = None;
                             if st.tab != tab {
@@ -2693,7 +2938,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                 set_notice(
                                     st,
                                     NoticeKind::Warning,
-                                    "请再次点击左下角按钮确认恢复默认",
+                                    "请再次点击「恢复默认设置」按钮确认恢复",
                                     true,
                                 );
                             }
@@ -2853,12 +3098,15 @@ unsafe extern "system" fn settings_wnd_proc(
             let cleanup = SETTINGS_WIN.with(|slot| {
                 slot.borrow_mut()
                     .take()
-                    .map(|st| (st.inline_edit_font, st.edit_brush))
+                    .map(|st| (st.inline_edit_font, st.edit_brush, st.search_brush))
             });
-            if let Some((f, brush)) = cleanup {
+            if let Some((f, brush, sbrush)) = cleanup {
                 let _ = DeleteObject(f);
                 if !brush.0.is_null() {
                     let _ = DeleteObject(brush);
+                }
+                if !sbrush.0.is_null() {
+                    let _ = DeleteObject(sbrush);
                 }
             }
             crate::memory::reclaim_after_transient_close();
@@ -3509,7 +3757,7 @@ mod polish_tests {
 
     #[test]
     fn settings_theme_and_three_modes_render_all_seven_tabs_across_dpi() {
-        assert_eq!(AppConfig::default().settings_theme, "dark");
+        assert_eq!(AppConfig::default().settings_theme, "light");
         for mode in ["dark", "light", "system"] {
             for tab in SettingsTab::ALL {
                 let mut st = bench_state(1.5, 1350, 975);
@@ -3521,7 +3769,7 @@ mod polish_tests {
                     "{mode} {:?} produced no text",
                     tab.label()
                 );
-                assert_eq!(f.side_w, 360);
+                assert_eq!(f.side_w, 300);
                 for hit in &st.hits {
                     assert!(hit.rect.right() <= st.width && hit.rect.bottom() <= st.height);
                 }
@@ -3576,75 +3824,11 @@ mod polish_tests {
     }
 
     fn bench_state(scale: f32, w: i32, h: i32) -> SettingsState {
-        let cfg = AppConfig::default();
-        SettingsState {
-            hwnd: HWND::default(),
-            inline_edit: HWND::default(),
-            search_edit: HWND::default(),
-            edit_brush: HBRUSH::default(),
-            edit_brush_dark: None,
-            search_query: String::new(),
-            highlight_row: None,
-            pending_scroll_to: None,
-            toggle_anim: None,
-            inline_edit_font: windows::Win32::Graphics::Gdi::HFONT::default(),
-            syncing_edit: false,
-            scale,
-            width: w,
-            height: h,
-            fonts: FontSet::new_ui_family(scale, settings_font_family()),
-            bgra: vec![0u8; (w as usize) * (h as usize) * 4],
-            config: cfg,
-            active_hotkeys: ActiveHotkeys {
-                system_snip: true,
-                capture: "F1".into(),
-                capture_extra: Vec::new(),
-                quick_copy: None,
-                delayed_capture: None,
-                pin: None,
-                toggle_pins: None,
-            },
-            recording_hotkey: None,
-            tab: SettingsTab::Save,
-            scroll_y: 0,
-            max_scroll: 400,
-            scrollbar_track: None,
-            scrollbar_thumb: None,
-            dragging_scrollbar: None,
-            dragging_slider: None,
-            acrylic_active: true,
-            acrylic_synced_cfg: Some(true),
-            hovered: None,
-            open_dropdown: None,
-            focused_input: None,
-            tracking: false,
-            confirm_reset: false,
-            show_ai_api_key: false,
-            saved_notice: None,
-            ai_testing: false,
-            ai_test_status: None,
-            update_checking: false,
-            update_status: None,
-            update_available: None,
-            update_installing: false,
-            download_progress: None,
-            update_events: None,
-            hits: Vec::new(),
-            on_saved: Box::new(|_| {
-                (
-                    ActiveHotkeys {
-                        system_snip: true,
-                        capture: String::new(),
-                        capture_extra: Vec::new(),
-                        quick_copy: None,
-                        delayed_capture: None,
-                        pin: None,
-                        toggle_pins: None,
-                    },
-                    None,
-                )
-            }),
-        }
+        let mut st = offscreen_settings_state(scale, w, h, AppConfig::default(), SettingsTab::Save);
+        st.max_scroll = 400;
+        st.acrylic_active = true;
+        st.acrylic_synced_cfg = Some(true);
+        st
     }
 
     #[test]

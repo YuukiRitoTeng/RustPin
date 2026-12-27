@@ -216,7 +216,7 @@ impl Default for AppConfig {
             glass_effect: true,
             snip_lens_max_pct: 130,
             snip_elasticity: 47,
-            settings_theme: "dark".into(),
+            settings_theme: "light".into(),
             default_window_snap: false,
             history_limit: 50,
             hotkey_capture: String::new(),

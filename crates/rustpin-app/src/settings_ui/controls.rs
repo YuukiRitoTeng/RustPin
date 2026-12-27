@@ -12,7 +12,7 @@ use crate::config::AppConfig;
 use crate::floating_ui::{draw_modern_button, draw_modern_input, ButtonStyle, ButtonVariant};
 use crate::icons::{draw_eye_icon, draw_file_icon, draw_folder_icon};
 use crate::render::Surface;
-use crate::text::{TextAlign, TextRun, TextStyle};
+use crate::text::{measure_text_width, TextAlign, TextRun, TextStyle};
 use crate::theme::{PanelTheme, DANGER, DANGER_SOFT, SUCCESS_SOFT, SUCCESS_TEXT, WHITE};
 
 use super::{
@@ -90,7 +90,7 @@ impl PageCtx<'_, '_> {
             + (32.0 * s).round() as i32
             + (8.0 * s).round() as i32
             + (34.0 * s).round() as i32
-            + (12.0 * s).round() as i32
+            + (22.0 * s).round() as i32
     }
 
     pub fn slider_row(
@@ -107,20 +107,20 @@ impl PageCtx<'_, '_> {
         let iw = self.inner_w();
         let row_h = self.pt.row_h;
         let track_pad = (10.0 * s).round() as i32;
-        let label_w = (205.0 * s).round() as i32;
-        let value_w = (64.0 * s).round() as i32;
+        let label_w = (190.0 * s).round() as i32;
+        let value_w = (56.0 * s).round() as i32;
         let track_x = ix + label_w;
         let track_w = (iw - label_w - value_w - (12.0 * s).round() as i32).max(40);
         let cy = row_y + row_h / 2;
-        let track_h = (5.0 * s).round().max(3.0) as i32;
+        let track_h = (4.5 * s).round().max(3.0) as i32;
 
         self.texts.push(TextRun {
             x: ix,
-            y: row_y,
+            y: row_y + (8.0 * s).round() as i32,
             width: label_w - (10.0 * s).round() as i32,
-            height: row_h,
+            height: (20.0 * s).round() as i32,
             text: label.into(),
-            style: TextStyle::UiBody,
+            style: TextStyle::UiRegular,
             align: TextAlign::Left,
             color: if enabled {
                 self.pt.text_primary
@@ -130,9 +130,9 @@ impl PageCtx<'_, '_> {
         });
         self.texts.push(TextRun {
             x: ix + iw - value_w,
-            y: row_y,
+            y: cy - (10.0 * s).round() as i32,
             width: value_w,
-            height: row_h,
+            height: (20.0 * s).round() as i32,
             text: value_text,
             style: TextStyle::UiBodySemibold,
             align: TextAlign::Left,
@@ -162,12 +162,12 @@ impl PageCtx<'_, '_> {
             );
         }
         let thumb_x = track_x as f32 + clamped * track_w as f32;
-        self.surface.fill_circle(thumb_x, cy as f32, 8.0 * s, WHITE);
+        self.surface.fill_circle(thumb_x, cy as f32, 7.0 * s, WHITE);
         self.surface.stroke_circle(
             thumb_x,
             cy as f32,
-            7.2 * s,
-            2.2 * s,
+            6.2 * s,
+            2.0 * s,
             if enabled {
                 self.pt.accent
             } else {
@@ -176,12 +176,12 @@ impl PageCtx<'_, '_> {
         );
         let hit_rect = PhysicalRect::new(
             track_x - track_pad,
-            row_y,
+            cy - (14.0 * s) as i32,
             (track_w + track_pad * 2) as u32,
-            row_h as u32,
+            (28.0 * s) as u32,
         );
         self.hits.push(HitItem { id, rect: hit_rect });
-        self.draw_row_divider(row_y, row_h + (20.0 * s).round() as i32);
+        self.draw_row_divider(row_y, row_h);
     }
 
     pub fn draw_row_divider(&mut self, row_y: i32, row_h: i32) {
@@ -200,11 +200,15 @@ impl PageCtx<'_, '_> {
             x: self.content_x,
             y,
             width: self.content_w,
-            height: (30.0 * s).round() as i32,
+            height: (20.0 * s).round() as i32,
             text: title.into(),
             style: TextStyle::UiCaption,
             align: TextAlign::Left,
-            color: self.pt.text_hint,
+            color: if self.pt.canvas_bg.r < 128 {
+                self.pt.text_hint
+            } else {
+                Rgba::new(0x9A, 0xA0, 0xAB, 0xFF)
+            },
         });
     }
 
@@ -222,15 +226,15 @@ impl PageCtx<'_, '_> {
         let iw = self.inner_w();
         let row_h = self.pt.row_h;
         let row_rect = PhysicalRect::new(ix, row_y, iw as u32, row_h as u32);
-        let sw_w = (38.0 * s).round() as i32;
-        let sw_h = (22.0 * s).round() as i32;
+        let sw_w = (32.0 * s).round() as i32;
+        let sw_h = (18.0 * s).round() as i32;
         self.texts.push(TextRun {
             x: ix,
-            y: row_y,
+            y: row_y + (8.0 * s).round() as i32,
             width: (iw - sw_w - (24.0 * s).round() as i32).max(80),
-            height: row_h,
+            height: (20.0 * s).round() as i32,
             text: label.into(),
-            style: TextStyle::UiBody,
+            style: TextStyle::UiRegular,
             align: TextAlign::Left,
             color: self.pt.text_primary,
         });
@@ -246,14 +250,14 @@ impl PageCtx<'_, '_> {
             sw_h as f32 * 0.5,
             lerp_color(self.pt.toggle_off_bg, self.pt.accent, frac),
         );
-        let margin = 3.0 * s;
+        let margin = 2.5 * s;
         let kr = sw_h as f32 * 0.5 - margin;
         let cx = sx as f32 + margin + kr + frac * (sw_w as f32 - 2.0 * (margin + kr));
         self.surface
             .fill_circle(cx, sy as f32 + sw_h as f32 * 0.5, kr, WHITE);
         self.hits.push(HitItem { id, rect: row_rect });
         if divider_below {
-            self.draw_row_divider(row_y, row_h + (20.0 * s).round() as i32);
+            self.draw_row_divider(row_y, row_h);
         }
     }
 
@@ -268,73 +272,102 @@ impl PageCtx<'_, '_> {
     ) {
         let s = self.scale();
         let ix = self.inner_x();
-        let dd_w = self.pt.dropdown_w.min(self.inner_w() / 2);
-        let dd_x = self.content_x + self.content_w - self.pt.card_pad_x - dd_w;
+        let inner_r = self.content_x + self.content_w - self.pt.card_pad_x;
         let row_h = self.pt.row_h;
-        let dd_rect = PhysicalRect::new(
-            dd_x,
-            row_y + (row_h - self.pt.dropdown_h) / 2,
-            dd_w as u32,
-            self.pt.dropdown_h as u32,
-        );
+        let cy = row_y + row_h / 2;
+        let dd_w = self.pt.dropdown_w.min(self.inner_w() / 2);
+        let dd_x = inner_r - dd_w;
+        let (ty, th) = if hint_below {
+            (row_y + (8.0 * s).round() as i32, (20.0 * s).round() as i32)
+        } else {
+            (row_y, row_h)
+        };
+        let chev_cx = inner_r as f32 - 8.0 * s;
+        let val_right = (chev_cx - 10.0 * s).round() as i32;
+        let val_w = (measure_text_width(val_label, TextStyle::UiBody, s).ceil() as i32).max(12);
+        let val_x = (val_right - val_w).max(dd_x);
         self.texts.push(TextRun {
             x: ix,
-            y: row_y,
-            width: (dd_x - ix - (12.0 * s).round() as i32).max(80),
-            height: row_h,
+            y: ty,
+            width: (val_x - ix - (12.0 * s).round() as i32).max(60),
+            height: th,
             text: label.into(),
-            style: TextStyle::UiBody,
+            style: TextStyle::UiRegular,
             align: TextAlign::Left,
             color: self.pt.text_primary,
         });
         let is_open = self.open_dropdown.is_some_and(|(id, _)| id == dd_id);
         let is_hov = self.hovered == Some(ControlId::Dropdown(dd_id));
-        self.surface
-            .fill_rounded_rect(dd_rect, self.pt.ctrl_radius, self.pt.input_bg);
-        self.surface.stroke_rounded_rect(
-            dd_rect,
-            self.pt.ctrl_radius,
-            if is_open { 1.4 } else { 1.0 },
-            if is_open || is_hov {
+        if is_hov || is_open {
+            let hrc = PhysicalRect::new(
+                dd_x,
+                row_y + (row_h - (32.0 * s).round() as i32) / 2,
+                dd_w as u32,
+                (32.0 * s).round() as u32,
+            );
+            self.surface
+                .fill_rounded_rect(hrc, 6.0 * s, self.pt.hover_bg);
+        }
+        self.texts.push(TextRun {
+            x: val_x,
+            y: cy - (10.0 * s).round() as i32,
+            width: (val_right - val_x).max(12),
+            height: (20.0 * s).round() as i32,
+            text: val_label.into(),
+            style: TextStyle::UiRegular,
+            align: TextAlign::LeftEllipsis,
+            color: if is_open || is_hov {
                 self.pt.accent
             } else {
-                self.pt.control_border
+                self.pt.text_muted
             },
-        );
-        let pad = (12.0 * s).round() as i32;
-        self.texts.push(TextRun {
-            x: dd_rect.x + pad,
-            y: dd_rect.y,
-            width: (dd_rect.width as i32 - pad - (28.0 * s).round() as i32).max(20),
-            height: dd_rect.height as i32,
-            text: val_label.into(),
-            style: TextStyle::UiBody,
-            align: TextAlign::LeftEllipsis,
-            color: self.pt.text_primary,
         });
-        let cx = dd_rect.right() as f32 - 16.0 * s;
-        let cy = dd_rect.y as f32 + dd_rect.height as f32 * 0.5;
         let c = self.pt.text_hint;
-        self.surface
-            .draw_line_aa(cx - 3.5 * s, cy - 2.2 * s, cx, cy - 5.2 * s, 1.4 * s, c);
-        self.surface
-            .draw_line_aa(cx, cy - 5.2 * s, cx + 3.5 * s, cy - 2.2 * s, 1.4 * s, c);
-        self.surface
-            .draw_line_aa(cx - 3.5 * s, cy + 2.2 * s, cx, cy + 5.2 * s, 1.4 * s, c);
-        self.surface
-            .draw_line_aa(cx, cy + 5.2 * s, cx + 3.5 * s, cy + 2.2 * s, 1.4 * s, c);
+        let cyf = cy as f32;
+        self.surface.draw_line_aa(
+            chev_cx - 3.2 * s,
+            cyf - 1.6 * s,
+            chev_cx,
+            cyf - 4.4 * s,
+            1.2 * s,
+            c,
+        );
+        self.surface.draw_line_aa(
+            chev_cx,
+            cyf - 4.4 * s,
+            chev_cx + 3.2 * s,
+            cyf - 1.6 * s,
+            1.2 * s,
+            c,
+        );
+        self.surface.draw_line_aa(
+            chev_cx - 3.2 * s,
+            cyf + 1.6 * s,
+            chev_cx,
+            cyf + 4.4 * s,
+            1.2 * s,
+            c,
+        );
+        self.surface.draw_line_aa(
+            chev_cx,
+            cyf + 4.4 * s,
+            chev_cx + 3.2 * s,
+            cyf + 4.4 * s,
+            1.2 * s,
+            c,
+        );
+        let hit_rect = PhysicalRect::new(
+            dd_x,
+            row_y + (row_h - (32.0 * s).round() as i32) / 2,
+            dd_w as u32,
+            (32.0 * s).round() as u32,
+        );
         self.hits.push(HitItem {
             id: ControlId::Dropdown(dd_id),
-            rect: dd_rect,
+            rect: hit_rect,
         });
         if divider_below {
-            let dh = row_h
-                + if hint_below {
-                    (20.0 * s).round() as i32
-                } else {
-                    0
-                };
-            self.draw_row_divider(row_y, dh);
+            self.draw_row_divider(row_y, row_h);
         }
     }
 
@@ -362,13 +395,18 @@ impl PageCtx<'_, '_> {
             btn_w as u32,
             self.pt.btn_h as u32,
         );
+        let (ty, th) = if hint_below {
+            (row_y + (8.0 * s).round() as i32, (20.0 * s).round() as i32)
+        } else {
+            (row_y, self.pt.row_h)
+        };
         self.texts.push(TextRun {
             x: ix,
-            y: row_y,
+            y: ty,
             width: (btn_x - ix - (12.0 * s).round() as i32).max(80),
-            height: self.pt.row_h,
+            height: th,
             text: label.into(),
-            style: TextStyle::UiBody,
+            style: TextStyle::UiRegular,
             align: TextAlign::Left,
             color: self.pt.text_primary,
         });
@@ -436,7 +474,7 @@ impl PageCtx<'_, '_> {
             width: (btns_start_x - ix - (12.0 * s).round() as i32).max(80),
             height: header_h,
             text: label.into(),
-            style: TextStyle::UiBody,
+            style: TextStyle::UiRegular,
             align: TextAlign::Left,
             color: self.pt.text_primary,
         });
@@ -513,7 +551,7 @@ impl PageCtx<'_, '_> {
         });
 
         if divider_below {
-            self.draw_row_divider(row_y, total_h + (20.0 * s).round() as i32);
+            self.draw_row_divider(row_y, total_h);
         }
         total_h
     }
@@ -529,30 +567,42 @@ impl PageCtx<'_, '_> {
         inp_id: InputId,
         accessory: InputAccessory,
         divider_below: bool,
+        hint_below: bool,
     ) {
         let s = self.scale();
         let ix = self.inner_x();
-        let lbl_w = (140.0 * s).round() as i32;
+        let lbl_w = (150.0 * s).round() as i32;
         let (acc_w, gap) = match accessory {
             InputAccessory::None => (0, 0),
-            InputAccessory::EyeToggle { .. } => (self.pt.dropdown_h, (8.0 * s).round() as i32),
+            InputAccessory::EyeToggle { .. } => {
+                ((24.0 * s).round() as i32, (8.0 * s).round() as i32)
+            }
         };
         let inp_w = (self.inner_w() - lbl_w - acc_w - gap).max(140);
+        let inp_h = (24.0 * s).round() as i32;
         self.texts.push(TextRun {
             x: ix,
-            y: row_y,
+            y: if hint_below {
+                row_y + (6.0 * s).round() as i32
+            } else {
+                row_y
+            },
             width: lbl_w,
-            height: self.pt.row_h,
+            height: if hint_below {
+                (24.0 * s).round() as i32
+            } else {
+                self.pt.row_h
+            },
             text: label.into(),
-            style: TextStyle::UiBody,
+            style: TextStyle::UiRegular,
             align: TextAlign::Left,
             color: self.pt.text_primary,
         });
         let inp_rc = PhysicalRect::new(
             ix + lbl_w,
-            row_y + (self.pt.row_h - self.pt.dropdown_h) / 2,
+            row_y + (6.0 * s).round() as i32,
             inp_w as u32,
-            self.pt.dropdown_h as u32,
+            inp_h as u32,
         );
         let is_foc = self.focused_input == Some(inp_id);
         let is_hov = self.hovered == Some(ControlId::Input(inp_id));
@@ -585,12 +635,8 @@ impl PageCtx<'_, '_> {
         match accessory {
             InputAccessory::None => {}
             InputAccessory::EyeToggle { visible, id } => {
-                let erc = PhysicalRect::new(
-                    inp_rc.right() + gap,
-                    inp_rc.y,
-                    acc_w as u32,
-                    self.pt.dropdown_h as u32,
-                );
+                let erc =
+                    PhysicalRect::new(inp_rc.right() + gap, inp_rc.y, acc_w as u32, inp_h as u32);
                 let is_hov = self.hovered == Some(id);
                 let bg = if is_hov {
                     self.pt.hover_bg
@@ -638,7 +684,6 @@ pub(super) struct OverlaySnapshot<'a> {
     pub scale: f32,
     pub breadcrumb: String,
     pub pt: PanelTheme,
-    pub scroll_y: i32,
     pub saved_notice: Option<(NoticeKind, String)>,
     pub scrollbar_track: Option<PhysicalRect>,
     pub scrollbar_thumb: Option<PhysicalRect>,
@@ -665,27 +710,89 @@ pub(super) fn draw_overlay_layer(
         snap.header_h,
         pt.canvas_bg,
     );
-    if snap.scroll_y > 0 {
-        overlay_surface.fill_rect(
-            snap.side_w + 1,
-            snap.header_h - 1,
-            (snap.width - snap.side_w - 1).max(0),
-            1,
-            pt.divider,
-        );
-    }
-    let title_h = (34.0 * s).round() as i32;
-    let title_y = (snap.header_h - title_h) / 2;
     overlay_texts.push(TextRun {
         x: snap.content_x,
-        y: title_y,
+        y: (17.0 * s).round() as i32,
         width: (snap.content_w / 2).max(120),
-        height: title_h,
+        height: (20.0 * s).round() as i32,
         text: snap.breadcrumb.clone(),
-        style: TextStyle::UiBodySemibold,
+        style: TextStyle::UiRegular,
         align: TextAlign::Left,
         color: pt.text_primary,
     });
+    let btn_cy = 25.6 * s;
+    let btn_s = (28.0 * s).round() as i32;
+    let centers = [
+        (ControlId::WinMin, snap.width as f32 - 84.0 * s),
+        (ControlId::WinMax, snap.width as f32 - 55.5 * s),
+        (ControlId::WinClose, snap.width as f32 - 27.0 * s),
+    ];
+    for (id, cx) in centers {
+        let rc = PhysicalRect::new(
+            (cx - btn_s as f32 * 0.5).round() as i32,
+            (btn_cy - btn_s as f32 * 0.5).round() as i32,
+            btn_s as u32,
+            btn_s as u32,
+        );
+        let is_hov = snap.hovered == Some(id);
+        if is_hov {
+            let bg = if id == ControlId::WinClose {
+                Rgba::new(0xC4, 0x2B, 0x1C, 0xFF)
+            } else {
+                pt.hover_bg
+            };
+            overlay_surface.fill_rounded_rect(rc, 6.0 * s, bg);
+        }
+        let col = if id == ControlId::WinClose && is_hov {
+            WHITE
+        } else {
+            pt.text_primary
+        };
+        match id {
+            ControlId::WinMin => {
+                overlay_surface.draw_line_aa(
+                    cx - 5.0 * s,
+                    btn_cy,
+                    cx + 5.0 * s,
+                    btn_cy,
+                    1.2 * s,
+                    col,
+                );
+            }
+            ControlId::WinMax => {
+                overlay_surface.stroke_rounded_rect(
+                    PhysicalRect::new(
+                        (cx - 5.0 * s) as i32,
+                        (btn_cy - 5.0 * s) as i32,
+                        (10.0 * s) as u32,
+                        (10.0 * s) as u32,
+                    ),
+                    0.5 * s,
+                    1.1 * s,
+                    col,
+                );
+            }
+            _ => {
+                overlay_surface.draw_line_aa(
+                    cx - 4.5 * s,
+                    btn_cy - 4.5 * s,
+                    cx + 4.5 * s,
+                    btn_cy + 4.5 * s,
+                    1.2 * s,
+                    col,
+                );
+                overlay_surface.draw_line_aa(
+                    cx + 4.5 * s,
+                    btn_cy - 4.5 * s,
+                    cx - 4.5 * s,
+                    btn_cy + 4.5 * s,
+                    1.2 * s,
+                    col,
+                );
+            }
+        }
+        overlay_hits.push(HitItem { id, rect: rc });
+    }
     if let Some((kind, notice)) = snap.saved_notice.as_ref() {
         let nw = (268.0 * s).round().min(snap.content_w as f32 * 0.56) as i32;
         let nh = (28.0 * s).round() as i32;
@@ -872,7 +979,7 @@ pub(super) fn draw_overlay_layer(
     };
     let pop_rect = PhysicalRect::new(anchor.x, pop_y, anchor.width, pop_h as u32);
     overlay_surface.draw_soft_shadow(pop_rect, 8.0 * s, (3.0 * s).round() as i32);
-    overlay_surface.fill_rounded_rect(pop_rect, 8.0 * s, pt.card_bg);
+    overlay_surface.fill_rounded_rect(pop_rect, 8.0 * s, pt.input_bg);
     overlay_surface.stroke_rounded_rect(pop_rect, 8.0 * s, 1.0, pt.border);
 
     for (i, label) in labels.iter().enumerate() {
@@ -886,7 +993,7 @@ pub(super) fn draw_overlay_layer(
         let is_sel = i == selected_idx;
         let is_hov = snap.hovered == Some(id);
         if is_sel {
-            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, snap.config.theme_accent_rgba());
+            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, pt.nav_active_bg);
         } else if is_hov {
             overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, pt.hover_bg);
         }
@@ -902,7 +1009,7 @@ pub(super) fn draw_overlay_layer(
                 TextStyle::UiBody
             },
             align: TextAlign::LeftEllipsis,
-            color: if is_sel { WHITE } else { pt.text_primary },
+            color: if is_sel { pt.accent } else { pt.text_primary },
         });
         overlay_hits.push(HitItem { id, rect: opt_rect });
     }
