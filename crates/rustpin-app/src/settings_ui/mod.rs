@@ -316,6 +316,7 @@ pub(super) enum ControlId {
     CheckShowGuide,
     CheckUiAnimation,
     CheckGlassEffect,
+    CheckSettingsTranslucent,
     Slider(SliderId),
     CheckPinTopmost,
     CheckTextOutline,
@@ -535,8 +536,8 @@ pub(super) const SEARCH_CATALOG: &[(SettingsTab, &str, &str, ControlId)] = &[
     ),
     (
         SettingsTab::System,
-        "毛玻璃效果（截图工具栏与设置窗口）",
-        "模糊 半透明 Acrylic 毛玻璃 背景",
+        "毛玻璃效果（截图工具栏）",
+        "模糊 半透明 毛玻璃 截图工具栏 背景",
         ControlId::CheckGlassEffect,
     ),
     (
@@ -778,6 +779,12 @@ pub(super) const SEARCH_CATALOG: &[(SettingsTab, &str, &str, ControlId)] = &[
         "打开配置目录",
         "目录 诊断 配置",
         ControlId::OpenConfigDir,
+    ),
+    (
+        SettingsTab::System,
+        "设置窗口半透明",
+        "设置窗口 半透明 模糊 亚克力 Acrylic 背景",
+        ControlId::CheckSettingsTranslucent,
     ),
 ];
 
@@ -1385,11 +1392,11 @@ fn apply_settings_acrylic(hwnd: HWND, active: bool) {
 }
 
 fn sync_acrylic(st: &mut SettingsState) {
-    let want = st.config.glass_effect && crate::floating_ui::supports_acrylic_backdrop();
-    if st.acrylic_synced_cfg != Some(st.config.glass_effect) {
+    let want = st.config.settings_translucent && crate::floating_ui::supports_acrylic_backdrop();
+    if st.acrylic_synced_cfg != Some(st.config.settings_translucent) {
         apply_settings_acrylic(st.hwnd, want);
         st.acrylic_active = want;
-        st.acrylic_synced_cfg = Some(st.config.glass_effect);
+        st.acrylic_synced_cfg = Some(st.config.settings_translucent);
         unsafe {
             let _ = InvalidateRect(st.inline_edit, None, false);
             let _ = InvalidateRect(st.search_edit, None, false);
@@ -2879,6 +2886,12 @@ unsafe extern "system" fn settings_wnd_proc(
                             sync_acrylic(st);
                             persist_config(st, "毛玻璃效果设置已保存", false);
                         }
+                        Some((ControlId::CheckSettingsTranslucent, _)) => {
+                            st.open_dropdown = None;
+                            st.config.settings_translucent = !st.config.settings_translucent;
+                            sync_acrylic(st);
+                            persist_config(st, "设置窗口半透明设置已保存", false);
+                        }
                         Some((ControlId::CheckPinTopmost, _)) => {
                             st.open_dropdown = None;
                             st.config.pin_default_topmost = !st.config.pin_default_topmost;
@@ -3211,6 +3224,11 @@ unsafe extern "system" fn settings_wnd_proc(
                                 ControlId::CheckGlassEffect,
                                 pre_cfg.glass_effect,
                                 st.config.glass_effect,
+                            ),
+                            (
+                                ControlId::CheckSettingsTranslucent,
+                                pre_cfg.settings_translucent,
+                                st.config.settings_translucent,
                             ),
                             (
                                 ControlId::CheckPinTopmost,

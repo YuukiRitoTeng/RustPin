@@ -150,13 +150,13 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     cy += card1_h + gap;
 
     cy = group_hdr(ctx, cy, "外观与动效", None);
-    let hs = [rh + hh; 5];
+    let hs = [rh + hh; 6];
     let card2_h = pad * 2 + hs.iter().sum::<i32>();
     draw_card(ctx, cy, card2_h);
     let mut r2 = cy + pad;
     ctx.checkbox_row(
         r2,
-        "毛玻璃效果（截图工具栏与设置窗口）",
+        "毛玻璃效果（截图工具栏）",
         false,
         cfg.glass_effect,
         ControlId::CheckGlassEffect,
@@ -165,9 +165,23 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     hint_line(
         ctx,
         r2 + (29.0 * s).round() as i32,
-        "为截图工具栏、提示气泡及 Win11 设置窗口启用模糊半透明效果",
+        "为截图工具栏、提示气泡启用模糊半透明效果（不含设置窗口）",
     );
     r2 += hs[0];
+    ctx.checkbox_row(
+        r2,
+        "设置窗口半透明",
+        false,
+        cfg.settings_translucent,
+        ControlId::CheckSettingsTranslucent,
+        true,
+    );
+    hint_line(
+        ctx,
+        r2 + (29.0 * s).round() as i32,
+        "开启后设置窗口启用轻微 Acrylic 模糊背景，默认关闭保持不透明",
+    );
+    r2 += hs[1];
     ctx.checkbox_row(
         r2,
         "界面弹簧动画",
@@ -181,7 +195,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
         r2 + (29.0 * s).round() as i32,
         "为顶栏 Q 弹、工具栏与提示通知启用弹性过渡；贴图保持即时响应",
     );
-    r2 += hs[1];
+    r2 += hs[2];
     let max_pct = cfg.snip_lens_max_pct.clamp(100, 200);
     ctx.slider_row(
         r2,
@@ -196,7 +210,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
         r2 + (29.0 * s).round() as i32,
         "Win+Shift+S 顶栏指针滑过时图标的最大放大倍数（1.00–2.00）",
     );
-    r2 += hs[2];
+    r2 += hs[3];
     let el = cfg.snip_elasticity.min(100);
     ctx.slider_row(
         r2,
@@ -211,7 +225,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
         r2 + (29.0 * s).round() as i32,
         "数值越高回弹越明显（0% 无回弹，100% 最弹）",
     );
-    r2 += hs[3];
+    r2 += hs[4];
     ctx.theme_segmented_row(r2, &cfg.settings_theme, false);
     hint_line(
         ctx,
