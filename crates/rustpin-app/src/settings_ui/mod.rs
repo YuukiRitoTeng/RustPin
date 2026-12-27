@@ -1841,7 +1841,7 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
                 width: (nav_w - (40.0 * s).round() as i32).max(40),
                 height: nav_h,
                 text: tab.label().into(),
-                style: TextStyle::UiBody,
+                style: TextStyle::UiRegular,
                 align: TextAlign::Left,
                 color: fg,
             });

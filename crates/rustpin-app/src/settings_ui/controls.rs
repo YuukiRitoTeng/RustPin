@@ -322,38 +322,42 @@ impl PageCtx<'_, '_> {
                 self.pt.text_muted
             },
         });
-        let c = self.pt.text_hint;
+        let c = if self.pt.text_primary.r < 0x80 {
+            rustpin_core::Rgba::new(0x9A, 0x9E, 0xA6, 0xFF)
+        } else {
+            self.pt.text_hint
+        };
         let cyf = cy as f32;
         self.surface.draw_line_aa(
             chev_cx - 3.2 * s,
-            cyf - 1.6 * s,
+            cyf - 1.55 * s,
             chev_cx,
-            cyf - 4.4 * s,
-            1.2 * s,
+            cyf - 3.95 * s,
+            0.85 * s,
             c,
         );
         self.surface.draw_line_aa(
             chev_cx,
-            cyf - 4.4 * s,
+            cyf - 3.95 * s,
             chev_cx + 3.2 * s,
-            cyf - 1.6 * s,
-            1.2 * s,
+            cyf - 1.55 * s,
+            0.85 * s,
             c,
         );
         self.surface.draw_line_aa(
             chev_cx - 3.2 * s,
-            cyf + 1.6 * s,
+            cyf + 1.55 * s,
             chev_cx,
-            cyf + 4.4 * s,
-            1.2 * s,
+            cyf + 3.95 * s,
+            0.85 * s,
             c,
         );
         self.surface.draw_line_aa(
             chev_cx,
-            cyf + 4.4 * s,
+            cyf + 3.95 * s,
             chev_cx + 3.2 * s,
-            cyf + 4.4 * s,
-            1.2 * s,
+            cyf + 1.55 * s,
+            0.85 * s,
             c,
         );
         let hit_rect = PhysicalRect::new(
@@ -710,12 +714,36 @@ pub(super) fn draw_overlay_layer(
         snap.header_h,
         pt.canvas_bg,
     );
+    let mut crumb_parts = snap.breadcrumb.splitn(2, '›');
+    let crumb_left = crumb_parts.next().unwrap_or("").trim();
+    let crumb_right = crumb_parts.next().unwrap_or("").trim();
+    let crumb_y = (14.4 * s).round() as i32;
     overlay_texts.push(TextRun {
         x: snap.content_x,
-        y: (17.0 * s).round() as i32,
+        y: crumb_y,
+        width: (34.0 * s).round() as i32,
+        height: (20.0 * s).round() as i32,
+        text: crumb_left.to_string(),
+        style: TextStyle::UiRegular,
+        align: TextAlign::Left,
+        color: pt.text_muted,
+    });
+    overlay_texts.push(TextRun {
+        x: snap.content_x + (24.0 * s).round() as i32,
+        y: crumb_y,
+        width: (24.0 * s).round() as i32,
+        height: (20.0 * s).round() as i32,
+        text: "›".to_string(),
+        style: TextStyle::UiRegular,
+        align: TextAlign::Center,
+        color: pt.text_muted,
+    });
+    overlay_texts.push(TextRun {
+        x: snap.content_x + (46.4 * s).round() as i32,
+        y: crumb_y,
         width: (snap.content_w / 2).max(120),
         height: (20.0 * s).round() as i32,
-        text: snap.breadcrumb.clone(),
+        text: crumb_right.to_string(),
         style: TextStyle::UiRegular,
         align: TextAlign::Left,
         color: pt.text_primary,
