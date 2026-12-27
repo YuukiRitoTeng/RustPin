@@ -151,6 +151,8 @@ pub struct AppConfig {
     pub show_shortcut_guide: bool,
     pub ui_animation: bool,
     pub glass_effect: bool,
+    /// 设置窗口自身半透明/Acrylic 开关（独立于截图工具栏毛玻璃，默认关闭保证不透明一致观感）。
+    pub settings_translucent: bool,
     pub snip_lens_max_pct: u32,
     pub snip_elasticity: u32,
     pub settings_theme: String,
@@ -214,6 +216,7 @@ impl Default for AppConfig {
             show_shortcut_guide: true,
             ui_animation: true,
             glass_effect: true,
+            settings_translucent: false,
             snip_lens_max_pct: 130,
             snip_elasticity: 47,
             settings_theme: "light".into(),
@@ -631,6 +634,10 @@ impl AppConfig {
         out.push_str(&format!("settings_theme = \"{}\"\n", self.settings_theme));
         out.push_str(&format!("glass_effect = {}\n", self.glass_effect));
         out.push_str(&format!(
+            "settings_translucent = {}\n",
+            self.settings_translucent
+        ));
+        out.push_str(&format!(
             "default_window_snap = {}\n",
             self.default_window_snap
         ));
@@ -804,6 +811,11 @@ impl AppConfig {
                 "glass_effect" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.glass_effect = b;
+                    }
+                }
+                "settings_translucent" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.settings_translucent = b;
                     }
                 }
                 "snip_lens_max_pct" => {
@@ -1596,6 +1608,7 @@ mod tests {
             show_shortcut_guide: false,
             ui_animation: false,
             glass_effect: false,
+            settings_translucent: true,
             snip_lens_max_pct: 155,
             snip_elasticity: 83,
             settings_theme: "light".into(),
@@ -1657,6 +1670,7 @@ mod tests {
 
         let defaults = AppConfig::from_toml_str("");
         assert!(defaults.notify_on_startup);
+        assert!(!defaults.settings_translucent);
         assert!(!AppConfig::from_toml_str("notify_on_startup = false\n").notify_on_startup);
 
         let redacted = AppConfig::from_toml_str(&cfg.to_toml_string_redacted());

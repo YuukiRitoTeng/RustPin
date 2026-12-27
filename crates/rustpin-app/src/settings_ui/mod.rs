@@ -7,6 +7,7 @@
 //! - [`pages`]：8 个侧边栏分页（系统、截图与贴图、标注、保存、文字识别、快捷键、配置迁移、关于）的内容布局与绘制。
 
 mod controls;
+mod kit;
 mod pages;
 
 use std::cell::RefCell;
@@ -30,14 +31,14 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWM_SYSTEMBACKDROP_TYPE,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_SYSTEMBACKDROP_TYPE,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject,
-    EndPaint, GetTextFaceW, InvalidateRect, ScreenToClient, SelectObject, SetBkColor, SetTextColor,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL,
-    HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    EndPaint, GetMonitorInfoW, GetTextFaceW, InvalidateRect, MonitorFromWindow, ScreenToClient,
+    SelectObject, SetBkColor, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -54,22 +55,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsZoomed, KillTimer, MoveWindow,
     PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
-    EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT,
+    EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WM_USER, WNDCLASSW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
-    WS_VISIBLE,
+    MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR,
+    WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WNDCLASSW, WNDPROC,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::canvas::COLOR_PALETTE;
 use crate::config::{apply_auto_start, AnnotationPrefs, AppConfig, DataDirSwitchOutcome};
 use crate::floating_ui::{
-    apply_cursor, apply_window_app_icon, blit_surface_with_overlay, mouse_point, track_mouse_leave,
-    window_scale_factor, CursorKind, WM_MOUSELEAVE,
+    apply_cursor, apply_window_app_icon, mouse_point, track_mouse_leave, window_scale_factor,
+    CursorKind, WM_MOUSELEAVE,
 };
 use crate::icons::{draw_settings_icon, SettingsIconKind};
 use crate::render::Surface;
@@ -96,6 +97,7 @@ const TIMER_NOTICE_HIDE: usize = 101;
 const TIMER_RESET_CONFIRM: usize = 102;
 const TIMER_SEARCH_HIGHLIGHT: usize = 104;
 const TIMER_TOGGLE_ANIM: usize = 105;
+const TIMER_SCROLLBAR: usize = 106;
 const NOTICE_DURATION_MS: u32 = 3500;
 const RESET_CONFIRM_DURATION_MS: u32 = 3500;
 const UPDATE_BADGE_RED: Rgba = Rgba::new(0xEF, 0x44, 0x44, 0xFF);
@@ -235,6 +237,7 @@ impl SettingsTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DropdownId {
+    #[allow(dead_code)]
     SettingsTheme,
     UpdateInterval,
     UpdateSource,
@@ -313,11 +316,13 @@ pub(super) enum ControlId {
     CheckShowGuide,
     CheckUiAnimation,
     CheckGlassEffect,
+    CheckSettingsTranslucent,
     Slider(SliderId),
     CheckPinTopmost,
     CheckTextOutline,
     CheckOcrFallback,
     Dropdown(DropdownId),
+    ThemeSegment(usize),
     DropdownOption(DropdownId, usize),
     Input(InputId),
     BrowseFolder(PathField),
@@ -453,7 +458,7 @@ fn create_edit_font(scale: f32) -> HFONT {
         .collect();
     unsafe {
         CreateFontW(
-            -(14.0 * scale).round() as i32,
+            -(13.0 * scale).round() as i32,
             0,
             0,
             0,
@@ -501,73 +506,7 @@ fn settings_dark_mode(mode: &str) -> bool {
 }
 
 fn settings_panel_theme(scale: f32, cfg: &AppConfig) -> PanelTheme {
-    let s = scale.clamp(1.0, 3.0);
-    let dark = settings_dark_mode(&cfg.settings_theme);
-    let base = if dark {
-        PanelTheme::for_scale(s)
-    } else {
-        crate::floating_ui::panel_theme_for_config(s, cfg)
-    };
-    let mut pt = PanelTheme {
-        sidebar_w: (200.0 * s).round() as i32,
-        content_pad: (20.0 * s).round() as i32,
-        card_radius: 8.0 * s,
-        card_pad_x: (14.0 * s).round() as i32,
-        card_pad_y: 0,
-        row_h: (54.0 * s).round() as i32,
-        btn_h: (28.0 * s).round() as i32,
-        dropdown_h: (24.0 * s).round() as i32,
-        ctrl_radius: 6.0 * s,
-        accent: if dark {
-            Rgba::new(0x3D, 0x7B, 0xFD, 0xFF)
-        } else {
-            Rgba::new(0x2B, 0x66, 0xD2, 0xFF)
-        },
-        accent_hover: if dark {
-            Rgba::new(0x2E, 0x6B, 0xEB, 0xFF)
-        } else {
-            Rgba::new(0x24, 0x59, 0xBC, 0xFF)
-        },
-        ..base
-    };
-    if dark {
-        pt.card_bg = Rgba::new(0x2A, 0x2C, 0x31, 0xFF);
-        pt.canvas_bg = Rgba::new(0x1E, 0x1F, 0x22, 0xFF);
-        pt.input_bg = Rgba::new(0x33, 0x36, 0x3D, 0xFF);
-        pt.text_primary = Rgba::new(0xE6, 0xE8, 0xEB, 0xFF);
-        pt.text_muted = Rgba::new(0xB5, 0xB9, 0xC0, 0xFF);
-        pt.text_hint = Rgba::new(0x8B, 0x90, 0x99, 0xFF);
-        pt.divider = Rgba::new(0x34, 0x36, 0x3C, 0xFF);
-        pt.hover_bg = Rgba::new(0x33, 0x36, 0x3D, 0xFF);
-        pt.nav_active_bg = Rgba::new(0x33, 0x36, 0x3D, 0xFF);
-        pt.toggle_off_bg = Rgba::new(0x50, 0x53, 0x5C, 0xFF);
-        pt.key_bg = Rgba::new(0x38, 0x3B, 0x43, 0xFF);
-        pt.border = Rgba::new(0x34, 0x36, 0x3C, 0xFF);
-        pt.control_border = Rgba::new(0x40, 0x43, 0x4C, 0xFF);
-    } else {
-        pt.card_bg = Rgba::new(0xF3, 0xF3, 0xF4, 0xFF);
-        pt.canvas_bg = Rgba::new(0xFB, 0xFB, 0xFC, 0xFF);
-        pt.input_bg = WHITE;
-        pt.text_primary = Rgba::new(0x24, 0x27, 0x2E, 0xFF);
-        pt.text_muted = Rgba::new(0x5C, 0x63, 0x70, 0xFF);
-        pt.text_hint = Rgba::new(0x5C, 0x63, 0x70, 0xFF);
-        pt.divider = Rgba::new(0xE2, 0xE2, 0xE3, 0xFF);
-        pt.hover_bg = Rgba::new(0xEC, 0xEC, 0xEE, 0xFF);
-        pt.nav_active_bg = Rgba::new(0xE9, 0xE9, 0xEA, 0xFF);
-        pt.toggle_off_bg = Rgba::new(0xD1, 0xD1, 0xD2, 0xFF);
-        pt.key_bg = Rgba::new(0xE9, 0xE9, 0xEA, 0xFF);
-        pt.border = Rgba::new(0xE2, 0xE2, 0xE3, 0xFF);
-        pt.control_border = Rgba::new(0xD8, 0xD8, 0xDC, 0xFF);
-    }
-    pt
-}
-
-fn sidebar_bg_color(dark: bool) -> Rgba {
-    if dark {
-        Rgba::new(0x23, 0x25, 0x2A, 0xFF)
-    } else {
-        Rgba::new(0xF3, 0xF3, 0xF4, 0xFF)
-    }
+    kit::KitTokens::new(scale, settings_dark_mode(&cfg.settings_theme)).to_panel_theme()
 }
 
 fn colorref_of(c: Rgba) -> COLORREF {
@@ -575,26 +514,11 @@ fn colorref_of(c: Rgba) -> COLORREF {
 }
 
 fn search_box_rect(scale: f32) -> PhysicalRect {
-    let s = scale.clamp(1.0, 3.0);
-    let nav_pad = (8.0 * s).round() as i32;
-    let side_w = (200.0 * s).round() as i32;
-    PhysicalRect::new(
-        nav_pad,
-        (10.0 * s).round() as i32,
-        (side_w - nav_pad * 2) as u32,
-        (29.0 * s).round() as u32,
-    )
+    kit::search_box_rect(scale, (200.0 * scale).round() as i32)
 }
 
 fn search_edit_inner_rect(scale: f32) -> PhysicalRect {
-    let s = scale.clamp(1.0, 3.0);
-    let b = search_box_rect(s);
-    PhysicalRect::new(
-        b.x + (25.0 * s).round() as i32,
-        b.y + (4.0 * s).round() as i32,
-        (b.width as i32 - (32.0 * s).round() as i32).max(40) as u32,
-        (b.height as i32 - (8.0 * s).round() as i32).max(16) as u32,
-    )
+    kit::search_box_inner_rect(scale, (200.0 * scale).round() as i32)
 }
 
 pub(super) const SEARCH_CATALOG: &[(SettingsTab, &str, &str, ControlId)] = &[
@@ -612,8 +536,8 @@ pub(super) const SEARCH_CATALOG: &[(SettingsTab, &str, &str, ControlId)] = &[
     ),
     (
         SettingsTab::System,
-        "毛玻璃效果（截图工具栏与设置窗口）",
-        "模糊 半透明 Acrylic 毛玻璃 背景",
+        "毛玻璃效果（截图工具栏）",
+        "模糊 半透明 毛玻璃 截图工具栏 背景",
         ControlId::CheckGlassEffect,
     ),
     (
@@ -638,7 +562,7 @@ pub(super) const SEARCH_CATALOG: &[(SettingsTab, &str, &str, ControlId)] = &[
         SettingsTab::System,
         "设置窗口主题",
         "深色 浅色 跟随系统 外观 配色 暗黑",
-        ControlId::Dropdown(DropdownId::SettingsTheme),
+        ControlId::ThemeSegment(0),
     ),
     (
         SettingsTab::Capture,
@@ -856,6 +780,12 @@ pub(super) const SEARCH_CATALOG: &[(SettingsTab, &str, &str, ControlId)] = &[
         "目录 诊断 配置",
         ControlId::OpenConfigDir,
     ),
+    (
+        SettingsTab::System,
+        "设置窗口半透明",
+        "设置窗口 半透明 模糊 亚克力 Acrylic 背景",
+        ControlId::CheckSettingsTranslucent,
+    ),
 ];
 
 struct SettingsState {
@@ -866,6 +796,9 @@ struct SettingsState {
     edit_brush_dark: Option<bool>,
     search_brush: HBRUSH,
     search_query: String,
+    search_focused: bool,
+    mouse_pos: PhysicalPoint,
+    last_scroll_at: Option<Instant>,
     highlight_row: Option<(ControlId, Instant)>,
     pending_scroll_to: Option<ControlId>,
     toggle_anim: Option<(ControlId, bool, Instant)>,
@@ -1105,7 +1038,10 @@ fn open_settings_window_inner(
             Default::default(),
             SETTINGS_CLASS,
             w!("RustPin 配置"),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                WS_OVERLAPPEDWINDOW.0 & !WS_CAPTION.0,
+            ) | WS_CLIPCHILDREN
+                | WS_VISIBLE,
             x,
             y,
             win_w,
@@ -1116,6 +1052,19 @@ fn open_settings_window_inner(
             None,
         )?
     };
+    unsafe {
+        let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, cur_style & !(WS_CAPTION.0 as isize));
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
     apply_window_app_icon(hwnd);
     unsafe {
         let pref: u32 = 2;
@@ -1200,7 +1149,7 @@ fn open_settings_window_inner(
         );
         let orig_sed = SetWindowLongPtrW(sed, GWLP_WNDPROC, inline_edit_proc as *const () as isize);
         SetWindowLongPtrW(sed, GWLP_USERDATA, orig_sed);
-        let _ = ShowWindow(sed, SW_SHOW);
+        let _ = ShowWindow(sed, SW_HIDE);
         sed
     };
 
@@ -1213,6 +1162,9 @@ fn open_settings_window_inner(
             edit_brush_dark: None,
             search_brush: HBRUSH::default(),
             search_query: String::new(),
+            search_focused: false,
+            mouse_pos: PhysicalPoint::new(-10000, -10000),
+            last_scroll_at: None,
             highlight_row: None,
             pending_scroll_to: None,
             toggle_anim: None,
@@ -1404,9 +1356,10 @@ fn draw_tab_icon(surface: &mut Surface<'_>, tab: SettingsTab, cx: f32, cy: f32, 
 }
 
 fn apply_settings_acrylic(hwnd: HWND, active: bool) {
-    if !crate::floating_ui::supports_acrylic_backdrop() || hwnd.0.is_null() {
+    if hwnd.0.is_null() {
         return;
     }
+    let active = active && crate::floating_ui::supports_acrylic_backdrop();
     unsafe {
         let margins = if active {
             MARGINS {
@@ -1419,7 +1372,7 @@ fn apply_settings_acrylic(hwnd: HWND, active: bool) {
             MARGINS {
                 cxLeftWidth: 0,
                 cxRightWidth: 0,
-                cyTopHeight: 0,
+                cyTopHeight: 1,
                 cyBottomHeight: 0,
             }
         };
@@ -1435,23 +1388,15 @@ fn apply_settings_acrylic(hwnd: HWND, active: bool) {
             (&backdrop as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
             size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
         );
-        // DWMWA_COLOR_DEFAULT：去掉写死/自定义 caption 色，让标题栏随系统背景融合。
-        let caption_default: u32 = 0xFFFF_FFFF;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CAPTION_COLOR,
-            (&caption_default as *const u32).cast(),
-            size_of::<u32>() as u32,
-        );
     }
 }
 
 fn sync_acrylic(st: &mut SettingsState) {
-    let want = st.config.glass_effect && crate::floating_ui::supports_acrylic_backdrop();
-    if st.acrylic_synced_cfg != Some(st.config.glass_effect) {
+    let want = st.config.settings_translucent && crate::floating_ui::supports_acrylic_backdrop();
+    if st.acrylic_synced_cfg != Some(st.config.settings_translucent) {
         apply_settings_acrylic(st.hwnd, want);
         st.acrylic_active = want;
-        st.acrylic_synced_cfg = Some(st.config.glass_effect);
+        st.acrylic_synced_cfg = Some(st.config.settings_translucent);
         unsafe {
             let _ = InvalidateRect(st.inline_edit, None, false);
             let _ = InvalidateRect(st.search_edit, None, false);
@@ -1518,6 +1463,9 @@ fn offscreen_settings_state(
         edit_brush_dark: None,
         search_brush: HBRUSH::default(),
         search_query: String::new(),
+        search_focused: false,
+        mouse_pos: PhysicalPoint::new(-10000, -10000),
+        last_scroll_at: None,
         highlight_row: None,
         pending_scroll_to: None,
         toggle_anim: None,
@@ -1663,9 +1611,127 @@ struct SettingsBaseFrame {
     s: f32,
     side_w: i32,
     header_h: i32,
-    content_x: i32,
-    content_w: i32,
+    canvas_bg: Rgba,
     texts: Vec<TextRun>,
+}
+
+struct SettingsPaintDib {
+    dc: windows::Win32::Graphics::Gdi::HDC,
+    bmp: windows::Win32::Graphics::Gdi::HBITMAP,
+    prev: windows::Win32::Graphics::Gdi::HGDIOBJ,
+    bits: *mut u8,
+    w: i32,
+    h: i32,
+}
+
+impl Drop for SettingsPaintDib {
+    fn drop(&mut self) {
+        unsafe {
+            use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, SelectObject};
+            SelectObject(self.dc, self.prev);
+            let _ = DeleteObject(self.bmp);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+thread_local! {
+    static SETTINGS_PAINT_DIB: RefCell<Option<SettingsPaintDib>> = const { RefCell::new(None) };
+    static PAINT_LOG_PATH: std::sync::OnceLock<Option<String>> = const { std::sync::OnceLock::new() };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_settings_frame<F>(
+    bgra: &[u8],
+    fonts: &crate::text::FontSet,
+    scale: f32,
+    width: i32,
+    height: i32,
+    hdc: HDC,
+    base_texts: &[TextRun],
+    draw_overlay: F,
+) where
+    F: FnOnce(&mut Surface<'_>, &mut Vec<TextRun>),
+{
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, SelectObject, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    };
+    let w = width;
+    let h = height;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    SETTINGS_PAINT_DIB.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let need_new = match guard.as_ref() {
+            Some(d) => d.w != w || d.h != h,
+            None => true,
+        };
+        if need_new {
+            *guard = None;
+            unsafe {
+                let dc = CreateCompatibleDC(hdc);
+                if dc.is_invalid() {
+                    return;
+                }
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: -h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits = std::ptr::null_mut();
+                match CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                    Ok(bmp) if !bits.is_null() => {
+                        let prev = SelectObject(dc, bmp);
+                        *guard = Some(SettingsPaintDib {
+                            dc,
+                            bmp,
+                            prev,
+                            bits: bits as *mut u8,
+                            w,
+                            h,
+                        });
+                    }
+                    _ => {
+                        let _ = DeleteDC(dc);
+                        return;
+                    }
+                }
+            }
+        }
+        let Some(dib) = guard.as_mut() else {
+            return;
+        };
+        let len = (w as usize) * (h as usize) * 4;
+        let dst = unsafe { std::slice::from_raw_parts_mut(dib.bits, len) };
+        dst[..len].copy_from_slice(&bgra[..len]);
+        let mut overlay_texts = Vec::with_capacity(24);
+        {
+            let mut surface = Surface::new(w as usize, h as usize, dst);
+            draw_overlay(&mut surface, &mut overlay_texts);
+        }
+        let side_w = (200.0 * scale).round() as i32;
+        let header_h = (52.0 * scale).round() as i32;
+        let mut all_texts = Vec::with_capacity(base_texts.len() + overlay_texts.len());
+        for run in base_texts {
+            if run.x < side_w || run.y >= header_h {
+                all_texts.push(run.clone());
+            }
+        }
+        all_texts.extend(overlay_texts);
+        fonts.draw_runs_single_bind(dib.dc, &all_texts);
+        unsafe {
+            let _ = BitBlt(hdc, 0, 0, w, h, dib.dc, 0, 0, SRCCOPY);
+        }
+    });
 }
 
 fn render_settings_inner(st: &mut SettingsState, hdc: HDC) {
@@ -1676,47 +1742,85 @@ fn render_settings_inner(st: &mut SettingsState, hdc: HDC) {
         s,
         side_w,
         header_h,
-        content_x,
-        content_w,
+        canvas_bg,
         texts,
     } = frame;
     let pt = settings_panel_theme(s, &st.config);
-    let breadcrumb = if st.search_query.trim().is_empty() {
-        format!("设置 › {}", st.tab.label())
+    let crumb_current = if st.search_query.trim().is_empty() {
+        st.tab.label().to_string()
     } else {
-        format!("设置 › 搜索：{}", st.search_query.trim())
+        format!("搜索：{}", st.search_query.trim())
     };
     let snap = OverlaySnapshot {
         width: w,
         height: h,
         side_w,
         header_h,
-        content_x,
-        content_w,
         scale: s,
-        breadcrumb,
+        breadcrumb: crumb_current,
+        canvas_bg,
         pt,
         saved_notice: st.saved_notice.clone(),
         scrollbar_track: st.scrollbar_track,
         scrollbar_thumb: st.scrollbar_thumb,
+        scrollbar_alpha: scrollbar_opacity(st),
         dragging_sb: st.dragging_scrollbar.is_some(),
+        scrolled: st.scroll_y > 0,
         open_dropdown: st.open_dropdown,
         hovered: st.hovered,
         config: &st.config,
     };
     let mut overlay_hits: Vec<HitItem> = Vec::new();
-    blit_surface_with_overlay(
-        hdc,
-        w,
-        h,
+    compose_settings_frame(
         &st.bgra,
         &st.fonts,
+        st.scale,
+        st.width,
+        st.height,
+        hdc,
         &texts,
         |overlay_surface, overlay_texts| {
             draw_overlay_layer(&snap, overlay_surface, overlay_texts, &mut overlay_hits);
         },
     );
     st.hits.extend(overlay_hits);
+}
+
+fn scrollbar_in_hot_zone(st: &SettingsState) -> bool {
+    let w = st.width as f32;
+    st.max_scroll > 0
+        && st.mouse_pos.x as f32 >= w - st.scale * 12.0
+        && st.mouse_pos.x as f32 <= w
+        && (st.mouse_pos.y as f32) > st.scale * 52.0
+        && st.mouse_pos.y < st.height
+}
+
+fn scrollbar_opacity(st: &SettingsState) -> f32 {
+    if st.max_scroll <= 0 {
+        return 0.0;
+    }
+    if st.dragging_scrollbar.is_some()
+        || matches!(
+            st.hovered,
+            Some(ControlId::ScrollbarThumb | ControlId::ScrollbarTrack)
+        )
+    {
+        return 1.0;
+    }
+    if scrollbar_in_hot_zone(st) {
+        return 1.0;
+    }
+    let Some(t0) = st.last_scroll_at else {
+        return 0.0;
+    };
+    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+    if ms < 800.0 {
+        1.0
+    } else if ms < 1100.0 {
+        (1.0 - (ms - 800.0) / 300.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
@@ -1729,8 +1833,7 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
             s: st.scale,
             side_w: 0,
             header_h: 0,
-            content_x: 0,
-            content_w: 0,
+            canvas_bg: Rgba::new(0, 0, 0, 0),
             texts: Vec::new(),
         };
     }
@@ -1742,77 +1845,74 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
     let dark = settings_dark_mode(&st.config.settings_theme);
     let pt = settings_panel_theme(st.scale, &st.config);
     let s = pt.scale;
+    let tokens = kit::KitTokens::new(s, dark);
     let side_w = pt.sidebar_w;
-    let header_h = (49.5 * s).round() as i32;
-    let scrollbar_reserve = 0;
-    let content_x = side_w + pt.content_pad;
-    let content_w = (w - side_w - pt.content_pad * 2 - scrollbar_reserve).max(320);
+    let header_h = (52.0 * s).round() as i32;
+    let avail_w = (w - side_w).max(0);
+    let min_margin = tokens.px(20.0);
+    let content_w = (avail_w - min_margin * 2)
+        .min(tokens.px(680.0))
+        .max(240)
+        .min(avail_w.max(240));
+    let slack = (avail_w - content_w).max(0);
+    let left_gap = slack / 2;
+    let content_x = side_w + left_gap.max(0).min(slack);
 
     st.hits.clear();
+    let bg_alpha: u8 = if st.acrylic_active {
+        if dark {
+            218
+        } else {
+            216
+        }
+    } else {
+        255
+    };
+    let canvas_base = kit::with_alpha(tokens.canvas_bg, bg_alpha);
     let mut texts = Vec::with_capacity(56);
     let mut rescroll = false;
 
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
 
-        // 1. 左右两栏底色与分隔线（Acrylic 时铺预乘半透明底色让模糊透出）
-        let bg_alpha = if dark { 216 } else { 235 };
+        // 1. 左右两栏底色与分隔线（Acrylic 时底色 alpha 210–225，面包屑顶带同源覆盖）
+        let side_base = kit::with_alpha(tokens.sidebar_bg, bg_alpha);
         if st.acrylic_active {
-            let mut sc = sidebar_bg_color(dark);
-            sc.a = bg_alpha;
-            let mut cc = pt.canvas_bg;
-            cc.a = bg_alpha;
             fill_premul_region(
                 surface.pixels_mut(),
                 w,
                 h,
                 PhysicalRect::new(0, 0, side_w as u32, h as u32),
-                sc,
+                side_base,
             );
             fill_premul_region(
                 surface.pixels_mut(),
                 w,
                 h,
                 PhysicalRect::new(side_w, 0, (w - side_w).max(0) as u32, h as u32),
-                cc,
+                canvas_base,
             );
         } else {
-            surface.fill_rect(0, 0, side_w, h, sidebar_bg_color(dark));
-            surface.fill_rect(side_w, 0, w - side_w, h, pt.canvas_bg);
+            surface.fill_rect(0, 0, side_w, h, side_base);
+            surface.fill_rect(side_w, 0, w - side_w, h, canvas_base);
         }
-        surface.fill_rect(side_w, 0, 1, h, pt.divider);
+        surface.fill_rect(side_w, 0, 1, h, tokens.divider);
 
-        // 搜索框外框（原生 EDIT 位于内部）
         let sb = search_box_rect(s);
-        surface.fill_rounded_rect(sb, 6.0 * s, pt.nav_active_bg);
-        let mg_cx = sb.x as f32 + 14.5 * s;
-        let mg_cy = sb.y as f32 + sb.height as f32 * 0.5;
-        if st.search_query.is_empty() {
-            texts.push(TextRun {
-                x: sb.x + (25.0 * s).round() as i32,
-                y: sb.y,
-                width: (sb.width as i32 - (34.0 * s).round() as i32).max(40),
-                height: sb.height as i32,
-                text: "搜索设置".into(),
-                style: TextStyle::UiRegular,
-                align: TextAlign::Left,
-                color: pt.text_hint,
-            });
-        }
-        surface.stroke_circle(mg_cx, mg_cy, 4.6 * s, 1.4 * s, pt.text_hint);
-        surface.draw_line_aa(
-            mg_cx + 3.3 * s,
-            mg_cy + 3.3 * s,
-            mg_cx + 5.8 * s,
-            mg_cy + 5.8 * s,
-            1.4 * s,
-            pt.text_hint,
+        kit::draw_search_box(
+            &mut surface,
+            &mut texts,
+            sb,
+            st.search_query.is_empty(),
+            st.search_focused,
+            s,
+            &tokens,
         );
 
         // 2. 左侧导航菜单项
-        let nav_pad = (8.0 * s).round() as i32;
-        let nav_h = (30.0 * s).round() as i32;
-        let nav_gap = (1.0 * s).round() as i32;
+        let nav_pad = tokens.px(10.0);
+        let nav_h = tokens.px(28.0);
+        let nav_gap = tokens.px(3.0);
         let nav_w = (side_w - nav_pad * 2).max(60);
         let mut ny = sb.bottom() + (8.0 * s).round() as i32;
         let has_update_badge = st.config.auto_check_update
@@ -1822,9 +1922,9 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
             let active = st.tab == tab;
             let hovered = st.hovered == Some(ControlId::Tab(tab));
             if active {
-                surface.fill_rounded_rect(rect, 6.0 * s, pt.nav_active_bg);
+                surface.fill_rounded_rect(rect, tokens.pf(8.0), tokens.nav_selected);
             } else if hovered {
-                surface.fill_rounded_rect(rect, 6.0 * s, pt.hover_bg);
+                surface.fill_rounded_rect(rect, tokens.pf(8.0), tokens.hover);
             }
             let fg = pt.text_primary;
             draw_tab_icon(
@@ -1832,7 +1932,7 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
                 tab,
                 rect.x as f32 + 16.0 * s,
                 rect.y as f32 + rect.height as f32 * 0.5,
-                0.8 * s,
+                0.75 * s,
                 fg,
             );
             texts.push(TextRun {
@@ -1903,7 +2003,7 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
             }
         };
 
-        let total_content_h = cy + st.scroll_y + (28.0 * s).round() as i32;
+        let total_content_h = cy + st.scroll_y + tokens.px(24.0);
         st.max_scroll = (total_content_h - h).max(0);
         if st.scroll_y > st.max_scroll {
             st.scroll_y = st.max_scroll;
@@ -1949,24 +2049,24 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
             }
         }
 
-        // 计算右侧可视化自定义滚动条几何（仅当内容超出可视区时显示）。
+        // 覆盖式滚动条：4dp 宽、距右缘 3–7dp，几何常驻供拖拽，透明度按自动隐藏逻辑绘制
         if st.max_scroll > 0 {
-            let sb_w = (6.0 * s).round().max(5.0) as i32;
-            let sb_x = w - sb_w - (5.0 * s).round() as i32;
-            let sb_y = header_h + (8.0 * s).round() as i32;
-            let sb_h = (h - sb_y - (10.0 * s).round() as i32).max(32);
+            let sb_w = tokens.px(4.0).max(3);
+            let sb_x = w - tokens.px(7.0);
+            let sb_y = header_h + tokens.px(4.0);
+            let sb_h = (h - tokens.px(4.0) - sb_y).max(32);
             let viewport_h = (h - header_h).max(1) as f32;
             let total_h = (viewport_h + st.max_scroll as f32).max(viewport_h);
             let thumb_h = ((viewport_h / total_h) * sb_h as f32)
                 .round()
-                .clamp(32.0 * s, sb_h as f32) as i32;
+                .clamp((24.0 * s).round(), sb_h as f32) as i32;
             let travel = (sb_h - thumb_h).max(1);
             let frac = (st.scroll_y as f32 / st.max_scroll.max(1) as f32).clamp(0.0, 1.0);
             let thumb_y = sb_y + (frac * travel as f32).round() as i32;
             st.scrollbar_track = Some(PhysicalRect::new(
-                sb_x - 3,
+                sb_x - tokens.px(4.0),
                 sb_y,
-                (sb_w + 6) as u32,
+                (sb_w + tokens.px(8.0)) as u32,
                 sb_h as u32,
             ));
             st.scrollbar_thumb = Some(PhysicalRect::new(
@@ -1991,8 +2091,7 @@ fn render_settings_base(st: &mut SettingsState) -> SettingsBaseFrame {
         s,
         side_w,
         header_h,
-        content_x,
-        content_w,
+        canvas_bg: canvas_base,
         texts,
     }
 }
@@ -2107,15 +2206,28 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_NCHITTEST => {
-            let (s, w, h, zoomed) = SETTINGS_WIN.with(|slot| {
+            let (s, w, h, zoomed, interactive) = SETTINGS_WIN.with(|slot| {
                 slot.borrow()
                     .as_ref()
                     .map(|st| {
-                        (st.scale, st.width, st.height, unsafe {
-                            IsZoomed(hwnd).as_bool()
-                        })
+                        let mut pt = POINT {
+                            x: (lparam.0 & 0xFFFF) as i16 as i32,
+                            y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                        };
+                        let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+                        let cpt = PhysicalPoint::new(pt.x, pt.y);
+                        let sb = search_box_rect(st.scale);
+                        let inter =
+                            sb.contains(cpt) || st.hits.iter().any(|hit| hit.rect.contains(cpt));
+                        (
+                            st.scale,
+                            st.width,
+                            st.height,
+                            unsafe { IsZoomed(hwnd).as_bool() },
+                            inter,
+                        )
                     })
-                    .unwrap_or((1.0, 800, 560, false))
+                    .unwrap_or((1.0, 800, 560, false, false))
             });
             let mut pt = POINT {
                 x: (lparam.0 & 0xFFFF) as i16 as i32,
@@ -2125,7 +2237,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
             if !zoomed {
-                let b = (5.0 * s).round() as i32;
+                let b = (4.0 * s).round() as i32;
                 let left = pt.x < b;
                 let right = pt.x >= w - b;
                 let top = pt.y < b && pt.y >= 0;
@@ -2155,23 +2267,42 @@ unsafe extern "system" fn settings_wnd_proc(
                     return LRESULT(HTTOP as isize);
                 }
             }
-            if pt.y < (46.0 * s) as i32 {
-                let cy = 25.6 * s;
-                let max_cx = w as f32 - 55.5 * s;
-                let min_cx = w as f32 - 84.0 * s;
-                let close_cx = w as f32 - 27.0 * s;
-                if (pt.x as f32 - max_cx).abs() < 15.0 * s && (pt.y as f32 - cy).abs() < 15.0 * s {
-                    return LRESULT(HTMAXBUTTON as isize);
+            if pt.y < (52.0 * s).round() as i32 {
+                for (id, rc) in kit::window_button_rects(w, s) {
+                    let left_ok = pt.x >= rc.x;
+                    let right_ok = if zoomed && id == ControlId::WinClose {
+                        pt.x < w
+                    } else {
+                        pt.x < rc.right()
+                    };
+                    let in_y = if zoomed {
+                        pt.y >= 0 && pt.y < rc.bottom()
+                    } else {
+                        pt.y >= rc.y && pt.y < rc.bottom()
+                    };
+                    if left_ok && right_ok && in_y {
+                        if id == ControlId::WinMax {
+                            return LRESULT(HTMAXBUTTON as isize);
+                        }
+                        return LRESULT(HTCLIENT as isize);
+                    }
                 }
-                if ((pt.x as f32 - min_cx).abs() < 15.0 * s
-                    || (pt.x as f32 - close_cx).abs() < 15.0 * s)
-                    && (pt.y as f32 - cy).abs() < 15.0 * s
-                {
+                if interactive {
                     return LRESULT(HTCLIENT as isize);
                 }
                 return LRESULT(HTCAPTION as isize);
             }
             LRESULT(HTCLIENT as isize)
+        }
+        WM_NCLBUTTONDBLCLK if wparam.0 == HTCAPTION as usize => {
+            unsafe {
+                if IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+            }
+            LRESULT(0)
         }
         WM_DPICHANGED => {
             if lparam.0 != 0 {
@@ -2230,15 +2361,20 @@ unsafe extern "system" fn settings_wnd_proc(
                             if !st.edit_brush.0.is_null() {
                                 let _ = DeleteObject(st.edit_brush);
                             }
-                            if !st.search_brush.0.is_null() {
-                                let _ = DeleteObject(st.search_brush);
-                            }
                             st.edit_brush = CreateSolidBrush(colorref_of(pt.input_bg));
-                            st.search_brush = CreateSolidBrush(colorref_of(pt.nav_active_bg));
                             st.edit_brush_dark = Some(dark);
                         }
                         if ctrl_hwnd == st.search_edit {
-                            SetBkColor(hdc, colorref_of(pt.nav_active_bg));
+                            let scol = if st.search_focused {
+                                pt.canvas_bg
+                            } else {
+                                pt.input_bg
+                            };
+                            if !st.search_brush.0.is_null() {
+                                let _ = DeleteObject(st.search_brush);
+                            }
+                            st.search_brush = CreateSolidBrush(colorref_of(scol));
+                            SetBkColor(hdc, colorref_of(scol));
                             SetTextColor(hdc, colorref_of(pt.text_primary));
                             brush = st.search_brush;
                         } else {
@@ -2258,6 +2394,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             let ctrl = HWND(lparam.0 as *mut _);
             let mut hide_edit: Option<HWND> = None;
+            let mut hide_search: Option<HWND> = None;
             SETTINGS_WIN.with(|slot| {
                 let Ok(mut guard) = slot.try_borrow_mut() else {
                     return;
@@ -2276,14 +2413,26 @@ unsafe extern "system" fn settings_wnd_proc(
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
                         }
-                    } else if ctrl == st.search_edit && code == EN_CHANGE && !st.syncing_edit {
-                        st.search_query = read_edit_text(st.search_edit);
-                        st.scroll_y = 0;
-                        let _ = InvalidateRect(hwnd, None, false);
+                    } else if ctrl == st.search_edit && !st.syncing_edit {
+                        if code == EN_CHANGE {
+                            st.search_query = read_edit_text(st.search_edit);
+                            st.scroll_y = 0;
+                            st.search_focused = true;
+                            let _ = InvalidateRect(hwnd, None, false);
+                        } else if code == EN_KILLFOCUS {
+                            st.search_focused = false;
+                            if st.search_query.is_empty() {
+                                hide_search = Some(st.search_edit);
+                            }
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                 }
             });
             if let Some(ed) = hide_edit {
+                let _ = ShowWindow(ed, SW_HIDE);
+            }
+            if let Some(ed) = hide_search {
                 let _ = ShowWindow(ed, SW_HIDE);
             }
             LRESULT(0)
@@ -2295,6 +2444,17 @@ unsafe extern "system" fn settings_wnd_proc(
                 .unwrap_or(1.0);
             mmi.ptMinTrackSize.x = (740.0 * s).round() as i32;
             mmi.ptMinTrackSize.y = (520.0 * s).round() as i32;
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                mmi.ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                mmi.ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                mmi.ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+                mmi.ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+            }
             LRESULT(0)
         }
         WM_SIZE => {
@@ -2321,6 +2481,7 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_PAINT => {
+            let t0 = std::time::Instant::now();
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             SETTINGS_WIN.with(|slot| {
@@ -2328,13 +2489,28 @@ unsafe extern "system" fn settings_wnd_proc(
                     render_settings(st, hdc);
                 }
             });
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let _ = EndPaint(hwnd, &ps);
+            PAINT_LOG_PATH.with(|cell| {
+                let path = cell.get_or_init(|| std::env::var("RP_SETTINGS_PAINT_LOG").ok());
+                if let Some(p) = path {
+                    use std::io::Write as _;
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(p)
+                    {
+                        let _ = writeln!(f, "{ms:.3}");
+                    }
+                }
+            });
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
             let pt = mouse_point(lparam);
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
+                    st.mouse_pos = pt;
                     if !st.tracking {
                         track_mouse_leave(hwnd);
                         st.tracking = true;
@@ -2345,6 +2521,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         return;
                     }
                     if let Some((grab_y, start_scroll)) = st.dragging_scrollbar {
+                        st.last_scroll_at = Some(Instant::now());
                         if let (Some(track), Some(thumb)) = (st.scrollbar_track, st.scrollbar_thumb)
                         {
                             let travel = (track.height as i32 - thumb.height as i32).max(1);
@@ -2427,18 +2604,41 @@ unsafe extern "system" fn settings_wnd_proc(
                             let _ = KillTimer(hwnd, TIMER_TOGGLE_ANIM);
                         }
                         let _ = InvalidateRect(hwnd, None, false);
+                    } else if timer_id == TIMER_SCROLLBAR {
+                        let keep = scrollbar_in_hot_zone(st)
+                            || st.dragging_scrollbar.is_some()
+                            || matches!(
+                                st.hovered,
+                                Some(ControlId::ScrollbarThumb | ControlId::ScrollbarTrack)
+                            )
+                            || st
+                                .last_scroll_at
+                                .is_some_and(|t| t.elapsed().as_millis() < 1100);
+                        if !keep {
+                            let _ = KillTimer(hwnd, TIMER_SCROLLBAR);
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
             });
+            let sb_on = SETTINGS_WIN.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map(|st| scrollbar_opacity(st) > 0.0)
+                    .unwrap_or(false)
+            });
+            if sb_on {
+                let _ = unsafe { SetTimer(hwnd, TIMER_SCROLLBAR, 40, None) };
+            }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     st.tracking = false;
-                    if st.hovered.take().is_some() {
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
+                    st.mouse_pos = PhysicalPoint::new(-10000, -10000);
+                    st.hovered = None;
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
             });
             LRESULT(0)
@@ -2505,8 +2705,10 @@ unsafe extern "system" fn settings_wnd_proc(
                             hide_edit = Some(st.inline_edit);
                         }
                         st.scroll_y = next;
-                        let _ = InvalidateRect(hwnd, None, false);
                     }
+                    st.last_scroll_at = Some(Instant::now());
+                    let _ = SetTimer(hwnd, TIMER_SCROLLBAR, 40, None);
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
             });
             if let Some(ed) = hide_edit {
@@ -2516,6 +2718,31 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             let pt = mouse_point(lparam);
+            let search_click = SETTINGS_WIN.with(|slot| {
+                slot.borrow().as_ref().and_then(|st| {
+                    if search_box_rect(st.scale).contains(pt) {
+                        Some((st.search_edit, search_edit_inner_rect(st.scale)))
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some((sed, sr)) = search_click {
+                SETTINGS_WIN.with(|slot| {
+                    if let Some(st) = slot.borrow_mut().as_mut() {
+                        st.search_focused = true;
+                        st.open_dropdown = None;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                });
+                unsafe {
+                    let _ = MoveWindow(sed, sr.x, sr.y, sr.width as i32, sr.height as i32, true);
+                    let _ = ShowWindow(sed, SW_SHOW);
+                    let _ = SetFocus(sed);
+                }
+                return LRESULT(0);
+            }
+            let mut blur_search = false;
             let mut open_edit: Option<(HWND, String, PhysicalRect, f32, bool)> = None;
             let mut hide_edit: Option<HWND> = None;
             let mut modal_action: Option<ModalDialogAction> = None;
@@ -2523,6 +2750,9 @@ unsafe extern "system" fn settings_wnd_proc(
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     let hit = st.hits.iter().rev().find(|h| h.rect.contains(pt)).copied();
+                    if st.search_focused {
+                        blur_search = true;
+                    }
                     if let Some(prev_inp) = st.focused_input.take() {
                         apply_edit_text(st, prev_inp);
                         hide_edit = Some(st.inline_edit);
@@ -2552,11 +2782,13 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         Some((ControlId::ScrollbarThumb, _)) => {
                             st.open_dropdown = None;
+                            st.last_scroll_at = Some(Instant::now());
                             st.dragging_scrollbar = Some((pt.y, st.scroll_y));
                             start_sb_capture = true;
                         }
                         Some((ControlId::ScrollbarTrack, _)) => {
                             st.open_dropdown = None;
+                            st.last_scroll_at = Some(Instant::now());
                             if let (Some(track), Some(thumb)) =
                                 (st.scrollbar_track, st.scrollbar_thumb)
                             {
@@ -2572,6 +2804,14 @@ unsafe extern "system" fn settings_wnd_proc(
                         Some((ControlId::DropdownOption(dd_id, idx), _)) => {
                             st.open_dropdown = None;
                             apply_dropdown_choice(st, dd_id, idx);
+                        }
+                        Some((ControlId::ThemeSegment(idx), _)) => {
+                            if let Some(key) = ["system", "light", "dark"].get(idx).copied() {
+                                st.open_dropdown = None;
+                                st.config.settings_theme = key.to_string();
+                                st.edit_brush_dark = None;
+                                persist_config(st, "设置窗口主题已保存", false);
+                            }
                         }
                         Some((ControlId::Dropdown(dd_id), rect)) => {
                             if st.open_dropdown.is_some_and(|(cur, _)| cur == dd_id) {
@@ -2645,6 +2885,12 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.config.glass_effect = !st.config.glass_effect;
                             sync_acrylic(st);
                             persist_config(st, "毛玻璃效果设置已保存", false);
+                        }
+                        Some((ControlId::CheckSettingsTranslucent, _)) => {
+                            st.open_dropdown = None;
+                            st.config.settings_translucent = !st.config.settings_translucent;
+                            sync_acrylic(st);
+                            persist_config(st, "设置窗口半透明设置已保存", false);
                         }
                         Some((ControlId::CheckPinTopmost, _)) => {
                             st.open_dropdown = None;
@@ -2980,6 +3226,11 @@ unsafe extern "system" fn settings_wnd_proc(
                                 st.config.glass_effect,
                             ),
                             (
+                                ControlId::CheckSettingsTranslucent,
+                                pre_cfg.settings_translucent,
+                                st.config.settings_translucent,
+                            ),
+                            (
                                 ControlId::CheckPinTopmost,
                                 pre_cfg.pin_default_topmost,
                                 st.config.pin_default_topmost,
@@ -3013,6 +3264,9 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             if let Some(action) = modal_action {
                 run_modal_dialog(hwnd, action);
+            }
+            if blur_search {
+                let _ = unsafe { SetFocus(hwnd) };
             }
             if let Some((ed, val, rect, scale, mask)) = open_edit {
                 let pad_x = (10.0 * scale).round() as i32;
@@ -3095,6 +3349,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let _ = KillTimer(hwnd, TIMER_RESET_CONFIRM);
             let _ = KillTimer(hwnd, TIMER_SEARCH_HIGHLIGHT);
             let _ = KillTimer(hwnd, TIMER_TOGGLE_ANIM);
+            let _ = KillTimer(hwnd, TIMER_SCROLLBAR);
             let cleanup = SETTINGS_WIN.with(|slot| {
                 slot.borrow_mut()
                     .take()
@@ -3676,6 +3931,54 @@ unsafe extern "system" fn inline_edit_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_PAINT {
+        let empty_search = SETTINGS_WIN.with(|s| {
+            s.borrow().as_ref().and_then(|st| {
+                if hwnd == st.search_edit && st.search_query.is_empty() {
+                    Some((
+                        st.inline_edit_font,
+                        st.scale,
+                        settings_dark_mode(&st.config.settings_theme),
+                    ))
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some((hfont, _scale, dark)) = empty_search {
+            unsafe {
+                use windows::Win32::Graphics::Gdi::{
+                    DrawTextW, SetBkMode, DT_LEFT, DT_SINGLELINE, DT_VCENTER, TRANSPARENT,
+                };
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let orig_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+                let orig_proc: WNDPROC = std::mem::transmute::<isize, WNDPROC>(orig_ptr);
+                CallWindowProcW(orig_proc, hwnd, WM_PAINT, WPARAM(hdc.0 as usize), LPARAM(0));
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                rc.left = 1;
+                let dim = if dark {
+                    Rgba::new(0x65, 0x6C, 0x78, 0xFF)
+                } else {
+                    Rgba::new(0x9A, 0xA0, 0xAB, 0xFF)
+                };
+                let _ = SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, colorref_of(dim));
+                let prev_f = SelectObject(hdc, hfont);
+                let mut wide: Vec<u16> = "搜索设置".encode_utf16().collect();
+                DrawTextW(
+                    hdc,
+                    &mut wide,
+                    &mut rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+                SelectObject(hdc, prev_f);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            return LRESULT(0);
+        }
+    }
     match msg {
         WM_PAINT
             if SETTINGS_WIN.with(|s| s.borrow().as_ref().is_some_and(|st| st.acrylic_active)) =>

@@ -55,10 +55,12 @@ pub enum TextStyle {
     UiCaption,
     MonoSemibold,
     MonoRegular,
+    UiSmall,
+    UiProduct,
 }
 
 impl TextStyle {
-    const COUNT: usize = 9;
+    const COUNT: usize = 11;
     const ALL: [Self; Self::COUNT] = [
         Self::UiTitle,
         Self::UiBody,
@@ -69,6 +71,8 @@ impl TextStyle {
         Self::UiCaption,
         Self::MonoSemibold,
         Self::MonoRegular,
+        Self::UiSmall,
+        Self::UiProduct,
     ];
 
     #[inline]
@@ -83,6 +87,8 @@ impl TextStyle {
             Self::UiCaption => 6,
             Self::MonoSemibold => 7,
             Self::MonoRegular => 8,
+            Self::UiSmall => 9,
+            Self::UiProduct => 10,
         }
     }
 
@@ -134,6 +140,16 @@ impl TextStyle {
             Self::MonoRegular => (
                 FONT_MONO_FAMILY,
                 (FONT_SIZE_MONO_REGULAR * s).round().max(10.0),
+                DWRITE_FONT_WEIGHT_NORMAL,
+            ),
+            Self::UiSmall => (
+                FONT_UI_FAMILY,
+                (12.0 * s).round().max(10.0),
+                DWRITE_FONT_WEIGHT_NORMAL,
+            ),
+            Self::UiProduct => (
+                FONT_UI_FAMILY,
+                (20.0 * s).round().max(16.0),
                 DWRITE_FONT_WEIGHT_NORMAL,
             ),
         }
@@ -1047,6 +1063,80 @@ impl FontSet {
 
         if let Some(fonts) = &self.gdi_fallback {
             draw_runs_gdi(hdc, fonts, runs);
+        }
+    }
+
+    /// 整窗一次性 BindDC 绘制全部文本（适合 800×560 设置窗等小型固定 DC，避免逐簇重复绑定与 BeginDraw）。
+    pub(crate) fn draw_runs_single_bind(&self, hdc: HDC, runs: &[TextRun]) {
+        if runs.is_empty() || self.prefer_gdi {
+            if let Some(fonts) = &self.gdi_fallback {
+                draw_runs_gdi(hdc, fonts, runs);
+            }
+            return;
+        }
+        let Some(formats) = &self.dwrite_formats else {
+            if let Some(fonts) = &self.gdi_fallback {
+                draw_runs_gdi(hdc, fonts, runs);
+            }
+            return;
+        };
+        let Some((w, h)) = (unsafe { dc_bitmap_size(hdc) }) else {
+            self.draw_runs(hdc, runs);
+            return;
+        };
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let subrect = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        let ok = with_dwrite(|eng| unsafe {
+            if eng.dc_rt.BindDC(hdc, &subrect).is_err() {
+                return false;
+            }
+            eng.apply_ui_text_mode();
+            eng.dc_rt.BeginDraw();
+            let mut current_color: Option<Rgba> = None;
+            let mut wide: Vec<u16> = Vec::with_capacity(64);
+            for run in runs {
+                if run.text.is_empty() {
+                    continue;
+                }
+                if current_color != Some(run.color) {
+                    eng.brush.SetColor(&rgba_to_d2d(run.color));
+                    current_color = Some(run.color);
+                }
+                wide.clear();
+                wide.extend(run.text.encode_utf16());
+                let fmt = &formats[run.style.index()][run.align.index()];
+                let layout_rect = D2D_RECT_F {
+                    left: run.x as f32,
+                    top: run.y as f32,
+                    right: (run.x + run.width) as f32,
+                    bottom: (run.y + run.height) as f32,
+                };
+                let options = if run.align == TextAlign::LeftEllipsis {
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP
+                } else {
+                    D2D1_DRAW_TEXT_OPTIONS_NONE
+                };
+                eng.dc_rt.DrawText(
+                    &wide,
+                    fmt,
+                    &layout_rect,
+                    &eng.brush,
+                    options,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            let _ = eng.dc_rt.EndDraw(None, None);
+            true
+        });
+        if ok != Some(true) {
+            self.draw_runs(hdc, runs);
         }
     }
 }
