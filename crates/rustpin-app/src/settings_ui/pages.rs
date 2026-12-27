@@ -165,7 +165,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     hint_line(
         ctx,
         r2 + (29.0 * s).round() as i32,
-        "为截图工具栏、提示气泡启用模糊半透明效果（不含设置窗口）",
+        "为截图工具栏和提示气泡启用模糊半透明效果",
     );
     r2 += hs[0];
     ctx.checkbox_row(
@@ -179,7 +179,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     hint_line(
         ctx,
         r2 + (29.0 * s).round() as i32,
-        "开启后设置窗口启用轻微 Acrylic 模糊背景，默认关闭保持不透明",
+        "仅 Win11：为设置窗口启用轻微的模糊背景",
     );
     r2 += hs[1];
     ctx.checkbox_row(
