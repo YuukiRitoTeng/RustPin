@@ -18,19 +18,22 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rustpin_core::{PhysicalPoint, PhysicalRect};
+use rustpin_platform::hotkey::parse_hotkey;
 use rustpin_platform::PlatformError;
 use rustpin_recorder::{AudioSource, RecordFormat};
-use tracing::info;
+use tracing::{info, warn};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, SetFocus, UnregisterHotKey, VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, KillTimer, RegisterClassW,
-    SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
@@ -60,6 +63,7 @@ const TIMER_HUD: usize = 1;
 const TIMER_TICK: usize = 2;
 const TIMER_ESC_FALLBACK: usize = 3;
 const HOTKEY_ESC_RECORD: i32 = 0x5102;
+const HOTKEY_STOP_RECORD: i32 = 0x5103;
 const HUD_REFRESH_MS: u32 = 16;
 
 static CONTROLLER_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -77,6 +81,10 @@ struct RecordSessionState {
     popup_hwnd: HWND,
     tooltip: FloatingTooltip,
     esc_guard: GlobalEscGuard,
+    stop_hotkey_registered: bool,
+    stop_hotkey_spec: String,
+    stop_hotkey_label: String,
+    stop_hotkey_warned: bool,
     layout: RecordBarLayout,
     fonts: FontSet,
     bar_bgra: Vec<u8>,
@@ -214,12 +222,7 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
         )?
     };
 
-    let esc_guard = GlobalEscGuard::register(bar_hwnd, HOTKEY_ESC_RECORD);
-    if !esc_guard.is_hotkey_registered() {
-        unsafe {
-            SetTimer(bar_hwnd, TIMER_ESC_FALLBACK, 80, None);
-        }
-    }
+    let esc_guard = GlobalEscGuard::new_inactive(bar_hwnd, HOTKEY_ESC_RECORD);
 
     let show_input_hud = true;
     let hud_shared = InputHudShared::new(rect, show_input_hud);
@@ -252,6 +255,10 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
 
     // 恢复上次选择的容器格式与帧率（首次运行默认 MP4 / 30FPS）。
     let saved = crate::config::AppConfig::load();
+    let stop_hotkey_spec = saved.hotkey_record_stop.clone();
+    let stop_hotkey_label = parse_hotkey(&stop_hotkey_spec)
+        .map(|p| p.label)
+        .unwrap_or_else(|| stop_hotkey_spec.clone());
     let saved_format_idx = usize::from(saved.record_format == "gif");
     // 帧率只记一套（MP4/GIF 共用）；GIF 的实际采集帧率在 worker 里按上限压到 15。
     let saved_fps_idx = FPS_PRESETS
@@ -266,6 +273,10 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
         popup_hwnd,
         tooltip,
         esc_guard,
+        stop_hotkey_registered: false,
+        stop_hotkey_spec,
+        stop_hotkey_label,
+        stop_hotkey_warned: false,
         layout,
         fonts,
         bar_bgra,
@@ -292,6 +303,7 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
     state.sync_hud_exclusions();
 
     ACTIVE_RECORD.with(|slot| *slot.borrow_mut() = Some(state));
+    sync_phase_hotkeys();
 
     unsafe {
         SetTimer(bar_hwnd, TIMER_HUD, HUD_REFRESH_MS, None);
@@ -351,6 +363,65 @@ fn esc_action(phase: RecordPhase) -> EscAction {
     match phase {
         RecordPhase::Idle | RecordPhase::Countdown(_) => EscAction::CloseOnly,
         RecordPhase::Recording | RecordPhase::Paused => EscAction::StopAndSave,
+    }
+}
+
+/// 返回当前阶段是否应全局注册 (Esc, 停止录屏热键)。
+fn phase_hotkey_registration(phase: RecordPhase) -> (bool, bool) {
+    match phase {
+        RecordPhase::Idle | RecordPhase::Countdown(_) => (true, false),
+        RecordPhase::Recording | RecordPhase::Paused => (false, true),
+    }
+}
+
+/// 按阶段同步录屏工具栏的全局 Esc 与“停止录屏并保存”热键（幂等，阶段切换后调用）。
+fn sync_phase_hotkeys() {
+    let mut warn_toast: Option<String> = None;
+    ACTIVE_RECORD.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(state) = guard.as_mut() {
+                let (esc_want, stop_want) = phase_hotkey_registration(state.phase);
+                state.esc_guard.set_phase_enabled(esc_want);
+                unsafe {
+                    if esc_want && !state.esc_guard.is_hotkey_registered() {
+                        let _ = SetTimer(state.bar_hwnd, TIMER_ESC_FALLBACK, 80, None);
+                    } else {
+                        let _ = KillTimer(state.bar_hwnd, TIMER_ESC_FALLBACK);
+                    }
+                }
+
+                if stop_want && !state.stop_hotkey_registered {
+                    let registered = parse_hotkey(&state.stop_hotkey_spec)
+                        .and_then(|p| unsafe {
+                            RegisterHotKey(
+                                state.bar_hwnd,
+                                HOTKEY_STOP_RECORD,
+                                p.modifiers,
+                                p.vk,
+                            )
+                            .ok()
+                        })
+                        .is_some();
+                    state.stop_hotkey_registered = registered;
+                    if !registered {
+                        warn!(spec = %state.stop_hotkey_spec, "record stop hotkey registration failed");
+                        if !state.stop_hotkey_warned {
+                            state.stop_hotkey_warned = true;
+                            warn_toast = Some(state.stop_hotkey_label.clone());
+                        }
+                    }
+                } else if !stop_want && state.stop_hotkey_registered {
+                    unsafe {
+                        let _ = UnregisterHotKey(state.bar_hwnd, HOTKEY_STOP_RECORD);
+                    }
+                    state.stop_hotkey_registered = false;
+                }
+            }
+        }
+    });
+    if let Some(label) = warn_toast {
+        warn!(hotkey = %label, "record stop hotkey occupied, continue recording");
+        crate::toast::show_pill_toast_ms("停止录屏快捷键被占用，可在设置中修改".into(), 6_000);
     }
 }
 
@@ -453,6 +524,9 @@ fn close_active_record() {
             let _ = KillTimer(state.bar_hwnd, TIMER_HUD);
             let _ = KillTimer(state.bar_hwnd, TIMER_TICK);
             let _ = KillTimer(state.bar_hwnd, TIMER_ESC_FALLBACK);
+            if state.stop_hotkey_registered {
+                let _ = UnregisterHotKey(state.bar_hwnd, HOTKEY_STOP_RECORD);
+            }
             let _ = DestroyWindow(state.popup_hwnd);
             let _ = DestroyWindow(state.bar_hwnd);
         }
@@ -679,6 +753,19 @@ unsafe extern "system" fn bar_wnd_proc(
             stop_or_close_active_record();
             LRESULT(0)
         }
+        WM_HOTKEY if wparam.0 == HOTKEY_STOP_RECORD as usize => {
+            if matches!(
+                ACTIVE_RECORD.with(|slot| {
+                    slot.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|st| st.phase))
+                }),
+                Some(RecordPhase::Recording | RecordPhase::Paused)
+            ) {
+                stop_or_close_active_record();
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
             stop_or_close_active_record();
             LRESULT(0)
@@ -703,13 +790,28 @@ unsafe extern "system" fn bar_wnd_proc(
                             if popup_matches {
                                 state.tooltip.hide();
                             } else {
-                                let (label, keys) = btn.kind.tooltip_parts(
-                                    state.phase,
-                                    RecordFormat::ALL[state.format_idx],
-                                    AudioSource::ALL[state.audio_idx],
-                                    state.show_input_hud,
-                                );
-                                state.tooltip.show_for_button(hwnd, btn.rect, label, keys);
+                                if btn.kind == RecordBtn::RecordToggle
+                                    && matches!(
+                                        state.phase,
+                                        RecordPhase::Recording | RecordPhase::Paused
+                                    )
+                                {
+                                    let stop_key = state.stop_hotkey_label.clone();
+                                    state.tooltip.show_for_button(
+                                        hwnd,
+                                        btn.rect,
+                                        "停止并保存",
+                                        &[stop_key.as_str()],
+                                    );
+                                } else {
+                                    let (label, keys) = btn.kind.tooltip_parts(
+                                        state.phase,
+                                        RecordFormat::ALL[state.format_idx],
+                                        AudioSource::ALL[state.audio_idx],
+                                        state.show_input_hud,
+                                    );
+                                    state.tooltip.show_for_button(hwnd, btn.rect, label, keys);
+                                }
                             }
                         } else {
                             state.tooltip.hide();
@@ -781,6 +883,10 @@ unsafe extern "system" fn bar_wnd_proc(
 }
 
 fn handle_bar_click(hwnd: HWND, pt: rustpin_core::PhysicalPoint) {
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+    }
     let clicked = ACTIVE_RECORD.with(|slot| {
         let state = slot.borrow();
         let s = state.as_ref()?;
@@ -871,6 +977,7 @@ fn handle_bar_click(hwnd: HWND, pt: rustpin_core::PhysicalPoint) {
                     }
                 }
             });
+            sync_phase_hotkeys();
             if let Some((remaining, center)) = pending_countdown {
                 crate::countdown::show(remaining, center);
             }
@@ -906,6 +1013,7 @@ fn handle_bar_click(hwnd: HWND, pt: rustpin_core::PhysicalPoint) {
                     }
                 }
             });
+            sync_phase_hotkeys();
         }
         Some(Ok(RecordBtn::Cancel)) => close_active_record(),
         None => {}
@@ -980,6 +1088,7 @@ fn handle_bar_timer(timer_id: usize) {
     } else if let Some((remaining, center)) = pending_countdown {
         crate::countdown::show(remaining, center);
     }
+    sync_phase_hotkeys();
     if should_close {
         stop_or_close_active_record();
     }
@@ -995,5 +1104,19 @@ mod tests {
         assert_eq!(esc_action(RecordPhase::Countdown(3)), EscAction::CloseOnly);
         assert_eq!(esc_action(RecordPhase::Recording), EscAction::StopAndSave);
         assert_eq!(esc_action(RecordPhase::Paused), EscAction::StopAndSave);
+    }
+
+    #[test]
+    fn phase_hotkey_registration_follows_record_phase() {
+        for phase in [
+            RecordPhase::Idle,
+            RecordPhase::Countdown(3),
+            RecordPhase::Countdown(1),
+        ] {
+            assert_eq!(phase_hotkey_registration(phase), (true, false));
+        }
+        for phase in [RecordPhase::Recording, RecordPhase::Paused] {
+            assert_eq!(phase_hotkey_registration(phase), (false, true));
+        }
     }
 }

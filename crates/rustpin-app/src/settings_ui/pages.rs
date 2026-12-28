@@ -1334,6 +1334,20 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
         action_label: "清除",
         action_enabled: !cfg.hotkey_toggle_pins.is_empty(),
     });
+    hk_rows.push(ShortcutRowKind::Hotkey {
+        target: HotkeyTarget::RecordStop,
+        label: "停止录屏并保存".into(),
+        display: if cfg.hotkey_record_stop.trim().is_empty() {
+            "未绑定".into()
+        } else {
+            rustpin_platform::hotkey::parse_hotkey(&cfg.hotkey_record_stop)
+                .map(|p| p.label)
+                .unwrap_or_else(|| cfg.hotkey_record_stop.clone())
+        },
+        action_id: ControlId::ResetHotkey(HotkeyTarget::RecordStop),
+        action_label: "重置",
+        action_enabled: cfg.hotkey_record_stop != crate::config::DEFAULT_RECORD_STOP_HOTKEY,
+    });
 
     let hk_card_h = pt.card_pad_y * 2 + pt.row_h * hk_rows.len() as i32;
     draw_panel_card(
@@ -1494,7 +1508,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
     });
     cy += (34.0 * s).round() as i32;
 
-    let items: [(&str, &str); 14] = [
+    let items: [(&str, &str); 15] = [
         (
             "W / A / S / D",
             "逐像素（1px）微调鼠标光标位置，精准对齐与取色",
@@ -1533,6 +1547,10 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
             "Ctrl+S / Enter",
             "保存为 PNG / 复制到剪贴板（Esc 或右键退出）",
         ),
+        (
+            "录屏 Ctrl+Alt+R",
+            "录屏中按 Esc 仅在录屏工具栏有焦点时停止保存；Ctrl+Alt+R 全局停止保存",
+        ),
     ];
     let row_h = (42.0 * s).round() as i32;
     let key_w = (146.0 * s).round() as i32;
@@ -1540,7 +1558,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
     for (title, start, end) in [
         ("选区与精准对齐", 0usize, 5usize),
         ("标注与取色", 5, 9),
-        ("快捷动作与历史", 9, 14),
+        ("快捷动作与历史", 9, 15),
     ] {
         ctx.draw_section_title(cy, title);
         cy += (32.0 * s).round() as i32;

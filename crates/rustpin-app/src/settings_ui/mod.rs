@@ -296,6 +296,7 @@ pub(super) enum HotkeyTarget {
     DelayedCapture,
     Pin,
     TogglePins,
+    RecordStop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3073,6 +3074,13 @@ unsafe extern "system" fn settings_wnd_proc(
                                         persist_config(st, "已清除全局快捷键", false);
                                     }
                                 }
+                                HotkeyTarget::RecordStop => {
+                                    let def = crate::config::DEFAULT_RECORD_STOP_HOTKEY;
+                                    if st.config.hotkey_record_stop != def {
+                                        st.config.hotkey_record_stop = def.to_string();
+                                        persist_config(st, "已恢复默认停止录屏快捷键", false);
+                                    }
+                                }
                                 HotkeyTarget::CaptureExtra(idx) => {
                                     if idx < st.config.hotkey_capture_extra.len() {
                                         st.config.hotkey_capture_extra.remove(idx);
@@ -3440,6 +3448,7 @@ fn handle_settings_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool) 
                             HotkeyTarget::DelayedCapture => st.config.hotkey_delayed_capture = formatted,
                             HotkeyTarget::Pin => st.config.hotkey_pin = formatted,
                             HotkeyTarget::TogglePins => st.config.hotkey_toggle_pins = formatted,
+                            HotkeyTarget::RecordStop => st.config.hotkey_record_stop = formatted,
                         }
                         st.recording_hotkey = None;
                         persist_config(st, "全局快捷键已生效", false);
@@ -3917,6 +3926,11 @@ fn is_hotkey_taken(cfg: &AppConfig, candidate: &str, exclude: HotkeyTarget) -> b
     {
         return true;
     }
+    if exclude != HotkeyTarget::RecordStop
+        && canonical_hotkey_label(&cfg.hotkey_record_stop).eq_ignore_ascii_case(candidate)
+    {
+        return true;
+    }
     false
 }
 
@@ -4338,5 +4352,31 @@ mod hotkey_tests {
         cfg.hotkey_pin = "F3".into();
         assert!(is_hotkey_taken(&cfg, "F3", HotkeyTarget::NewCaptureExtra));
         assert!(!is_hotkey_taken(&cfg, "F3", HotkeyTarget::Pin));
+    }
+}
+
+#[cfg(test)]
+mod record_stop_settings_tests {
+    use super::{is_hotkey_taken, AppConfig, HotkeyTarget};
+    use crate::config::DEFAULT_RECORD_STOP_HOTKEY;
+
+    #[test]
+    fn record_stop_default_participates_in_conflict_check() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.hotkey_record_stop, DEFAULT_RECORD_STOP_HOTKEY);
+        assert!(!is_hotkey_taken(
+            &cfg,
+            "Ctrl+Alt+R",
+            HotkeyTarget::RecordStop
+        ));
+        assert!(is_hotkey_taken(&cfg, "Ctrl+Alt+R", HotkeyTarget::Pin));
+
+        let mut custom = cfg;
+        custom.hotkey_pin = "Ctrl+Alt+P".into();
+        assert!(is_hotkey_taken(
+            &custom,
+            "Ctrl+Alt+P",
+            HotkeyTarget::RecordStop
+        ));
     }
 }
