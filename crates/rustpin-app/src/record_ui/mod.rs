@@ -63,6 +63,7 @@ const HOTKEY_ESC_RECORD: i32 = 0x5102;
 const HUD_REFRESH_MS: u32 = 16;
 
 static CONTROLLER_HWND: AtomicIsize = AtomicIsize::new(0);
+pub const WM_RECORD_PREFS_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 216;
 
 /// 绑定主控制器窗口句柄，供后台录屏保存完成后通过 `WM_RECORD_FINISHED` 推送非阻塞通知。
 pub fn set_controller_hwnd(hwnd: HWND) {
@@ -321,11 +322,22 @@ fn save_record_prefs(state: &RecordSessionState) {
         "mp4"
     };
     let fps = FPS_PRESETS[state.fps_idx];
-    let mut cfg = crate::config::AppConfig::load();
-    if cfg.record_format != format || cfg.record_fps != fps {
-        cfg.record_format = format.to_string();
-        cfg.record_fps = fps;
-        let _ = cfg.save();
+    let raw = CONTROLLER_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let payload = Box::into_raw(Box::new((format.to_string(), fps)));
+    unsafe {
+        if windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            HWND(raw as *mut _),
+            WM_RECORD_PREFS_CHANGED,
+            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(payload as isize),
+        )
+        .is_err()
+        {
+            drop(Box::from_raw(payload));
+        }
     }
 }
 
@@ -426,6 +438,11 @@ pub fn finish_active_record_for_exit(max_wait: std::time::Duration) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     true
+}
+
+/// GIF 达到帧数上限自动保存后，关闭残留的工具栏窗口（编码线程已自行结束）。
+pub fn close_for_auto_stop() {
+    close_active_record();
 }
 
 fn close_active_record() {

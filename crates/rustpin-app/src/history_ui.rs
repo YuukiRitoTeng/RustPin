@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect, Rgba};
 use rustpin_platform::{save_png_with_dialog, write_image_to_clipboard, PlatformError};
@@ -8,11 +9,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetSystemMetrics, RegisterClassW,
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetSystemMetrics, PostMessageW, RegisterClassW,
     SetForegroundWindow, SetWindowPos, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, MINMAXINFO,
     SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::floating_ui::{
@@ -79,6 +80,38 @@ thread_local! {
 /// 当前历史记录窗口是否处于打开状态。
 pub fn is_open() -> bool {
     HISTORY_WIN.with(|slot| slot.borrow().is_some())
+}
+
+pub const WM_HISTORY_MUTATE: u32 = WM_USER + 215;
+static HISTORY_CONTROLLER_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn set_controller_hwnd(hwnd: HWND) {
+    HISTORY_CONTROLLER_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+}
+
+pub enum HistoryMutate {
+    Clear,
+    Delete(u64),
+}
+
+fn post_history_mutate(op: HistoryMutate) {
+    let raw = HISTORY_CONTROLLER_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let payload = Box::into_raw(Box::new(op));
+    unsafe {
+        if PostMessageW(
+            HWND(raw as *mut _),
+            WM_HISTORY_MUTATE,
+            WPARAM(0),
+            LPARAM(payload as isize),
+        )
+        .is_err()
+        {
+            drop(Box::from_raw(payload));
+        }
+    }
 }
 
 /// 数据目录迁移或切换后，若历史窗口当前已打开则重新绑定至新目录并刷新视图。
@@ -841,27 +874,15 @@ unsafe extern "system" fn history_wnd_proc(
                         None
                     }
                     HistoryControl::ClearAll => {
-                        st.store.clear();
-                        st.thumbs.clear();
-                        st.selected = None;
+                        post_history_mutate(HistoryMutate::Clear);
                         st.toast = Some("已清空历史记录");
-                        let _ = InvalidateRect(hwnd, None, false);
                         None
                     }
                     HistoryControl::Delete => {
                         if let Some(idx) = st.selected {
                             if let Some(id) = st.store.entries().get(idx).map(|e| e.id) {
-                                st.store.delete(id);
-                                if idx < st.thumbs.len() {
-                                    st.thumbs.remove(idx);
-                                }
-                                if st.store.entries().is_empty() {
-                                    st.selected = None;
-                                } else {
-                                    st.selected = Some(idx.min(st.store.entries().len() - 1));
-                                }
+                                post_history_mutate(HistoryMutate::Delete(id));
                                 st.toast = Some("已删除选中记录");
-                                let _ = InvalidateRect(hwnd, None, false);
                             }
                         }
                         None

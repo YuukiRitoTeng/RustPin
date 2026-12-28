@@ -82,6 +82,8 @@ struct OutputSession {
     white_nits_text: String,
     warned_non_fp16: bool,
     cursor: CursorCache,
+    /// 该输出与选区交集的最近一帧纯净像素（不含光标叠加）。
+    region_bgra: Vec<u8>,
 }
 
 impl OutputSession {
@@ -180,6 +182,7 @@ impl OutputSession {
                 white_nits_text,
                 warned_non_fp16: false,
                 cursor: CursorCache::default(),
+                region_bgra: vec![0u8; (region.width as usize) * (region.height as usize) * 4],
             });
         }
 
@@ -195,12 +198,13 @@ impl OutputSession {
         )
     }
 
-    fn refresh_pixels(
-        &mut self,
-        dst: &mut CapturedFrame,
-        bounds: PhysicalRect,
-        wait_ms: u32,
-    ) -> Result<bool, CaptureError> {
+    /// 返回 `(是否有新像素帧, 指针状态是否变化)`。
+    fn refresh_pixels(&mut self, wait_ms: u32) -> Result<(bool, bool), CaptureError> {
+        let prev_ptr = (
+            self.cursor.visible,
+            self.cursor.position,
+            self.cursor.shape.len(),
+        );
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
 
@@ -211,17 +215,23 @@ impl OutputSession {
             Ok(()) => {
                 let _release = FrameRelease(self.duplication.clone());
                 self.update_pointer(&info);
+                let now_ptr = (
+                    self.cursor.visible,
+                    self.cursor.position,
+                    self.cursor.shape.len(),
+                );
+                let ptr_changed = prev_ptr != now_ptr || info.PointerShapeBufferSize > 0;
                 let initialized = info.AccumulatedFrames > 0 || info.LastPresentTime != 0;
                 if initialized {
                     if let Some(res) = resource {
                         let texture: ID3D11Texture2D = res.cast()?;
-                        self.blit_to(texture, dst, bounds)?;
-                        return Ok(true);
+                        self.blit_to(texture)?;
+                        return Ok((true, ptr_changed));
                     }
                 }
-                Ok(false)
+                Ok((false, ptr_changed))
             }
-            Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(false),
+            Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok((false, false)),
             Err(err) => Err(err.into()),
         }
     }
@@ -262,12 +272,7 @@ impl OutputSession {
         self.cursor.shape = shape;
     }
 
-    fn blit_to(
-        &mut self,
-        texture: ID3D11Texture2D,
-        dst: &mut CapturedFrame,
-        bounds: PhysicalRect,
-    ) -> Result<(), CaptureError> {
+    fn blit_to(&mut self, texture: ID3D11Texture2D) -> Result<(), CaptureError> {
         let left = (self.region.x - self.output_rect.x).max(0) as u32;
         let top = (self.region.y - self.output_rect.y).max(0) as u32;
         let right = (left + self.region.width).min(self.tex_w);
@@ -320,8 +325,9 @@ impl OutputSession {
             self.context
                 .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
         }
-
-        let result = self.blit_mapped(&mapped, dst, bounds, copy_w, copy_h);
+        let mut buf = std::mem::take(&mut self.region_bgra);
+        let result = self.blit_mapped(&mapped, &mut buf, copy_w, copy_h);
+        self.region_bgra = buf;
         unsafe {
             self.context.Unmap(&self.staging, 0);
         }
@@ -331,62 +337,43 @@ impl OutputSession {
     fn blit_mapped(
         &self,
         mapped: &D3D11_MAPPED_SUBRESOURCE,
-        dst: &mut CapturedFrame,
-        bounds: PhysicalRect,
+        dst_bgra: &mut [u8],
         copy_w: usize,
         copy_h: usize,
     ) -> Result<(), CaptureError> {
         if copy_w == 0 || copy_h == 0 || mapped.pData.is_null() {
             return Ok(());
         }
-        let dst_x = (self.region.x - bounds.x).max(0) as usize;
-        let dst_y = (self.region.y - bounds.y).max(0) as usize;
-        let dst_stride = bounds.width as usize * 4;
-        let src_pitch = mapped.RowPitch as usize;
-        let last_dst_end = (dst_y + copy_h - 1)
+        let dst_stride = self.region.width as usize * 4;
+        let row_bytes = copy_w * 4;
+        let last_end = (copy_h - 1)
             .checked_mul(dst_stride)
-            .and_then(|v| v.checked_add(dst_x * 4 + copy_w * 4))
-            .ok_or_else(|| CaptureError::DxgiUnavailable("dst offset overflow".into()))?;
-        if last_dst_end > dst.bgra.len() {
+            .and_then(|v| v.checked_add(row_bytes))
+            .ok_or_else(|| CaptureError::DxgiUnavailable("region buffer offset overflow".into()))?;
+        if last_end > dst_bgra.len() {
             return Err(CaptureError::DxgiUnavailable(
-                "destination buffer too small for output region".into(),
+                "region buffer too small for output intersection".into(),
             ));
         }
-        let dst_start = dst_y * dst_stride + dst_x * 4;
+        let src_pitch = mapped.RowPitch as usize;
 
         if self.format == DXGI_FORMAT_R16G16B16A16_FLOAT {
             let src_len = (copy_h - 1) * src_pitch + copy_w * 8;
             let src_slice =
                 unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, src_len) };
             if let Some(mapper) = &self.mapper {
-                mapper.map_fp16_region(
-                    src_slice,
-                    &mut dst.bgra[dst_start..],
-                    src_pitch,
-                    dst_stride,
-                    copy_w,
-                    copy_h,
-                );
-            } else {
-                let fallback = SdrWhiteMapper::new(crate::hdr::DEFAULT_SDR_WHITE_SCALE);
-                if let Some(mapper) = &fallback {
-                    mapper.map_fp16_region(
-                        src_slice,
-                        &mut dst.bgra[dst_start..],
-                        src_pitch,
-                        dst_stride,
-                        copy_w,
-                        copy_h,
-                    );
-                }
+                mapper.map_fp16_region(src_slice, dst_bgra, src_pitch, dst_stride, copy_w, copy_h);
+            } else if let Some(fallback) = SdrWhiteMapper::new(crate::hdr::DEFAULT_SDR_WHITE_SCALE)
+            {
+                fallback
+                    .map_fp16_region(src_slice, dst_bgra, src_pitch, dst_stride, copy_w, copy_h);
             }
         } else {
-            let row_bytes = copy_w * 4;
             for row in 0..copy_h {
                 let src = unsafe { (mapped.pData as *const u8).add(row * src_pitch) };
-                let dst_off = dst_start + row * dst_stride;
+                let dst_off = row * dst_stride;
                 unsafe {
-                    std::ptr::copy_nonoverlapping(src, dst.bgra[dst_off..].as_mut_ptr(), row_bytes);
+                    std::ptr::copy_nonoverlapping(src, dst_bgra[dst_off..].as_mut_ptr(), row_bytes);
                 }
             }
         }
@@ -445,8 +432,6 @@ impl OutputSession {
 pub struct DxgiRegionCapturer {
     bounds: PhysicalRect,
     outputs: Vec<OutputSession>,
-    has_frame: bool,
-    backlog: Option<CapturedFrame>,
 }
 
 impl DxgiRegionCapturer {
@@ -512,29 +497,19 @@ impl DxgiRegionCapturer {
             ));
         }
 
-        let mut capturer = Self {
-            bounds,
-            outputs,
-            has_frame: false,
-            backlog: None,
-        };
+        let mut capturer = Self { bounds, outputs };
         capturer.warm_up();
         Ok(capturer)
     }
 
-    /// 等待首个真实帧并把它保存为后备帧，避免桌面静止时后续 0 超时采集拿到全黑缓冲。
+    /// 等待各输出首个真实像素帧写入各自的 region_bgra 缓存（桌面静止时允许超时继续）。
     fn warm_up(&mut self) {
-        let mut canvas = CapturedFrame {
-            bounds: self.bounds,
-            bgra: vec![0u8; self.bounds.width as usize * self.bounds.height as usize * 4],
-        };
         let deadline = Instant::now() + FIRST_FRAME_BUDGET;
         while Instant::now() < deadline {
             let mut got = false;
             for session in &mut self.outputs {
-                match session.refresh_pixels(&mut canvas, self.bounds, 30) {
-                    Ok(true) => got = true,
-                    Ok(false) => {}
+                match session.refresh_pixels(30) {
+                    Ok((pixels, _)) => got |= pixels,
                     Err(err) => {
                         debug!("dxgi warm-up acquire failed: {err}");
                         return;
@@ -542,7 +517,6 @@ impl DxgiRegionCapturer {
                 }
             }
             if got {
-                self.backlog = Some(canvas);
                 return;
             }
         }
@@ -565,6 +539,8 @@ impl DxgiRegionCapturer {
             .join("; ")
     }
 
+    /// 每次合成：先用各输出自己的最近一帧缓存铺底，再把光标画到输出帧上（光标绝不写回缓存）。
+    /// 返回 `true` 表示任一输出有新像素帧，或在 `draw_cursor` 下指针状态发生变化。
     pub fn capture_into(
         &mut self,
         dst: &mut CapturedFrame,
@@ -576,21 +552,17 @@ impl DxgiRegionCapturer {
         }
         dst.bounds = self.bounds;
 
-        if !self.has_frame {
-            if let Some(backlog) = &self.backlog {
-                if backlog.bgra.len() == dst.bgra.len() {
-                    dst.bgra.copy_from_slice(&backlog.bgra);
-                }
-            }
-        }
-
-        let mut fresh = false;
+        let mut fresh_pixels = false;
+        let mut ptr_changed = false;
         for idx in 0..self.outputs.len() {
-            match self.outputs[idx].refresh_pixels(dst, self.bounds, 0) {
-                Ok(f) => fresh |= f,
+            match self.outputs[idx].refresh_pixels(0) {
+                Ok((pix, ptr)) => {
+                    fresh_pixels |= pix;
+                    ptr_changed |= ptr;
+                }
                 Err(err) if is_access_lost(&err) => {
                     warn!("DXGI recording session ACCESS_LOST; rebuilding duplication and SDR white point");
-                    let rebuilt = {
+                    let mut new_session = {
                         let s = &self.outputs[idx];
                         OutputSession::build(
                             &s.output,
@@ -598,16 +570,34 @@ impl DxgiRegionCapturer {
                             &s.context,
                             s.output_rect,
                             self.bounds,
-                        )
+                        )?
                     };
-                    let new_session = rebuilt?;
+                    new_session.region_bgra = std::mem::take(&mut self.outputs[idx].region_bgra);
                     self.outputs[idx] = new_session;
-                    fresh |= self.outputs[idx].refresh_pixels(dst, self.bounds, 30)?;
+                    let (pix, ptr) = self.outputs[idx].refresh_pixels(30)?;
+                    fresh_pixels |= pix;
+                    ptr_changed |= ptr;
                 }
                 Err(err) => return Err(err),
             }
         }
-        self.has_frame = true;
+
+        let dst_stride = self.bounds.width as usize * 4;
+        for session in &self.outputs {
+            let dst_x = (session.region.x - self.bounds.x).max(0) as usize;
+            let dst_y = (session.region.y - self.bounds.y).max(0) as usize;
+            let row_bytes = session.region.width as usize * 4;
+            for row in 0..session.region.height as usize {
+                let dst_off = (dst_y + row) * dst_stride + dst_x * 4;
+                if dst_off + row_bytes > dst.bgra.len() {
+                    break;
+                }
+                let src_off = row * row_bytes;
+                dst.bgra[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&session.region_bgra[src_off..src_off + row_bytes]);
+            }
+        }
+
         if draw_cursor {
             for session in &self.outputs {
                 if session.cursor.visible {
@@ -615,7 +605,7 @@ impl DxgiRegionCapturer {
                 }
             }
         }
-        Ok(fresh)
+        Ok(fresh_pixels || (draw_cursor && ptr_changed))
     }
 }
 

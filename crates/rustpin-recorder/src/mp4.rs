@@ -376,17 +376,20 @@ impl Mp4Recorder {
             &mut self.nv12_buf,
         );
 
-        let dur_hns = (duration_ms.clamp(10, 1000) as i64) * HNS_PER_MS;
-        unsafe {
-            write_mf_buffer(
-                writer,
-                self.video_stream,
-                &self.nv12_buf,
-                self.video_pts_hns,
-                dur_hns,
-            )?;
+        // 支持任意 sample duration：超过 1000ms 拆成多段，每段不超过 1000ms，总和严格等于真实时长。
+        for chunk_ms in split_duration_ms(duration_ms) {
+            let dur_hns = (chunk_ms as i64) * HNS_PER_MS;
+            unsafe {
+                write_mf_buffer(
+                    writer,
+                    self.video_stream,
+                    &self.nv12_buf,
+                    self.video_pts_hns,
+                    dur_hns,
+                )?;
+            }
+            self.video_pts_hns += dur_hns;
         }
-        self.video_pts_hns += dur_hns;
         self.frame_count += 1;
 
         self.flush_audio_samples()?;
@@ -627,5 +630,32 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert!(bytes.len() > 64);
         assert_eq!(&bytes[4..8], b"ftyp");
+    }
+}
+
+pub(crate) fn split_duration_ms(duration_ms: u32) -> Vec<u32> {
+    let total = duration_ms.max(10);
+    let full = (total / 1000) as usize;
+    let rem = total % 1000;
+    let mut out = vec![1000u32; full];
+    if rem > 0 {
+        out.push(rem);
+    }
+    out
+}
+
+#[cfg(test)]
+mod mp4_duration_tests {
+    use super::split_duration_ms;
+
+    #[test]
+    fn long_static_durations_sum_exactly_and_respect_cap() {
+        for d in [10u32, 250, 1000, 1050, 10_000, 65_432] {
+            let parts = split_duration_ms(d);
+            assert!(parts.iter().all(|&p| (10..=1000).contains(&p)));
+            let sum: u32 = parts.iter().sum();
+            assert_eq!(sum, d.max(10));
+        }
+        assert_eq!(split_duration_ms(10_000), vec![1000; 10]);
     }
 }

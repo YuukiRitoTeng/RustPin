@@ -212,13 +212,13 @@ fn run_wasapi_loop(
         };
 
         let _ = ready_tx.send(true);
-        // 10ms 对应的 48kHz 双声道采样数（用于系统回环完全静音时补齐连续时间线）
-        let silence_chunk =
-            vec![0i16; (AUDIO_SAMPLE_RATE / 100) as usize * AUDIO_CHANNELS as usize];
-
+        let mut last_iter_at = std::time::Instant::now();
         while !stop.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(10));
             let is_paused = paused.load(Ordering::Relaxed);
+            let now = std::time::Instant::now();
+            let elapsed_us = now.duration_since(last_iter_at).as_micros();
+            last_iter_at = now;
             let mut got_any = false;
 
             loop {
@@ -256,7 +256,11 @@ fn run_wasapi_loop(
             }
 
             if loopback && !got_any && !is_paused {
-                push_samples(&out_buf, &silence_chunk);
+                // 按实际经过的微秒数补静音（上限 250ms 防异常挂起后一次性补入过量），不再固定写 10ms。
+                let capped_us = elapsed_us.min(250_000);
+                let frames = (AUDIO_SAMPLE_RATE as u128 * capped_us / 1_000_000) as usize;
+                let silence = vec![0i16; frames * AUDIO_CHANNELS as usize];
+                push_samples(&out_buf, &silence);
             }
         }
 

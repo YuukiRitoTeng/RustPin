@@ -312,26 +312,35 @@ impl AppController {
     }
 
     fn apply_config(&mut self, next: AppConfig) -> (ActiveHotkeys, Option<String>) {
-        let hotkeys_changed = self.config.hotkey_capture != next.hotkey_capture
-            || self.config.hotkey_capture_extra != next.hotkey_capture_extra
-            || self.config.hotkey_quick_copy != next.hotkey_quick_copy
-            || self.config.hotkey_delayed_capture != next.hotkey_delayed_capture
-            || self.config.hotkey_pin != next.hotkey_pin
-            || self.config.hotkey_toggle_pins != next.hotkey_toggle_pins;
         let auto_check_changed = self.config.update_check_interval != next.update_check_interval;
         let update_source_changed = self.config.update_source != next.update_source;
+        let old_hotkeys = (
+            self.config.hotkey_capture.clone(),
+            self.config.hotkey_capture_extra.clone(),
+            self.config.hotkey_quick_copy.clone(),
+            self.config.hotkey_delayed_capture.clone(),
+            self.config.hotkey_pin.clone(),
+            self.config.hotkey_toggle_pins.clone(),
+        );
+        self.config.merge_settings_edits(&next);
+        let hotkeys_changed = old_hotkeys.0 != self.config.hotkey_capture
+            || old_hotkeys.1 != self.config.hotkey_capture_extra
+            || old_hotkeys.2 != self.config.hotkey_quick_copy
+            || old_hotkeys.3 != self.config.hotkey_delayed_capture
+            || old_hotkeys.4 != self.config.hotkey_pin
+            || old_hotkeys.5 != self.config.hotkey_toggle_pins;
+
         let expected_history_dir = AppConfig::app_data_dir().join("history");
         if self.history.root() != expected_history_dir {
             self.history = HistoryStore::open(expected_history_dir);
             history_ui::refresh_if_open();
         }
         pin::apply_pin_preferences(
-            &next.pin_card_style,
-            &next.pin_double_click,
-            next.pin_default_topmost,
+            &self.config.pin_card_style,
+            &self.config.pin_double_click,
+            self.config.pin_default_topmost,
         );
-        motion::set_ui_animation_enabled(next.ui_animation);
-        self.config = next;
+        motion::set_ui_animation_enabled(self.config.ui_animation);
         if update_source_changed {
             self.config.update_etag.clear();
             updater::set_cached_available_update(None);
@@ -347,7 +356,7 @@ impl AppController {
                 let _ = SetTimer(self.hwnd, TIMER_BG_UPDATE_CHECK, delay, None);
             }
         }
-        let warning = if hotkeys_changed {
+        let mut warning = if hotkeys_changed {
             self.rebind_hotkeys()
         } else {
             if auto_check_changed {
@@ -355,6 +364,11 @@ impl AppController {
             }
             None
         };
+        // 主线程统一把合并后的最新配置写盘（用户在设置页主动修改，merge_settings_edits 已解除保护标志）。
+        if let Err(err) = self.config.save() {
+            warn!("failed to save merged settings config: {err}");
+            warning = Some(format!("保存配置失败：{err}"));
+        }
         (self.active_hotkeys(), warning)
     }
 
@@ -377,12 +391,14 @@ impl AppController {
         if auto_save && self.config.auto_save {
             let dir = PathBuf::from(&self.config.save_dir);
             if std::fs::create_dir_all(&dir).is_ok() {
-                let path = dir.join(self.config.format_auto_save_filename());
                 if let Ok(bytes) = frame.encode_png() {
-                    if let Err(err) = std::fs::write(&path, bytes) {
-                        error!("auto-save PNG failed: {err}");
-                    } else {
-                        info!(path = %path.display(), "auto-saved screenshot");
+                    match crate::config::write_unique_png(
+                        &dir,
+                        &self.config.format_auto_save_filename(),
+                        &bytes,
+                    ) {
+                        Ok(path) => info!(path = %path.display(), "auto-saved screenshot"),
+                        Err(err) => error!("auto-save PNG failed: {err}"),
                     }
                 }
             }
@@ -1028,6 +1044,7 @@ fn run_app() -> Result<(), PlatformError> {
     };
 
     let config = AppConfig::load();
+    updater::restore_cached_from_config(&config);
     pin::apply_pin_preferences(
         &config.pin_card_style,
         &config.pin_double_click,
@@ -1094,6 +1111,8 @@ fn run_app() -> Result<(), PlatformError> {
     pin::set_controller_hwnd(hwnd);
     record_ui::set_controller_hwnd(hwnd);
     settings_ui::set_controller_hwnd(hwnd);
+    history_ui::set_controller_hwnd(hwnd);
+    rustpin_platform::clipboard::set_clipboard_notify_hwnd(hwnd);
     let controller_ptr = Box::into_raw(controller);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, controller_ptr as isize);
@@ -1296,6 +1315,10 @@ unsafe extern "system" fn controller_wnd_proc(
             if lparam.0 != 0 {
                 toast::hide_pill();
                 let mut notice = Box::from_raw(lparam.0 as *mut record_ui::RecordFinishNotice);
+                if notice.gif_limit_reached {
+                    record_ui::close_for_auto_stop();
+                    toast::show_pill_toast(notice.title.clone());
+                }
                 match notice.saved_path.clone() {
                     Some(path) => record_result::show(record_result::RecordResult {
                         path,
@@ -1445,6 +1468,9 @@ unsafe extern "system" fn controller_wnd_proc(
                         return LRESULT(0);
                     }
                     updater::sync_cached_from_check_result(&res);
+                    if matches!(res, updater::UpdateCheckResult::NotModified) {
+                        updater::restore_cached_from_config(&config);
+                    }
                     if let Ok(c) = controller.try_borrow() {
                         c.refresh_tray_tooltip();
                     }
@@ -1453,6 +1479,9 @@ unsafe extern "system" fn controller_wnd_proc(
                     maybe_notify_cached_update(hwnd, controller);
                 } else {
                     updater::sync_cached_from_check_result(&res);
+                    if matches!(res, updater::UpdateCheckResult::NotModified) {
+                        updater::restore_cached_from_config(&config);
+                    }
                     if let Ok(c) = controller.try_borrow() {
                         c.refresh_tray_tooltip();
                     }
@@ -1651,6 +1680,71 @@ unsafe extern "system" fn controller_wnd_proc(
                 }
                 _ => {}
             }
+            LRESULT(0)
+        }
+        record_ui::WM_RECORD_PREFS_CHANGED => {
+            let mut c = match controller.try_borrow_mut() {
+                Ok(c) => c,
+                Err(_) => {
+                    let _ = PostMessageW(hwnd, msg, wparam, lparam);
+                    return LRESULT(0);
+                }
+            };
+            if lparam.0 != 0 {
+                let payload = Box::from_raw(lparam.0 as *mut (String, u32));
+                c.config.record_format = payload.0.clone();
+                c.config.record_fps = payload.1;
+                c.config.suppress_auto_save = false;
+                if let Err(err) = c.config.save() {
+                    warn!("failed to persist record prefs: {err}");
+                }
+            }
+            LRESULT(0)
+        }
+        history_ui::WM_HISTORY_MUTATE => {
+            let mut c = match controller.try_borrow_mut() {
+                Ok(c) => c,
+                Err(_) => {
+                    let _ = PostMessageW(hwnd, msg, wparam, lparam);
+                    return LRESULT(0);
+                }
+            };
+            if lparam.0 != 0 {
+                let op = Box::from_raw(lparam.0 as *mut history_ui::HistoryMutate);
+                match *op {
+                    history_ui::HistoryMutate::Clear => c.history.clear(),
+                    history_ui::HistoryMutate::Delete(id) => c.history.delete(id),
+                }
+            }
+            drop(c);
+            history_ui::refresh_if_open();
+            LRESULT(0)
+        }
+        settings_ui::WM_SETTINGS_UPDATE_CHECKED => {
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
+            let updated_cfg = {
+                let mut c = match controller.try_borrow_mut() {
+                    Ok(c) => c,
+                    Err(_) => {
+                        let _ = PostMessageW(hwnd, msg, wparam, lparam);
+                        return LRESULT(0);
+                    }
+                };
+                let check = Box::from_raw(lparam.0 as *mut updater::ReleaseCheck);
+                c.config.record_update_check(&check, false);
+                updater::sync_cached_from_check_result(&check.result);
+                if let Err(err) = c.config.save() {
+                    warn!("failed to persist manual update metadata: {err}");
+                }
+                c.config.clone()
+            };
+            settings_ui::sync_update_metadata(&updated_cfg);
+            LRESULT(0)
+        }
+        rustpin_platform::clipboard::WM_CLIPBOARD_BUSY => {
+            toast::show_pill_toast("复制失败：剪贴板被占用".into());
             LRESULT(0)
         }
         WM_QUERYENDSESSION => {

@@ -90,6 +90,7 @@ const SETTINGS_CLASS: windows::core::PCWSTR = w!("RustPin.SettingsWindow");
 const WM_AI_TEST_DONE: u32 = WM_USER + 61;
 /// 设置页内检查更新导致新版本状态变化时，通知主控制器刷新托盘提示。
 pub const WM_UPDATE_STATE_CHANGED: u32 = WM_USER + 142;
+pub const WM_SETTINGS_UPDATE_CHECKED: u32 = WM_USER + 218;
 const TIMER_UPDATE: usize = 103;
 const EM_SETSEL: u32 = 0x00B1;
 const EM_SETCUEBANNER: u32 = WM_USER + 1;
@@ -927,9 +928,11 @@ pub fn sync_external_update_prefs(auto_check_update: bool, ignored_version: &str
 /// 由主线程同步后台检查元数据，避免设置页的旧副本覆盖新时间戳。
 pub fn sync_update_metadata(config: &AppConfig) {
     SETTINGS_WIN.with(|slot| {
-        if let Some(st) = slot.borrow_mut().as_mut() {
-            if st.config.update_source == config.update_source {
-                st.config.copy_update_metadata(config);
+        if let Ok(mut g) = slot.try_borrow_mut() {
+            if let Some(st) = g.as_mut() {
+                if st.config.update_source == config.update_source {
+                    st.config.copy_update_metadata(config);
+                }
             }
         }
     });
@@ -1321,16 +1324,7 @@ fn clear_reset_confirm(st: &mut SettingsState) {
 }
 
 fn persist_config(st: &mut SettingsState, notice: &str, sync_autostart: bool) {
-    if let Err(err) = st.config.save() {
-        error!("failed to save config: {err}");
-        set_notice(
-            st,
-            NoticeKind::Warning,
-            format!("保存配置失败：{err}"),
-            true,
-        );
-        return;
-    }
+    // 不在这里直接 config.save()：统一交给主线程把可编辑字段合并到最新配置后落盘。
     if sync_autostart {
         if let Err(err) = apply_auto_start(st.config.auto_start) {
             error!("failed to sync auto-start registry: {err}");
@@ -3486,8 +3480,23 @@ unsafe fn poll_update_events(hwnd: HWND) -> LRESULT {
                         UpdateEvent::Checked(check) => {
                             st.config.record_update_check(&check, false);
                             sync_cached_from_check_result(&check.result);
-                            if let Err(error) = st.config.save() {
-                                error!(%error, "failed to save manual update check");
+                            let target = CONTROLLER_HWND.with(|slot| *slot.borrow());
+                            if !target.0.is_null() {
+                                let payload =
+                                    Box::into_raw(Box::new(crate::updater::ReleaseCheck {
+                                        result: check.result.clone(),
+                                        etag: check.etag.clone(),
+                                    }));
+                                if PostMessageW(
+                                    target,
+                                    WM_SETTINGS_UPDATE_CHECKED,
+                                    WPARAM(0),
+                                    LPARAM(payload as isize),
+                                )
+                                .is_err()
+                                {
+                                    drop(Box::from_raw(payload));
+                                }
                             }
                             (st.active_hotkeys, _) = (st.on_saved)(st.config.clone());
                             let res = check.result;
@@ -3701,10 +3710,10 @@ fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
                 && (crate::record_ui::is_recording_or_paused() || crate::pin::has_open_pins())
             {
                 let msg: Vec<u16> =
-                    "当前正在录屏或存在未保存的贴图，继续更新重启可能导致丢失。确定继续更新吗？ "
+                    "当前正在录屏或存在未保存的贴图，继续更新重启可能导致丢失。确定继续更新吗？\0"
                         .encode_utf16()
                         .collect();
-                let title: Vec<u16> = "确认更新 ".encode_utf16().collect();
+                let title: Vec<u16> = "确认更新\0".encode_utf16().collect();
                 let r = unsafe {
                     MessageBoxW(
                         hwnd,
