@@ -221,17 +221,20 @@ struct SourceDib {
 }
 
 impl SourceDib {
-    unsafe fn from_frame(frame: &CapturedFrame) -> Self {
+    unsafe fn from_frame(frame: &CapturedFrame) -> Option<Self> {
         let bmi = pin_bitmap_info(frame.width() as i32, frame.height() as i32);
         let screen_dc = GetDC(HWND::default());
         let dc = CreateCompatibleDC(screen_dc);
         let mut bits = std::ptr::null_mut();
-        let bmp =
-            CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).expect("pin source DIB");
+        let Ok(bmp) = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            return None;
+        };
         let prev = SelectObject(dc, bmp);
         std::ptr::copy_nonoverlapping(frame.bgra.as_ptr(), bits as *mut u8, frame.bgra.len());
         let _ = ReleaseDC(HWND::default(), screen_dc);
-        Self { dc, bmp, prev }
+        Some(Self { dc, bmp, prev })
     }
 }
 
@@ -335,7 +338,25 @@ fn pin_bitmap_info(width: i32, height: i32) -> BITMAPINFO {
 }
 
 /// 创建独立悬浮贴图窗口（默认采用柔和阴影与浅珠光卡片底座，清晰区分原画面）。
+const PIN_MAX_SOURCE_W: u32 = 16384;
+const PIN_MAX_SOURCE_H: u32 = 65535;
+const PIN_MAX_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
+
+pub(crate) fn frame_too_large_for_pin(frame: &CapturedFrame) -> bool {
+    let w = frame.width();
+    let h = frame.height();
+    w == 0
+        || h == 0
+        || w > PIN_MAX_SOURCE_W
+        || h > PIN_MAX_SOURCE_H
+        || (w as u64) * (h as u64) * 4 > PIN_MAX_SOURCE_BYTES
+}
+
 pub fn spawn_pin_window(frame: CapturedFrame) -> Result<(), windows::core::Error> {
+    if frame_too_large_for_pin(&frame) {
+        crate::toast::show_pill_toast("图片过大，无法贴图".to_string());
+        return Err(windows::core::Error::from_win32());
+    }
     register_pin_class();
 
     let prefs = PIN_PREFS.with(|slot| *slot.borrow());
@@ -1283,12 +1304,11 @@ unsafe fn compose_pin_into_dib(
 
     let mut src_guard = state.src_cache.borrow_mut();
     if src_guard.as_ref().is_none_or(|c| c.gen != state.frame_gen) {
-        *src_guard = Some(SourceDibEntry {
+        *src_guard = SourceDib::from_frame(&state.frame).map(|dib| SourceDibEntry {
             gen: state.frame_gen,
-            dib: SourceDib::from_frame(&state.frame),
+            dib,
         });
     }
-    let src_dc = src_guard.as_ref().unwrap().dib.dc;
     let scale_ratio = img_w as f32 / state.frame.width().max(1) as f32;
     let mode = if scale_ratio >= 1.0 {
         COLORONCOLOR
@@ -1296,19 +1316,21 @@ unsafe fn compose_pin_into_dib(
         HALFTONE
     };
     SetStretchBltMode(mem_dc, mode);
-    let _ = StretchBlt(
-        mem_dc,
-        m.img_offset_x(),
-        m.img_offset_y(),
-        img_w,
-        img_h,
-        src_dc,
-        0,
-        0,
-        state.frame.width() as i32,
-        state.frame.height() as i32,
-        SRCCOPY,
-    );
+    if let Some(entry) = src_guard.as_ref() {
+        let _ = StretchBlt(
+            mem_dc,
+            m.img_offset_x(),
+            m.img_offset_y(),
+            img_w,
+            img_h,
+            entry.dib.dc,
+            0,
+            0,
+            state.frame.width() as i32,
+            state.frame.height() as i32,
+            SRCCOPY,
+        );
+    }
 
     // COLORONCOLOR 直拷 32bpp 源图 alpha=255；HALFTONE 缩小按行补齐 alpha=255 防驱动丢 alpha。
     if scale_ratio < 1.0 {
@@ -1437,21 +1459,11 @@ fn compose_pin_card_premul(
 
 fn parse_hex_color(s: &str) -> Option<Rgba> {
     let hex = s.strip_prefix('#')?;
-    match hex.len() {
-        6 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            Some(Rgba::new(r, g, b, 255))
-        }
-        3 => {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-            Some(Rgba::new(r, g, b, 255))
-        }
-        _ => None,
+    let (r, g, b, a) = rustpin_core::color::parse_hex_digits(hex)?;
+    if a.is_some() {
+        return None;
     }
+    Some(Rgba::new(r, g, b, 255))
 }
 
 fn render_color_card(color: Rgba, scale: f32) -> CapturedFrame {
@@ -1841,5 +1853,42 @@ mod tests {
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(HWND::default(), screen_dc);
         }
+    }
+}
+
+#[cfg(test)]
+mod pin_hex_size_tests {
+    use super::*;
+
+    #[test]
+    fn pin_hex_color_rejects_non_ascii_and_alpha() {
+        assert_eq!(parse_hex_color("#中文"), None); // 6 字节中文
+        assert_eq!(parse_hex_color("#中"), None);
+        assert_eq!(parse_hex_color("#😀"), None);
+        assert_eq!(
+            parse_hex_color("#abc"),
+            Some(Rgba::new(0xAA, 0xBB, 0xCC, 255))
+        );
+        assert_eq!(parse_hex_color("#11223344"), None);
+        assert_eq!(parse_hex_color("abc"), None);
+    }
+
+    #[test]
+    fn oversized_pin_frame_is_rejected_without_panic() {
+        let huge = CapturedFrame {
+            bounds: PhysicalRect::new(0, 0, 20000, 100),
+            bgra: vec![],
+        };
+        assert!(frame_too_large_for_pin(&huge));
+        let huge_h = CapturedFrame {
+            bounds: PhysicalRect::new(0, 0, 100, 70000),
+            bgra: vec![],
+        };
+        assert!(frame_too_large_for_pin(&huge_h));
+        let ok = CapturedFrame {
+            bounds: PhysicalRect::new(0, 0, 800, 600),
+            bgra: vec![],
+        };
+        assert!(!frame_too_large_for_pin(&ok));
     }
 }

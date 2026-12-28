@@ -56,14 +56,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
     EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR,
-    WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WNDCLASSW, WNDPROC,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WM_USER, WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::canvas::COLOR_PALETTE;
@@ -2195,9 +2196,13 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_NCCALCSIZE if wparam.0 != 0 => LRESULT(0),
         WM_NCACTIVATE => LRESULT(1),
-        WM_NCLBUTTONDOWN if wparam.0 == HTMAXBUTTON as usize => {
+        WM_NCLBUTTONDOWN
+            if wparam.0 == HTMAXBUTTON as usize || wparam.0 == HTMINBUTTON as usize =>
+        {
             unsafe {
-                if IsZoomed(hwnd).as_bool() {
+                if wparam.0 == HTMINBUTTON as usize {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                } else if IsZoomed(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 } else {
                     let _ = ShowWindow(hwnd, SW_MAXIMIZE);
@@ -2283,6 +2288,9 @@ unsafe extern "system" fn settings_wnd_proc(
                     if left_ok && right_ok && in_y {
                         if id == ControlId::WinMax {
                             return LRESULT(HTMAXBUTTON as isize);
+                        }
+                        if id == ControlId::WinMin {
+                            return LRESULT(HTMINBUTTON as isize);
                         }
                         return LRESULT(HTCLIENT as isize);
                     }
@@ -2747,6 +2755,9 @@ unsafe extern "system" fn settings_wnd_proc(
             let mut hide_edit: Option<HWND> = None;
             let mut modal_action: Option<ModalDialogAction> = None;
             let mut start_sb_capture = false;
+            let mut win_minimize = false;
+            let mut win_maximize = false;
+            let mut refocus_search_edit = false;
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     let hit = st.hits.iter().rev().find(|h| h.rect.contains(pt)).copied();
@@ -2826,25 +2837,17 @@ unsafe extern "system" fn settings_wnd_proc(
                                 st.tab = tab;
                                 st.scroll_y = 0;
                                 st.search_query.clear();
-                                st.syncing_edit = true;
-                                let _ = SetWindowTextW(st.search_edit, &HSTRING::from(""));
-                                st.syncing_edit = false;
                                 st.highlight_row = Some((ctrl, Instant::now()));
                                 st.pending_scroll_to = Some(ctrl);
-                                let _ = SetTimer(hwnd, TIMER_SEARCH_HIGHLIGHT, 1000, None);
-                                let _ = SetFocus(hwnd);
+                                refocus_search_edit = true;
                             }
                         }
                         Some((ControlId::WinMin, _)) => {
-                            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+                            win_minimize = true;
                         }
-                        Some((ControlId::WinMax, _)) => unsafe {
-                            if IsZoomed(hwnd).as_bool() {
-                                let _ = ShowWindow(hwnd, SW_RESTORE);
-                            } else {
-                                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-                            }
-                        },
+                        Some((ControlId::WinMax, _)) => {
+                            win_maximize = true;
+                        }
                         Some((ControlId::WinClose, _)) => {
                             let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
                         }
@@ -3256,6 +3259,36 @@ unsafe extern "system" fn settings_wnd_proc(
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             });
+            if win_minimize {
+                let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+            }
+            if win_maximize {
+                unsafe {
+                    if IsZoomed(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    } else {
+                        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    }
+                }
+            }
+            if refocus_search_edit {
+                if let Some(sed) =
+                    SETTINGS_WIN.with(|slot| slot.borrow().as_ref().map(|st| st.search_edit))
+                {
+                    unsafe {
+                        let _ = SetWindowTextW(sed, &HSTRING::from(""));
+                        let _ = SetFocus(hwnd);
+                    }
+                    SETTINGS_WIN.with(|slot| {
+                        if let Some(st) = slot.borrow_mut().as_mut() {
+                            st.syncing_edit = false;
+                        }
+                    });
+                    unsafe {
+                        let _ = SetTimer(hwnd, TIMER_SEARCH_HIGHLIGHT, 1000, None);
+                    }
+                }
+            }
             if start_sb_capture {
                 SetCapture(hwnd);
             }
@@ -3933,7 +3966,8 @@ unsafe extern "system" fn inline_edit_proc(
 ) -> LRESULT {
     if msg == WM_PAINT {
         let empty_search = SETTINGS_WIN.with(|s| {
-            s.borrow().as_ref().and_then(|st| {
+            s.try_borrow().ok().and_then(|guard| {
+                let st = guard.as_ref()?;
                 if hwnd == st.search_edit && st.search_query.is_empty() {
                     Some((
                         st.inline_edit_font,
@@ -3981,7 +4015,11 @@ unsafe extern "system" fn inline_edit_proc(
     }
     match msg {
         WM_PAINT
-            if SETTINGS_WIN.with(|s| s.borrow().as_ref().is_some_and(|st| st.acrylic_active)) =>
+            if SETTINGS_WIN.with(|s| {
+                s.try_borrow()
+                    .map(|g| g.as_ref().is_some_and(|st| st.acrylic_active))
+                    .unwrap_or(false)
+            }) =>
         {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);

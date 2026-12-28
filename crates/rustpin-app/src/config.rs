@@ -1443,22 +1443,11 @@ fn format_hex_rgb(c: Rgba) -> String {
 
 pub fn parse_theme_color(s: &str) -> Option<Rgba> {
     let hex = s.trim().strip_prefix('#')?;
-    match hex.len() {
-        6 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            Some(Rgba::new(r, g, b, 255))
-        }
-        8 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-            Some(Rgba::new(r, g, b, a))
-        }
-        _ => None,
+    if hex.len() != 6 && hex.len() != 8 {
+        return None;
     }
+    let (r, g, b, a) = rustpin_core::color::parse_hex_digits(hex)?;
+    Some(Rgba::new(r, g, b, a.unwrap_or(255)))
 }
 
 const fn shape_kind_key(k: ShapeKind) -> &'static str {
@@ -1878,5 +1867,22 @@ hotkey_toggle_pins = ""
         assert!(!old_dir.exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod theme_hex_tests {
+    use super::parse_theme_color;
+
+    #[test]
+    fn theme_color_rejects_non_ascii_without_panic() {
+        assert_eq!(parse_theme_color("#中文ab"), None); // 8 字节非 ASCII
+        assert_eq!(parse_theme_color("#中ab"), None);
+        assert_eq!(parse_theme_color("#中文"), None); // 6 字节非 ASCII
+        assert_eq!(parse_theme_color("#🎨🎨"), None); // 8 字节 emoji
+        assert_eq!(parse_theme_color("#１２３４５６"), None);
+        assert!(parse_theme_color("#112233").is_some());
+        assert!(parse_theme_color("#11223344").is_some());
+        assert!(parse_theme_color("#abc").is_none());
     }
 }

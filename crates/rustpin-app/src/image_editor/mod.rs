@@ -597,11 +597,18 @@ fn update_drag(st: &mut EditorWinState, pt: PhysicalPoint, shift: bool) -> bool 
                 StripOrientation::Horizontal => cur.y - anchor_img.y,
             };
             let (next_a, next_b) = match handle {
-                CropHandle::StripStart => ((orig_a + delta).clamp(0, orig_b - 4), orig_b),
-                CropHandle::StripEnd => (orig_a, (orig_b + delta).clamp(orig_a + 4, limit)),
+                CropHandle::StripStart => (
+                    crate::floating_ui::safe_clamp(orig_a + delta, 0, orig_b - 4),
+                    orig_b,
+                ),
+                CropHandle::StripEnd => (
+                    orig_a,
+                    crate::floating_ui::safe_clamp(orig_b + delta, orig_a + 4, limit),
+                ),
                 CropHandle::StripMove => {
                     let span = orig_b - orig_a;
-                    let a = (orig_a + delta).clamp(0, (limit - span).max(0));
+                    let a =
+                        crate::floating_ui::safe_clamp(orig_a + delta, 0, (limit - span).max(0));
                     (a, a + span)
                 }
                 _ => (orig_a, orig_b),
@@ -646,48 +653,7 @@ fn update_drag(st: &mut EditorWinState, pt: PhysicalPoint, shift: bool) -> bool 
             );
             let dx = cur.x - anchor_img.x;
             let dy = cur.y - anchor_img.y;
-            let min_sz = 12;
-            let mut l = orig.x;
-            let mut t = orig.y;
-            let mut r = orig.right();
-            let mut b = orig.bottom();
-            match handle {
-                CropHandle::Move => {
-                    let w = orig.width as i32;
-                    let h = orig.height as i32;
-                    l = (orig.x + dx).clamp(0, (img_w - w).max(0));
-                    t = (orig.y + dy).clamp(0, (img_h - h).max(0));
-                    r = l + w;
-                    b = t + h;
-                }
-                CropHandle::Left => l = (orig.x + dx).clamp(0, r - min_sz),
-                CropHandle::Right => r = (orig.right() + dx).clamp(l + min_sz, img_w),
-                CropHandle::Top => t = (orig.y + dy).clamp(0, b - min_sz),
-                CropHandle::Bottom => b = (orig.bottom() + dy).clamp(t + min_sz, img_h),
-                CropHandle::TopLeft => {
-                    l = (orig.x + dx).clamp(0, r - min_sz);
-                    t = (orig.y + dy).clamp(0, b - min_sz);
-                }
-                CropHandle::TopRight => {
-                    r = (orig.right() + dx).clamp(l + min_sz, img_w);
-                    t = (orig.y + dy).clamp(0, b - min_sz);
-                }
-                CropHandle::BottomRight => {
-                    r = (orig.right() + dx).clamp(l + min_sz, img_w);
-                    b = (orig.bottom() + dy).clamp(t + min_sz, img_h);
-                }
-                CropHandle::BottomLeft => {
-                    l = (orig.x + dx).clamp(0, r - min_sz);
-                    b = (orig.bottom() + dy).clamp(t + min_sz, img_h);
-                }
-                _ => {}
-            }
-            let next = Some(PhysicalRect::new(
-                l,
-                t,
-                (r - l).max(min_sz) as u32,
-                (b - t).max(min_sz) as u32,
-            ));
+            let next = Some(adjust_crop_rect(orig, handle, dx, dy, img_w, img_h));
             if st.doc.crop_rect == next {
                 return false;
             }
@@ -709,6 +675,53 @@ fn update_drag(st: &mut EditorWinState, pt: PhysicalPoint, shift: bool) -> bool 
             true
         }
     }
+}
+
+const MIN_CROP_SIZE: i32 = 12;
+
+fn adjust_crop_rect(
+    orig: PhysicalRect,
+    handle: CropHandle,
+    dx: i32,
+    dy: i32,
+    img_w: i32,
+    img_h: i32,
+) -> PhysicalRect {
+    let sc = crate::floating_ui::safe_clamp;
+    let (mut l, mut t, mut r, mut b) = (orig.x, orig.y, orig.right(), orig.bottom());
+    let min_sz = MIN_CROP_SIZE;
+    match handle {
+        CropHandle::Move => {
+            let w = orig.width as i32;
+            let h = orig.height as i32;
+            l = sc(orig.x + dx, 0, (img_w - w).max(0));
+            t = sc(orig.y + dy, 0, (img_h - h).max(0));
+            r = l + w;
+            b = t + h;
+        }
+        CropHandle::Left => l = sc(orig.x + dx, 0, r - min_sz),
+        CropHandle::Right => r = sc(orig.right() + dx, l + min_sz, img_w),
+        CropHandle::Top => t = sc(orig.y + dy, 0, b - min_sz),
+        CropHandle::Bottom => b = sc(orig.bottom() + dy, t + min_sz, img_h),
+        CropHandle::TopLeft => {
+            l = sc(orig.x + dx, 0, r - min_sz);
+            t = sc(orig.y + dy, 0, b - min_sz);
+        }
+        CropHandle::TopRight => {
+            r = sc(orig.right() + dx, l + min_sz, img_w);
+            t = sc(orig.y + dy, 0, b - min_sz);
+        }
+        CropHandle::BottomRight => {
+            r = sc(orig.right() + dx, l + min_sz, img_w);
+            b = sc(orig.bottom() + dy, t + min_sz, img_h);
+        }
+        CropHandle::BottomLeft => {
+            l = sc(orig.x + dx, 0, r - min_sz);
+            b = sc(orig.bottom() + dy, t + min_sz, img_h);
+        }
+        _ => {}
+    }
+    PhysicalRect::new(l, t, (r - l).max(min_sz) as u32, (b - t).max(min_sz) as u32)
 }
 
 fn finish_drag(st: &mut EditorWinState) -> Option<RenderScope> {
@@ -740,11 +753,9 @@ fn finish_drag(st: &mut EditorWinState) -> Option<RenderScope> {
             Some(RenderScope::CanvasOnly)
         }
         DragAction::NewCrop { .. } => {
-            if !st
-                .doc
-                .crop_rect
-                .is_some_and(|r| r.width >= 8 && r.height >= 8)
-            {
+            if !st.doc.crop_rect.is_some_and(|r| {
+                r.width >= MIN_CROP_SIZE as u32 && r.height >= MIN_CROP_SIZE as u32
+            }) {
                 st.doc.crop_rect = None;
             }
             st.layout.sync_cut_confirm_button(&st.doc);
@@ -1467,5 +1478,35 @@ unsafe extern "system" fn editor_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod crop_clamp_tests {
+    use super::*;
+
+    #[test]
+    fn narrow_crop_drag_never_panics_or_inverts() {
+        let orig = PhysicalRect::new(5, 5, 6, 5); // 比 min_sz=12 还窄
+        for handle in [
+            CropHandle::Move,
+            CropHandle::Left,
+            CropHandle::Right,
+            CropHandle::Top,
+            CropHandle::Bottom,
+            CropHandle::TopLeft,
+            CropHandle::TopRight,
+            CropHandle::BottomLeft,
+            CropHandle::BottomRight,
+        ] {
+            for (dx, dy) in [(500, 500), (-500, -500), (0, 0), (10_000, -10_000)] {
+                let r = adjust_crop_rect(orig, handle, dx, dy, 1920, 1080);
+                assert!(r.width as i32 >= MIN_CROP_SIZE, "{r:?}");
+                assert!(r.height as i32 >= MIN_CROP_SIZE, "{r:?}");
+            }
+        }
+        // 即使 img_w 小于 min_sz，safe_clamp 也不 panic
+        let tiny = adjust_crop_rect(orig, CropHandle::Right, 100, 0, 3, 3);
+        assert!(tiny.width >= MIN_CROP_SIZE as u32);
     }
 }

@@ -2263,8 +2263,10 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
 
 fn nudge_cursor(shared: &mut SharedState, dx: i32, dy: i32) {
     let bounds = shared.session.desktop_bounds();
-    let nx = (shared.session.cursor.x + dx).clamp(bounds.x, bounds.right() - 1);
-    let ny = (shared.session.cursor.y + dy).clamp(bounds.y, bounds.bottom() - 1);
+    let nx =
+        crate::floating_ui::safe_clamp(shared.session.cursor.x + dx, bounds.x, bounds.right() - 1);
+    let ny =
+        crate::floating_ui::safe_clamp(shared.session.cursor.y + dy, bounds.y, bounds.bottom() - 1);
     let offset = shared.pin_view_offset();
     unsafe {
         let _ = SetCursorPos(nx - offset.x, ny - offset.y);

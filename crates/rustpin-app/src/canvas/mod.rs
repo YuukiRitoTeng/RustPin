@@ -691,8 +691,10 @@ impl AnnotationCanvas {
             let max_x = origin_pts.iter().map(|p| p.x).max().unwrap_or(0);
             let min_y = origin_pts.iter().map(|p| p.y).min().unwrap_or(0);
             let max_y = origin_pts.iter().map(|p| p.y).max().unwrap_or(0);
-            let clamped_dx = dx.clamp(bounds.x - min_x, (bounds.right() - 1) - max_x);
-            let clamped_dy = dy.clamp(bounds.y - min_y, (bounds.bottom() - 1) - max_y);
+            let clamped_dx =
+                crate::floating_ui::safe_clamp(dx, bounds.x - min_x, (bounds.right() - 1) - max_x);
+            let clamped_dy =
+                crate::floating_ui::safe_clamp(dy, bounds.y - min_y, (bounds.bottom() - 1) - max_y);
             for (dst, &orig) in points.iter_mut().zip(origin_pts) {
                 *dst = PhysicalPoint::new(orig.x + clamped_dx, orig.y + clamped_dy);
             }
@@ -2125,5 +2127,37 @@ mod tests {
             pos_64 < pos_default,
             "larger font size must shift render origin higher to keep caret centered on click"
         );
+    }
+}
+
+#[cfg(test)]
+mod wide_polyline_tests {
+    use super::*;
+
+    #[test]
+    fn polyline_wider_than_bounds_drags_without_panic() {
+        let mut canvas = AnnotationCanvas::default();
+        let origin = vec![
+            PhysicalPoint::new(-500, 50),
+            PhysicalPoint::new(2500, 80),
+            PhysicalPoint::new(3000, 120),
+        ];
+        canvas.items.push(Annotation::Polyline {
+            points: origin.clone(),
+            controls: vec![None, None],
+            color: Rgba::new(0, 0, 0, 255),
+            thickness: 2.0,
+            line_style: LineStyle::Solid,
+        });
+        canvas.last_drawn_index = Some(0);
+        let bounds = PhysicalRect::new(0, 0, 1920, 1080);
+        canvas.translate_active_polyline(&origin, &[None, None], 700, 2000, bounds);
+        canvas.translate_active_polyline(&origin, &[None, None], -3000, -5000, bounds);
+        match &canvas.items[0] {
+            Annotation::Polyline { points, .. } => {
+                assert_eq!(points.len(), 3);
+            }
+            _ => panic!("expected polyline"),
+        }
     }
 }

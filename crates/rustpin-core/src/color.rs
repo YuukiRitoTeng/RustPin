@@ -1,3 +1,33 @@
+/// 解析纯 hex 数字颜色（不含 `#` 前缀，长度 3/6/8）。
+/// 先做 ASCII 与 hex 合法性检查，保证任何 UTF-8 边界下切片都不会 panic。
+pub fn parse_hex_digits(hex: &str) -> Option<(u8, u8, u8, Option<u8>)> {
+    if !hex.is_ascii() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            Some((r, g, b, None))
+        }
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some((r, g, b, None))
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some((r, g, b, Some(a)))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rgba {
     pub r: u8,
@@ -438,5 +468,27 @@ mod hdr_tests {
                 times[0]
             );
         }
+    }
+    #[test]
+    fn hex_digits_reject_multibyte_and_validate_lengths() {
+        use super::parse_hex_digits;
+        assert_eq!(parse_hex_digits("中"), None); // 3 字节非 ASCII，旧代码在此 panic
+        assert_eq!(parse_hex_digits("中文"), None); // 6 字节非 ASCII
+        assert_eq!(parse_hex_digits("中文ab"), None); // 8 字节非 ASCII
+        assert_eq!(parse_hex_digits("你"), None);
+        assert_eq!(parse_hex_digits("🎨"), None); // 4 字节 emoji
+        assert_eq!(parse_hex_digits("ab🎨c"), None);
+        assert_eq!(parse_hex_digits("＃123456"), None); // 全角井号
+        assert_eq!(parse_hex_digits("GG"), None);
+        assert_eq!(parse_hex_digits("12G"), None);
+        assert_eq!(parse_hex_digits("12345"), None);
+        assert_eq!(parse_hex_digits("1234567"), None);
+        assert_eq!(parse_hex_digits(""), None);
+        assert_eq!(parse_hex_digits("abc"), Some((0xAA, 0xBB, 0xCC, None)));
+        assert_eq!(parse_hex_digits("1A2b3C"), Some((0x1A, 0x2B, 0x3C, None)));
+        assert_eq!(
+            parse_hex_digits("11223344"),
+            Some((0x11, 0x22, 0x33, Some(0x44)))
+        );
     }
 }
