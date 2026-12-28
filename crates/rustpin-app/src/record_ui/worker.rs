@@ -381,6 +381,7 @@ fn run_worker_loop(
     warn!(
         backend = capturer.backend(),
         outputs = capturer.output_count(),
+        summary = %capturer.session_summary(),
         "recording capture backend selected"
     );
 
