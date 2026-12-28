@@ -147,7 +147,7 @@ impl RecorderWorker {
 
 impl Drop for RecorderWorker {
     fn drop(&mut self) {
-        // 默认（取消/Esc）不保存成品，直接通知后台线程退出并清理临时文件。
+        // 未走 stop_and_save 的放弃路径（如点“取消”按钮）不保存成品，通知后台退出并清理临时文件。
         self.stop.store(true, Ordering::Release);
         let _ = self.join.take();
     }
