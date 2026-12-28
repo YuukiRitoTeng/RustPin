@@ -119,13 +119,16 @@ impl RecordBtn {
             Self::RecordToggle => match phase {
                 RecordPhase::Idle => ("开始录制", &[]),
                 RecordPhase::Countdown(_) => ("取消倒计时", &[]),
-                RecordPhase::Recording | RecordPhase::Paused => ("停止并保存", &[]),
+                RecordPhase::Recording | RecordPhase::Paused => ("停止并保存", &["Esc"]),
             },
             Self::PauseToggle => match phase {
                 RecordPhase::Paused => ("继续录制", &[]),
                 _ => ("暂停录制", &[]),
             },
-            Self::Cancel => ("取消", &["Esc"]),
+            Self::Cancel => match phase {
+                RecordPhase::Recording | RecordPhase::Paused => ("放弃录制（不保存）", &[]),
+                _ => ("取消", &[]),
+            },
         }
     }
 }

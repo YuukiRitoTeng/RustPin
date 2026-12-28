@@ -320,6 +320,45 @@ fn save_record_prefs(state: &RecordSessionState) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscAction {
+    CloseOnly,
+    StopAndSave,
+}
+
+fn esc_action(phase: RecordPhase) -> EscAction {
+    match phase {
+        RecordPhase::Idle | RecordPhase::Countdown(_) => EscAction::CloseOnly,
+        RecordPhase::Recording | RecordPhase::Paused => EscAction::StopAndSave,
+    }
+}
+
+/// Esc 统一入口：录制/暂停中停止并保存（与工具栏停止按钮同一套路径），未开始/倒计时中直接退出。
+fn stop_or_close_active_record() {
+    let (action, worker) = ACTIVE_RECORD.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(state) = guard.as_mut() {
+            let action = esc_action(state.phase);
+            let worker = if action == EscAction::StopAndSave {
+                state.worker.take()
+            } else {
+                None
+            };
+            (action, worker)
+        } else {
+            (EscAction::CloseOnly, None)
+        }
+    });
+    // worker.take() 已在 with 内完成；close / toast / stop_and_save 放到借用作用域外避免同步重入。
+    close_active_record();
+    if action == EscAction::StopAndSave {
+        if let Some(worker) = worker {
+            crate::toast::show_pill_toast_ms("正在保存…".into(), 15_000);
+            worker.stop_and_save();
+        }
+    }
+}
+
 fn close_active_record() {
     crate::countdown::hide();
     let old = ACTIVE_RECORD.with(|slot| slot.borrow_mut().take());
@@ -551,11 +590,11 @@ unsafe extern "system" fn bar_wnd_proc(
             LRESULT(0)
         }
         WM_HOTKEY if wparam.0 == HOTKEY_ESC_RECORD as usize => {
-            close_active_record();
+            stop_or_close_active_record();
             LRESULT(0)
         }
         WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
-            close_active_record();
+            stop_or_close_active_record();
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -710,7 +749,7 @@ fn handle_bar_click(hwnd: HWND, pt: rustpin_core::PhysicalPoint) {
             });
         }
         Some(Ok(RecordBtn::RecordToggle)) => {
-            let mut stopping_worker: Option<RecorderWorker> = None;
+            let mut request_stop_save = false;
             let mut pending_countdown: Option<(u32, PhysicalPoint)> = None;
             ACTIVE_RECORD.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
@@ -741,7 +780,7 @@ fn handle_bar_click(hwnd: HWND, pt: rustpin_core::PhysicalPoint) {
                             }
                         }
                         RecordPhase::Recording | RecordPhase::Paused => {
-                            stopping_worker = state.worker.take();
+                            request_stop_save = true;
                         }
                     }
                 }
@@ -749,11 +788,8 @@ fn handle_bar_click(hwnd: HWND, pt: rustpin_core::PhysicalPoint) {
             if let Some((remaining, center)) = pending_countdown {
                 crate::countdown::show(remaining, center);
             }
-            if let Some(worker) = stopping_worker {
-                // 立刻关闭录屏框与工具栏，后台线程无阻塞封装落盘并通过 WM_RECORD_FINISHED 弹完成卡片。
-                close_active_record();
-                crate::toast::show_pill_toast_ms("正在保存…".into(), 15_000);
-                worker.stop_and_save();
+            if request_stop_save {
+                stop_or_close_active_record();
             }
         }
         Some(Ok(RecordBtn::PauseToggle)) => {
@@ -859,6 +895,19 @@ fn handle_bar_timer(timer_id: usize) {
         crate::countdown::show(remaining, center);
     }
     if should_close {
-        close_active_record();
+        stop_or_close_active_record();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn esc_action_closes_only_when_idle_or_countdown_and_saves_when_active() {
+        assert_eq!(esc_action(RecordPhase::Idle), EscAction::CloseOnly);
+        assert_eq!(esc_action(RecordPhase::Countdown(3)), EscAction::CloseOnly);
+        assert_eq!(esc_action(RecordPhase::Recording), EscAction::StopAndSave);
+        assert_eq!(esc_action(RecordPhase::Paused), EscAction::StopAndSave);
     }
 }
