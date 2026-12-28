@@ -637,6 +637,17 @@ thread_local! {
 }
 
 /// 当前是否存在正在运行的长截图会话。
+/// 蒙层打开期间暂停/恢复长截图的全局 Esc 热键，避免抢占截图 Esc。
+pub fn set_esc_suspended(suspended: bool) {
+    ACTIVE_STITCH.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(state) = guard.as_mut() {
+                state.esc_guard.set_suspended(suspended);
+            }
+        }
+    });
+}
+
 pub fn is_active() -> bool {
     ACTIVE_STITCH.with(|slot| slot.borrow().is_some())
 }

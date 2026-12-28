@@ -482,6 +482,11 @@ pub fn disable_all_click_through() {
 }
 
 /// 当前所有活动贴图是否均处于隐藏状态。
+/// 当前桌面上是否有打开的贴图窗口（用于更新/退出前提示未保存风险）。
+pub fn has_open_pins() -> bool {
+    ACTIVE_PINS.with(|v| v.try_borrow().map(|list| !list.is_empty()).unwrap_or(false))
+}
+
 pub fn are_pins_hidden() -> bool {
     ACTIVE_PINS.with(|v| {
         let pins = v.borrow();

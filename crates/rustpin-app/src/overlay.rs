@@ -1109,8 +1109,43 @@ impl ActiveOverlay {
 
 impl Drop for ActiveOverlay {
     fn drop(&mut self) {
+        crate::record_ui::set_esc_suspended(false);
+        crate::stitch_ui::set_esc_suspended(false);
         if let Some(mut inner) = self.inner.take() {
             inner.destroy_windows();
+        }
+    }
+}
+
+struct SnipBarVisibilityGuard(Rc<RefCell<SharedState>>);
+
+impl Drop for SnipBarVisibilityGuard {
+    fn drop(&mut self) {
+        sync_snip_bar_visibility(&self.0);
+    }
+}
+
+/// 同步外置顶栏窗口的显示状态：layout 为 None 立即 SW_HIDE，恢复 Some 时 SW_SHOWNA 并合成一帧。
+fn sync_snip_bar_visibility(shared: &Rc<RefCell<SharedState>>) {
+    let info = shared
+        .try_borrow()
+        .ok()
+        .map(|st| (st.snip_bar_hwnd, st.session.system_snip_layout().is_some()));
+    let Some((Some(bh), layout_some)) = info else {
+        return;
+    };
+    let visible = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(bh).as_bool() };
+    if layout_some && !visible {
+        unsafe {
+            let _ = ShowWindow(bh, SW_SHOWNA);
+            let raw = GetWindowLongPtrW(bh, GWLP_USERDATA) as *mut BarWinCtx;
+            if !raw.is_null() {
+                let _ = present_snip_bar_window(bh, &mut *raw);
+            }
+        }
+    } else if !layout_some && visible {
+        unsafe {
+            let _ = ShowWindow(bh, SW_HIDE);
         }
     }
 }
@@ -1239,6 +1274,7 @@ unsafe extern "system" fn overlay_wnd_proc(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let ctx = &mut *ptr;
+    let _snip_bar_guard = SnipBarVisibilityGuard(ctx.shared.clone());
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -1506,10 +1542,16 @@ unsafe extern "system" fn overlay_wnd_proc(
             let pt = lparam_to_global(ctx, lparam);
             let mut shared = ctx.shared.borrow_mut();
             shared.session.shift_down = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            let bar_clickable = shared
+                .snip_bar_hwnd
+                .map(|bh| unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(bh).as_bool()
+                })
+                .unwrap_or(true);
             if let Some(bar) = shared
                 .session
                 .system_snip_layout()
-                .filter(|bar| bar.rect.contains(pt))
+                .filter(|bar| bar_clickable && bar.rect.contains(pt))
             {
                 if let Some(action) = bar.action_at(pt) {
                     shared.pressed_snip = Some(action);
@@ -1843,6 +1885,16 @@ fn execute_toolbar_action(shared: &mut SharedState, action: ToolbarAction) {
             shared.invalidate_all();
         }
         other => {
+            if matches!(other, ToolbarAction::RecordScreen) && crate::record_ui::is_active() {
+                crate::toast::show_pill_toast("正在录屏".into());
+                shared.invalidate_all();
+                return;
+            }
+            if matches!(other, ToolbarAction::LongScreenshot) && crate::stitch_ui::is_active() {
+                crate::toast::show_pill_toast("长截图进行中".into());
+                shared.invalidate_all();
+                return;
+            }
             if let Some(outcome) = shared.session.trigger_toolbar(other) {
                 shared.finish(outcome);
             } else {
@@ -2633,18 +2685,19 @@ unsafe extern "system" fn snip_bar_wnd_proc(
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let gpt = PhysicalPoint::new(pt.x, pt.y);
-            {
-                let mut st = bctx.shared.borrow_mut();
-                if let Some(bar) = st.session.system_snip_layout() {
-                    if let Some(action) = bar.action_at(gpt) {
-                        st.pressed_snip = Some(action);
-                        st.session.cursor = gpt;
-                        SetCapture(hwnd);
-                        st.ensure_anim_driver(hwnd);
+            if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() } {
+                if let Ok(mut st) = bctx.shared.try_borrow_mut() {
+                    if let Some(bar) = st.session.system_snip_layout() {
+                        if let Some(action) = bar.action_at(gpt) {
+                            st.pressed_snip = Some(action);
+                            st.session.cursor = gpt;
+                            SetCapture(hwnd);
+                            st.ensure_anim_driver(hwnd);
+                        }
                     }
                 }
             }
-            let _ = present_snip_bar_window(hwnd, bctx);
+            bar_tick_and_drive(hwnd, bctx);
             LRESULT(0)
         }
         WM_LBUTTONUP => {

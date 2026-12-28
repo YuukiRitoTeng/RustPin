@@ -465,7 +465,9 @@ pub(super) fn draw_toolbar(
             btn.action,
             ToolbarAction::Tool(t) if session.canvas.active_tool == Some(t)
         );
-        let disabled = btn.action == ToolbarAction::Undo && !session.canvas.can_undo();
+        let disabled = (btn.action == ToolbarAction::Undo && !session.canvas.can_undo())
+            || (btn.action == ToolbarAction::RecordScreen && crate::record_ui::is_active())
+            || (btn.action == ToolbarAction::LongScreenshot && crate::stitch_ui::is_active());
         let hovered = session.hovered_action == Some(btn.action);
 
         if active {

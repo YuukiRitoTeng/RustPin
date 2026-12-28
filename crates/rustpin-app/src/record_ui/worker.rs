@@ -8,10 +8,16 @@
 //!   异步通知主控制器弹出非阻塞完成卡片。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+
+static ACTIVE_WORKER_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn pending_worker_threads() -> usize {
+    ACTIVE_WORKER_THREADS.load(Ordering::Acquire)
+}
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustpin_capture::RecordingCapturer;
@@ -120,10 +126,17 @@ impl RecorderWorker {
         let save_t = Arc::clone(&save_on_stop);
         let paused_t = Arc::clone(&paused);
 
+        ACTIVE_WORKER_THREADS.fetch_add(1, Ordering::AcqRel);
         let join = thread::Builder::new()
             .name("rustpin-recorder".into())
-            .spawn(move || run_worker_loop(params, stop_t, save_t, paused_t))
+            .spawn(move || {
+                run_worker_loop(params, stop_t, save_t, paused_t);
+                ACTIVE_WORKER_THREADS.fetch_sub(1, Ordering::AcqRel);
+            })
             .ok();
+        if join.is_none() {
+            ACTIVE_WORKER_THREADS.fetch_sub(1, Ordering::AcqRel);
+        }
 
         Self {
             stop,
@@ -138,10 +151,15 @@ impl RecorderWorker {
     }
 
     /// 请求停止并在后台保存成品；立刻返回不阻塞 UI，保存完成后由 `WM_RECORD_FINISHED` 通知主线程。
-    pub(super) fn stop_and_save(mut self) {
+    pub(super) fn stop_and_save(self) {
+        let _ = self.stop_and_save_join_handle();
+    }
+
+    /// 请求保存并交出线程句柄，供退出流程限时等待收尾（Drop 不会取消已置位的 save_on_stop）。
+    pub(super) fn stop_and_save_join_handle(mut self) -> Option<JoinHandle<()>> {
         self.save_on_stop.store(true, Ordering::Release);
         self.stop.store(true, Ordering::Release);
-        let _ = self.join.take();
+        self.join.take()
     }
 }
 

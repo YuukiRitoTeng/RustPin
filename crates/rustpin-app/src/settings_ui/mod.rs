@@ -52,19 +52,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsZoomed, KillTimer, MoveWindow,
-    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
-    EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WM_USER, WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsZoomed, KillTimer, MessageBoxW,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    EN_CHANGE, EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, GWL_STYLE, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, IDYES, MB_ICONWARNING, MB_YESNO, MINMAXINFO, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
+    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WNDCLASSW, WNDPROC, WS_CAPTION,
+    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::canvas::COLOR_PALETTE;
@@ -374,6 +374,9 @@ fn path_field_mut(cfg: &mut AppConfig, field: PathField) -> &mut String {
 }
 
 enum ModalDialogAction {
+    CheckOrInstallUpdate {
+        installing: bool,
+    },
     BrowseFolder {
         field: PathField,
         title: &'static str,
@@ -3099,7 +3102,11 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         Some((ControlId::CheckUpdate, _)) => {
                             st.open_dropdown = None;
-                            start_check_or_install_update(hwnd, st);
+                            let installing = st.update_available.is_some()
+                                && !st.update_checking
+                                && !st.update_installing;
+                            modal_action =
+                                Some(ModalDialogAction::CheckOrInstallUpdate { installing });
                         }
                         Some((ControlId::OpenConfigDir, _)) => {
                             st.open_dropdown = None;
@@ -3689,6 +3696,37 @@ fn apply_dropdown_choice(st: &mut SettingsState, dd_id: DropdownId, idx: usize) 
 /// 在释放 `SETTINGS_WIN` 借用后执行模态系统文件/目录对话框，彻底规避嵌套消息循环重入 panic。
 fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
     match action {
+        ModalDialogAction::CheckOrInstallUpdate { installing } => {
+            if installing
+                && (crate::record_ui::is_recording_or_paused() || crate::pin::has_open_pins())
+            {
+                let msg: Vec<u16> =
+                    "当前正在录屏或存在未保存的贴图，继续更新重启可能导致丢失。确定继续更新吗？ "
+                        .encode_utf16()
+                        .collect();
+                let title: Vec<u16> = "确认更新 ".encode_utf16().collect();
+                let r = unsafe {
+                    MessageBoxW(
+                        hwnd,
+                        PCWSTR(msg.as_ptr()),
+                        PCWSTR(title.as_ptr()),
+                        MB_YESNO | MB_ICONWARNING,
+                    )
+                };
+                if r != IDYES {
+                    return;
+                }
+            }
+            // 在借用外只短暂借用一次更新判断（消息循环期间不能持有借用）：
+            // start_check_or_install_update 仅依赖 st 做更新状态字段读写；用 try_borrow_mut 执行即可，若期间弹出的确认框已结束、当前无嵌套消息。
+            SETTINGS_WIN.with(|slot| {
+                if let Ok(mut g) = slot.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
+                        start_check_or_install_update(hwnd, st);
+                    }
+                }
+            });
+        }
         ModalDialogAction::BrowseFolder {
             field,
             title,

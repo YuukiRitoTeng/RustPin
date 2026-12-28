@@ -56,8 +56,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG,
-    WM_COMMAND, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMECHANGE,
-    WM_TIMER, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_COMMAND, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WM_TIMECHANGE, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const TIMER_IDLE_MAINTENANCE: usize = 0x4101;
@@ -66,6 +66,8 @@ const TIMER_TRAY_RETRY: usize = 0x4104;
 const TRAY_RETRY_INTERVAL_MS: u32 = 2000;
 const MAX_TRAY_RETRY_ATTEMPTS: u32 = 30;
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static SHUTDOWN_SAVE_DONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn taskbar_created_message_id() -> u32 {
     TASKBAR_CREATED_MSG.load(Ordering::Relaxed)
@@ -478,6 +480,8 @@ impl AppController {
                 self.editing_pin = None;
                 self.overlay_quick_copy = quick_copy_mode || system_snip_mode;
                 self.overlay = Some(overlay);
+                crate::record_ui::set_esc_suspended(true);
+                crate::stitch_ui::set_esc_suspended(true);
                 info!(
                     elapsed_ms = started.elapsed().as_millis(),
                     quick_copy_mode, system_snip_mode, "capture overlay ready"
@@ -550,6 +554,8 @@ impl AppController {
                 self.editing_pin = Some(pin_hwnd);
                 self.overlay_quick_copy = false;
                 self.overlay = Some(overlay);
+                crate::record_ui::set_esc_suspended(true);
+                crate::stitch_ui::set_esc_suspended(true);
                 info!("opened vector annotation editor for pinned image");
             }
             Err(err) => error!("failed to open pin annotation overlay: {err}"),
@@ -705,6 +711,13 @@ impl AppController {
             Err(err) => error!("failed to spawn pin window: {err}"),
         }
     }
+}
+
+fn prepare_shutdown_recording_save() {
+    if SHUTDOWN_SAVE_DONE.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    record_ui::finish_active_record_for_exit(Duration::from_secs(10));
 }
 
 /// 在不持有控制器借用的情况下弹出保存对话框；保存结束后再重新借用归档与刷新历史窗口。
@@ -923,6 +936,24 @@ fn main() {
     enable_per_monitor_v2();
 
     let args: Vec<String> = std::env::args().collect();
+    let _instance = match SingleInstance::acquire() {
+        Ok(lock) => lock,
+        Err(PlatformError::AlreadyRunning) => {
+            if matches!(
+                args.get(1).map(String::as_str),
+                Some("--render-settings" | "--bench-snipbar")
+            ) {
+                eprintln!("RustPin 主实例已在运行，调试参数已拒绝启动（避免绕过单实例锁）");
+                std::process::exit(2);
+            }
+            warn!("RustPin is already running");
+            return;
+        }
+        Err(err) => {
+            error!("single-instance lock failed: {err}");
+            return;
+        }
+    };
     if args.get(1).map(String::as_str) == Some("--render-settings") {
         let tab = args.get(2).map(String::as_str).unwrap_or("通用");
         let theme = args.get(3).map(String::as_str).unwrap_or("light");
@@ -959,18 +990,6 @@ fn main() {
             }
         }
     }
-
-    let _instance = match SingleInstance::acquire() {
-        Ok(lock) => lock,
-        Err(PlatformError::AlreadyRunning) => {
-            warn!("RustPin is already running");
-            return;
-        }
-        Err(err) => {
-            error!("single-instance lock failed: {err}");
-            return;
-        }
-    };
 
     updater::cleanup_stale_update_files();
     if let Err(err) = run_app() {
@@ -1626,9 +1645,21 @@ unsafe extern "system" fn controller_wnd_proc(
                         );
                     }
                 }
-                CMD_EXIT => PostQuitMessage(0),
+                CMD_EXIT => {
+                    prepare_shutdown_recording_save();
+                    PostQuitMessage(0);
+                }
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => {
+            prepare_shutdown_recording_save();
+            LRESULT(1)
+        }
+        WM_ENDSESSION if wparam.0 != 0 => {
+            prepare_shutdown_recording_save();
+            PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
