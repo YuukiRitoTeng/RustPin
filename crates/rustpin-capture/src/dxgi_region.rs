@@ -1,18 +1,16 @@
-//! 录屏专用的 DXGI 桌面复制采集器。
+//! 录屏与长截图共用的常驻 DXGI 桌面复制采集器。
 //!
-//! 与 [`crate::dxgi::capture_dxgi`] 的差别：
-//!
-//! - 桌面复制会话、D3D11 设备和 staging 纹理在 [`DxgiRegionCapturer::new`] 时建立一次，
-//!   整个录制期间复用（`capture_dxgi` 每次调用都重建，只适合单次截图）；
-//! - 每帧只把与录制选区相交的那块 `CopySubresourceRegion` 回读，不下载整块桌面；
-//! - `AcquireNextFrame` 使用零超时非阻塞语义，桌面静止时返回 `false` 由调用方复用上一帧
-//!   （DXGI 在画面无变化时不产生新帧，这是正常语义而非错误）；
+//! - 桌面复制会话、D3D11 设备和 staging 纹理在建立时创建一次，整个录制期间复用；
+//! - 每帧只把与目标选区相交的那块 `CopySubresourceRegion` 回读，不下载整块桌面；
+//! - HDR 输出优先申请 FP16（R16G16B16A16_FLOAT）并按该输出 SDR 白点映射到 BGRA8，
+//!   SDR 输出保持 BGRA8 原样直出；
+//! - `AcquireNextFrame` 使用零超时非阻塞语义，桌面静止时返回 `false` 由调用方复用上一帧；
+//! - `DXGI_ERROR_ACCESS_LOST` 时自动重建该输出的复制会话并重新查询 SDR 白点；
 //! - 系统光标按 `GetFramePointerShape` 提供的形状合成进帧，与 GDI 路径的可见效果一致。
-//!
-//! 截图 / 贴图 / 长截图链路仍走 `capture_desktop`，本模块不影响它们。
 
 use std::time::{Duration, Instant};
 
+use rustpin_core::color::SdrWhiteMapper;
 use rustpin_core::{CapturedFrame, PhysicalRect};
 use tracing::{debug, warn};
 use windows::core::Interface;
@@ -22,19 +20,26 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_MODE_ROTATION_IDENTITY, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
-    IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
 };
 
 use crate::error::CaptureError;
+use crate::hdr::{
+    frame_format_acceptable, output_supports_hdr, query_sdr_white_scale, white_scale_or_default,
+    HDR_FORMATS, SDR_FORMATS,
+};
 
 /// 首帧等待预算：桌面静止时 DXGI 不出帧，超过这个时间才判定本次采集失败。
 const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(300);
+/// 单个输出建立复制会话的最大尝试次数（最后一次允许退回旧接口）。
+const MAX_SESSION_ATTEMPTS: u32 = 3;
 
 struct FrameRelease(IDXGIOutputDuplication);
 
@@ -44,6 +49,10 @@ impl Drop for FrameRelease {
             let _ = self.0.ReleaseFrame();
         }
     }
+}
+
+fn is_access_lost(err: &CaptureError) -> bool {
+    matches!(err, CaptureError::Win32(e) if e.code() == DXGI_ERROR_ACCESS_LOST)
 }
 
 /// 缓存最近一次光标形状与位置。DXGI 只在指针变化时更新这两项。
@@ -58,56 +67,163 @@ struct CursorCache {
 }
 
 struct OutputSession {
+    output: IDXGIOutput,
+    device: ID3D11Device,
     duplication: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
     context: ID3D11DeviceContext,
-    /// 该输出在全局物理坐标中的矩形。
     output_rect: PhysicalRect,
-    /// 录制选区与该输出的交集（全局物理坐标）。
     region: PhysicalRect,
     tex_w: u32,
     tex_h: u32,
+    format: DXGI_FORMAT,
+    hdr: bool,
+    mapper: Option<SdrWhiteMapper>,
+    white_nits_text: String,
+    warned_non_fp16: bool,
     cursor: CursorCache,
 }
 
 impl OutputSession {
-    /// 抓一次。`Ok(true)` 表示拿到新帧并已写入 `dst`；`Ok(false)` 表示桌面无变化。
-    fn refresh(
+    fn build(
+        output: &IDXGIOutput,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        output_rect: PhysicalRect,
+        bounds: PhysicalRect,
+    ) -> Result<Self, CaptureError> {
+        let Some(region) = output_rect.intersect(&bounds) else {
+            return Err(CaptureError::DxgiUnavailable(
+                "output does not intersect target region".into(),
+            ));
+        };
+        let desc = unsafe { output.GetDesc() }?;
+        let device_name: Vec<u16> = desc.DeviceName.to_vec();
+        let hdr = output_supports_hdr(output);
+
+        for attempt in 1..=MAX_SESSION_ATTEMPTS {
+            let last_attempt = attempt == MAX_SESSION_ATTEMPTS;
+            let duplication = match create_duplication(output, device, hdr, last_attempt) {
+                Ok(d) => d,
+                Err(err) => {
+                    warn!(attempt, err = %err, "recording DuplicateOutput failed; retrying");
+                    continue;
+                }
+            };
+            let dup_desc = unsafe { duplication.GetDesc() };
+            let (tex_w, tex_h) = (dup_desc.ModeDesc.Width, dup_desc.ModeDesc.Height);
+            let mode_format = dup_desc.ModeDesc.Format;
+            if tex_w < output_rect.width || tex_h < output_rect.height {
+                return Err(CaptureError::DxgiUnavailable(format!(
+                    "duplication texture {tex_w}x{tex_h} smaller than output {}x{}",
+                    output_rect.width, output_rect.height
+                )));
+            }
+            if hdr && !frame_format_acceptable(hdr, mode_format) && !last_attempt {
+                warn!(
+                    attempt,
+                    format = mode_format.0,
+                    "recording duplication ModeDesc is not FP16 on HDR output; recreating session"
+                );
+                continue;
+            }
+
+            let staging = create_staging(device, region.width, region.height, mode_format)?;
+            let (mapper_opt, white_is_default, white_nits_text) =
+                if mode_format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                    let queried = query_sdr_white_scale(&device_name);
+                    let scale = white_scale_or_default(queried);
+                    let is_default = !matches!(queried, Some(v) if v.is_finite() && v > 0.0);
+                    let text = if is_default {
+                        format!("{:.1}(default)", scale * 80.0)
+                    } else {
+                        format!("{:.1}(measured)", scale * 80.0)
+                    };
+                    (SdrWhiteMapper::new(scale), is_default, text)
+                } else {
+                    (None, false, "n/a".to_string())
+                };
+
+            let abnormal = !frame_format_acceptable(hdr, mode_format) || white_is_default;
+            if abnormal {
+                warn!(
+                    hdr,
+                    format = mode_format.0,
+                    white_nits = white_nits_text.as_str(),
+                    attempt,
+                    "dxgi recording session established with abnormal format or white level"
+                );
+            } else {
+                debug!(
+                    hdr,
+                    format = mode_format.0,
+                    white_nits = white_nits_text.as_str(),
+                    attempt,
+                    region = ?region,
+                    "dxgi recording session established"
+                );
+            }
+
+            return Ok(Self {
+                output: output.clone(),
+                device: device.clone(),
+                duplication,
+                staging,
+                context: context.clone(),
+                output_rect,
+                region,
+                tex_w,
+                tex_h,
+                format: mode_format,
+                hdr,
+                mapper: mapper_opt,
+                white_nits_text,
+                warned_non_fp16: false,
+                cursor: CursorCache::default(),
+            });
+        }
+
+        Err(CaptureError::DxgiUnavailable(format!(
+            "failed to create recording duplication session after {MAX_SESSION_ATTEMPTS} attempts"
+        )))
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "hdr={} format={} white_nits={}",
+            self.hdr, self.format.0, self.white_nits_text
+        )
+    }
+
+    fn refresh_pixels(
         &mut self,
         dst: &mut CapturedFrame,
         bounds: PhysicalRect,
-        draw_cursor: bool,
+        wait_ms: u32,
     ) -> Result<bool, CaptureError> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
-        let mut fresh = false;
 
         match unsafe {
             self.duplication
-                .AcquireNextFrame(0, &mut info, &mut resource)
+                .AcquireNextFrame(wait_ms, &mut info, &mut resource)
         } {
             Ok(()) => {
                 let _release = FrameRelease(self.duplication.clone());
                 self.update_pointer(&info);
-
-                // 新建会话的首帧可能是未初始化的全黑纹理（AccumulatedFrames/LastPresentTime 均为 0）。
                 let initialized = info.AccumulatedFrames > 0 || info.LastPresentTime != 0;
                 if initialized {
                     if let Some(res) = resource {
                         let texture: ID3D11Texture2D = res.cast()?;
                         self.blit_to(texture, dst, bounds)?;
-                        fresh = true;
+                        return Ok(true);
                     }
                 }
+                Ok(false)
             }
-            Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
-            Err(err) => return Err(err.into()),
+            Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(false),
+            Err(err) => Err(err.into()),
         }
-
-        if draw_cursor && self.cursor.visible {
-            self.composite_cursor(dst, bounds);
-        }
-        Ok(fresh)
     }
 
     fn update_pointer(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO) {
@@ -162,6 +278,22 @@ impl OutputSession {
         let copy_w = (right - left) as usize;
         let copy_h = (bottom - top) as usize;
 
+        let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut tex_desc) };
+        if tex_desc.Format != self.format {
+            return Err(CaptureError::DxgiUnavailable(format!(
+                "frame format {} differs from session format {}",
+                tex_desc.Format.0, self.format.0
+            )));
+        }
+        if self.hdr && tex_desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && !self.warned_non_fp16 {
+            self.warned_non_fp16 = true;
+            warn!(
+                format = tex_desc.Format.0,
+                "HDR recording output delivered non-FP16 frame; colors may be clipped"
+            );
+        }
+
         let region = D3D11_BOX {
             left,
             top,
@@ -189,23 +321,74 @@ impl OutputSession {
                 .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
         }
 
+        let result = self.blit_mapped(&mapped, dst, bounds, copy_w, copy_h);
+        unsafe {
+            self.context.Unmap(&self.staging, 0);
+        }
+        result
+    }
+
+    fn blit_mapped(
+        &self,
+        mapped: &D3D11_MAPPED_SUBRESOURCE,
+        dst: &mut CapturedFrame,
+        bounds: PhysicalRect,
+        copy_w: usize,
+        copy_h: usize,
+    ) -> Result<(), CaptureError> {
+        if copy_w == 0 || copy_h == 0 || mapped.pData.is_null() {
+            return Ok(());
+        }
         let dst_x = (self.region.x - bounds.x).max(0) as usize;
         let dst_y = (self.region.y - bounds.y).max(0) as usize;
         let dst_stride = bounds.width as usize * 4;
-        let row_bytes = copy_w * 4;
-        for row in 0..copy_h {
-            let src = unsafe { (mapped.pData as *const u8).add(row * mapped.RowPitch as usize) };
-            let offset = (dst_y + row) * dst_stride + dst_x * 4;
-            if offset + row_bytes > dst.bgra.len() {
-                break;
-            }
-            unsafe {
-                std::ptr::copy_nonoverlapping(src, dst.bgra[offset..].as_mut_ptr(), row_bytes);
-            }
+        let src_pitch = mapped.RowPitch as usize;
+        let last_dst_end = (dst_y + copy_h - 1)
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(dst_x * 4 + copy_w * 4))
+            .ok_or_else(|| CaptureError::DxgiUnavailable("dst offset overflow".into()))?;
+        if last_dst_end > dst.bgra.len() {
+            return Err(CaptureError::DxgiUnavailable(
+                "destination buffer too small for output region".into(),
+            ));
         }
+        let dst_start = dst_y * dst_stride + dst_x * 4;
 
-        unsafe {
-            self.context.Unmap(&self.staging, 0);
+        if self.format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            let src_len = (copy_h - 1) * src_pitch + copy_w * 8;
+            let src_slice =
+                unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, src_len) };
+            if let Some(mapper) = &self.mapper {
+                mapper.map_fp16_region(
+                    src_slice,
+                    &mut dst.bgra[dst_start..],
+                    src_pitch,
+                    dst_stride,
+                    copy_w,
+                    copy_h,
+                );
+            } else {
+                let fallback = SdrWhiteMapper::new(crate::hdr::DEFAULT_SDR_WHITE_SCALE);
+                if let Some(mapper) = &fallback {
+                    mapper.map_fp16_region(
+                        src_slice,
+                        &mut dst.bgra[dst_start..],
+                        src_pitch,
+                        dst_stride,
+                        copy_w,
+                        copy_h,
+                    );
+                }
+            }
+        } else {
+            let row_bytes = copy_w * 4;
+            for row in 0..copy_h {
+                let src = unsafe { (mapped.pData as *const u8).add(row * src_pitch) };
+                let dst_off = dst_start + row * dst_stride;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src, dst.bgra[dst_off..].as_mut_ptr(), row_bytes);
+                }
+            }
         }
         Ok(())
     }
@@ -213,7 +396,6 @@ impl OutputSession {
     fn composite_cursor(&self, dst: &mut CapturedFrame, bounds: PhysicalRect) {
         let cursor = &self.cursor;
         if !cursor.is_color || cursor.shape.is_empty() {
-            // 单色 / 掩码光标极少见，且 Windows 10+ 默认使用彩色光标；跳过时不阻塞录制。
             return;
         }
         let info = &cursor.info;
@@ -248,7 +430,6 @@ impl OutputSession {
                     continue;
                 }
                 let dst_idx = (dst_y as usize * dst_w + dst_x as usize) * 4;
-                // DXGI 彩色光标为预乘 alpha：dst = src + dst * (1 - a)。
                 let inv = 255 - alpha;
                 for channel in 0..3 {
                     let value = cursor.shape[src + channel] as u32
@@ -260,17 +441,16 @@ impl OutputSession {
     }
 }
 
-/// 面向录屏的常驻 DXGI 采集器。
+/// 面向录屏与长截图的常驻 DXGI 采集器。
 pub struct DxgiRegionCapturer {
     bounds: PhysicalRect,
     outputs: Vec<OutputSession>,
     has_frame: bool,
+    backlog: Option<CapturedFrame>,
 }
 
 impl DxgiRegionCapturer {
     /// 为 `bounds` 建立覆盖所有相交输出的复制会话。
-    ///
-    /// 任何一步失败都返回 `Err`，由调用方回落到 GDI 采集。
     pub fn new(bounds: PhysicalRect) -> Result<Self, CaptureError> {
         if bounds.is_empty() {
             return Err(CaptureError::NoMonitors);
@@ -309,44 +489,20 @@ impl DxgiRegionCapturer {
                 let rect = desc.DesktopCoordinates;
                 let output_rect =
                     PhysicalRect::from_ltrb(rect.left, rect.top, rect.right, rect.bottom);
-                let Some(region) = output_rect.intersect(&bounds) else {
+                if output_rect.intersect(&bounds).is_none() {
                     continue;
-                };
-
-                let (device, context) = match device_pair.take() {
-                    Some(pair) => pair,
-                    None => create_device(&adapter)?,
-                };
-
-                let duplication = create_duplication(&output, &device)?;
-                let dup_desc = unsafe { duplication.GetDesc() };
-                let (tex_w, tex_h) = (dup_desc.ModeDesc.Width, dup_desc.ModeDesc.Height);
-                if tex_w < output_rect.width || tex_h < output_rect.height {
-                    return Err(CaptureError::DxgiUnavailable(format!(
-                        "duplication texture {tex_w}x{tex_h} smaller than output {}x{}",
-                        output_rect.width, output_rect.height
-                    )));
                 }
 
-                let staging = create_staging(&device, region.width, region.height)?;
-                device_pair = Some((device.clone(), context.clone()));
+                let (device, context) = match &device_pair {
+                    Some(pair) => pair,
+                    None => {
+                        device_pair = Some(create_device(&adapter)?);
+                        device_pair.as_ref().unwrap()
+                    }
+                };
 
-                debug!(
-                    output = ?desc.DeviceName,
-                    region = ?region,
-                    tex = ?(tex_w, tex_h),
-                    "dxgi recording session established"
-                );
-                outputs.push(OutputSession {
-                    duplication,
-                    staging,
-                    context,
-                    output_rect,
-                    region,
-                    tex_w,
-                    tex_h,
-                    cursor: CursorCache::default(),
-                });
+                let session = OutputSession::build(&output, device, context, output_rect, bounds)?;
+                outputs.push(session);
             }
         }
 
@@ -360,32 +516,25 @@ impl DxgiRegionCapturer {
             bounds,
             outputs,
             has_frame: false,
+            backlog: None,
         };
         capturer.warm_up();
         Ok(capturer)
     }
 
-    /// 等待首个真实帧，避免录制开头出现纯黑画面。桌面完全静止时允许超时后继续。
+    /// 等待首个真实帧并把它保存为后备帧，避免桌面静止时后续 0 超时采集拿到全黑缓冲。
     fn warm_up(&mut self) {
+        let mut canvas = CapturedFrame {
+            bounds: self.bounds,
+            bgra: vec![0u8; self.bounds.width as usize * self.bounds.height as usize * 4],
+        };
         let deadline = Instant::now() + FIRST_FRAME_BUDGET;
         while Instant::now() < deadline {
             let mut got = false;
             for session in &mut self.outputs {
-                let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-                let mut resource: Option<IDXGIResource> = None;
-                match unsafe {
-                    session
-                        .duplication
-                        .AcquireNextFrame(30, &mut info, &mut resource)
-                } {
-                    Ok(()) => {
-                        let _release = FrameRelease(session.duplication.clone());
-                        session.update_pointer(&info);
-                        if info.AccumulatedFrames > 0 || info.LastPresentTime != 0 {
-                            got = true;
-                        }
-                    }
-                    Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
+                match session.refresh_pixels(&mut canvas, self.bounds, 30) {
+                    Ok(true) => got = true,
+                    Ok(false) => {}
                     Err(err) => {
                         debug!("dxgi warm-up acquire failed: {err}");
                         return;
@@ -393,7 +542,7 @@ impl DxgiRegionCapturer {
                 }
             }
             if got {
-                self.has_frame = true;
+                self.backlog = Some(canvas);
                 return;
             }
         }
@@ -404,15 +553,18 @@ impl DxgiRegionCapturer {
         self.bounds
     }
 
-    /// 本次采集覆盖的输出数量（选区跨屏时 > 1）。
     pub fn output_count(&self) -> usize {
         self.outputs.len()
     }
 
-    /// 抓一帧到 `dst`。
-    ///
-    /// 返回 `true` 表示至少一个输出产生了新内容；返回 `false` 表示整块选区这一拍都没有变化，
-    /// `dst` 保持上一次的内容，调用方应复用上一帧。
+    pub fn summary(&self) -> String {
+        self.outputs
+            .iter()
+            .map(|o| o.summary())
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
     pub fn capture_into(
         &mut self,
         dst: &mut CapturedFrame,
@@ -424,12 +576,44 @@ impl DxgiRegionCapturer {
         }
         dst.bounds = self.bounds;
 
-        let mut fresh = false;
-        for session in &mut self.outputs {
-            fresh |= session.refresh(dst, self.bounds, draw_cursor)?;
+        if !self.has_frame {
+            if let Some(backlog) = &self.backlog {
+                if backlog.bgra.len() == dst.bgra.len() {
+                    dst.bgra.copy_from_slice(&backlog.bgra);
+                }
+            }
         }
-        if fresh {
-            self.has_frame = true;
+
+        let mut fresh = false;
+        for idx in 0..self.outputs.len() {
+            match self.outputs[idx].refresh_pixels(dst, self.bounds, 0) {
+                Ok(f) => fresh |= f,
+                Err(err) if is_access_lost(&err) => {
+                    warn!("DXGI recording session ACCESS_LOST; rebuilding duplication and SDR white point");
+                    let rebuilt = {
+                        let s = &self.outputs[idx];
+                        OutputSession::build(
+                            &s.output,
+                            &s.device,
+                            &s.context,
+                            s.output_rect,
+                            self.bounds,
+                        )
+                    };
+                    let new_session = rebuilt?;
+                    self.outputs[idx] = new_session;
+                    fresh |= self.outputs[idx].refresh_pixels(dst, self.bounds, 30)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.has_frame = true;
+        if draw_cursor {
+            for session in &self.outputs {
+                if session.cursor.visible {
+                    session.composite_cursor(dst, self.bounds);
+                }
+            }
         }
         Ok(fresh)
     }
@@ -465,13 +649,24 @@ fn create_device(
 fn create_duplication(
     output: &IDXGIOutput,
     device: &ID3D11Device,
+    hdr: bool,
+    allow_legacy_fallback: bool,
 ) -> Result<IDXGIOutputDuplication, CaptureError> {
+    let formats = if hdr { HDR_FORMATS } else { SDR_FORMATS };
     if let Ok(output5) = output.cast::<IDXGIOutput5>() {
-        if let Ok(duplication) =
-            unsafe { output5.DuplicateOutput1(device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]) }
-        {
-            return Ok(duplication);
+        match unsafe { output5.DuplicateOutput1(device, 0, formats) } {
+            Ok(dupl) => return Ok(dupl),
+            Err(err) if hdr && !allow_legacy_fallback => {
+                return Err(CaptureError::DxgiUnavailable(format!(
+                    "DuplicateOutput1 failed on HDR output: {err}"
+                )));
+            }
+            Err(_) => {}
         }
+    } else if hdr && !allow_legacy_fallback {
+        return Err(CaptureError::DxgiUnavailable(
+            "IDXGIOutput5 unavailable on HDR output".into(),
+        ));
     }
     let output1: IDXGIOutput1 = output.cast()?;
     Ok(unsafe { output1.DuplicateOutput(device)? })
@@ -481,13 +676,14 @@ fn create_staging(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    format: DXGI_FORMAT,
 ) -> Result<ID3D11Texture2D, CaptureError> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -527,6 +723,36 @@ mod tests {
         assert_eq!(
             right.intersect(&selection),
             Some(PhysicalRect::from_ltrb(0, 300, 500, 900))
+        );
+    }
+
+    #[test]
+    #[ignore = "requires interactive Windows desktop"]
+    fn bench_capture_region_real_desktop() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) } as u32;
+        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) } as u32;
+        let rect = PhysicalRect::new(0, 0, w, h);
+        let t_init = Instant::now();
+        let first = crate::capture_region(rect).expect("first region capture");
+        let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+        let mut times = Vec::new();
+        for _ in 0..60 {
+            let t0 = Instant::now();
+            let frame = crate::capture_region(rect).expect("region capture");
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(frame.bgra.len(), first.bgra.len());
+            times.push(dt);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "REGION_BENCH actual={}x{} init_ms={:.3} mean_ms={:.3} median_ms={:.3} p95_ms={:.3}",
+            first.bounds.width,
+            first.bounds.height,
+            init_ms,
+            times.iter().sum::<f64>() / times.len() as f64,
+            times[times.len() / 2],
+            times[(times.len() as f64 * 0.95) as usize - 1]
         );
     }
 }

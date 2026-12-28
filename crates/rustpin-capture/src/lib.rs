@@ -2,6 +2,9 @@ pub mod dxgi;
 pub mod dxgi_region;
 pub mod error;
 pub mod gdi;
+mod hdr;
+
+use std::cell::RefCell;
 
 use rustpin_core::{virtual_bounds, CapturedFrame, MonitorInfo, PhysicalRect};
 use tracing::{debug, warn};
@@ -41,6 +44,14 @@ impl RecordingCapturer {
         match self {
             Self::Dxgi(capturer) => capturer.output_count(),
             Self::Gdi(_) => 1,
+        }
+    }
+
+    /// 诊断日志用的会话格式与白点摘要（release 下随 WARN 写入 error.log）。
+    pub fn session_summary(&self) -> String {
+        match self {
+            Self::Dxgi(capturer) => capturer.summary(),
+            Self::Gdi(_) => "backend=gdi".to_string(),
         }
     }
 
@@ -105,4 +116,50 @@ fn is_likely_black_frame(frame: &CapturedFrame) -> bool {
         .iter()
         .step_by(step)
         .all(|&[b, g, r, _]| r == 0 && g == 0 && b == 0)
+}
+
+thread_local! {
+    static REGION_SESSION: RefCell<Option<(dxgi_region::DxgiRegionCapturer, CapturedFrame)>> =
+        const { RefCell::new(None) };
+}
+
+/// 长截图等连续区域抓帧入口：优先常驻 DXGI（HDR 输出自动做 FP16→sRGB 映射），失败回退 GDI BitBlt。
+/// 调用方应在线程内连续调用（内部线程局部缓存按 `rect` 复用会话与上一帧内容）。
+pub fn capture_region(rect: PhysicalRect) -> Result<CapturedFrame, CaptureError> {
+    if rect.is_empty() {
+        return Err(CaptureError::NoMonitors);
+    }
+    REGION_SESSION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let recreate = slot
+            .as_ref()
+            .map(|(cap, _)| cap.bounds() != rect)
+            .unwrap_or(true);
+        if recreate {
+            *slot = match dxgi_region::DxgiRegionCapturer::new(rect) {
+                Ok(cap) => {
+                    let len = rect.width as usize * rect.height as usize * 4;
+                    let frame = CapturedFrame {
+                        bounds: rect,
+                        bgra: vec![0u8; len],
+                    };
+                    Some((cap, frame))
+                }
+                Err(err) => {
+                    warn!("DXGI region capture unavailable ({err}), falling back to GDI BitBlt");
+                    None
+                }
+            };
+        }
+        if let Some((cap, frame)) = slot.as_mut() {
+            match cap.capture_into(frame, false) {
+                Ok(_) => return Ok(frame.clone()),
+                Err(err) => {
+                    warn!("DXGI region capture failed ({err}), falling back to GDI BitBlt");
+                    *slot = None;
+                }
+            }
+        }
+        gdi::capture_gdi(rect)
+    })
 }
