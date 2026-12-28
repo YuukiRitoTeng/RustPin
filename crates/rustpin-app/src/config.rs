@@ -99,6 +99,8 @@ impl Default for AnnotationPrefs {
     }
 }
 
+pub const DEFAULT_RECORD_STOP_HOTKEY: &str = "Ctrl+Alt+R";
+
 /// 应用全局持久化配置（零外部序列化依赖，以标准 TOML 键值落盘至 `%APPDATA%\RustPin\config.toml`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
@@ -166,6 +168,7 @@ pub struct AppConfig {
     pub hotkey_delayed_capture: String,
     pub hotkey_pin: String,
     pub hotkey_toggle_pins: String,
+    pub hotkey_record_stop: String,
     pub recent_colors: Vec<String>,
     pub last_selection: Option<PhysicalRect>,
     pub annotation: AnnotationPrefs,
@@ -237,6 +240,7 @@ impl Default for AppConfig {
             hotkey_delayed_capture: String::new(),
             hotkey_pin: String::new(),
             hotkey_toggle_pins: String::new(),
+            hotkey_record_stop: DEFAULT_RECORD_STOP_HOTKEY.to_string(),
             recent_colors: Vec::new(),
             last_selection: None,
             annotation: AnnotationPrefs::default(),
@@ -763,6 +767,10 @@ impl AppConfig {
             "hotkey_toggle_pins = \"{}\"\n",
             escape_toml(&self.hotkey_toggle_pins)
         ));
+        out.push_str(&format!(
+            "hotkey_record_stop = \"{}\"\n",
+            escape_toml(&self.hotkey_record_stop)
+        ));
         if !self.recent_colors.is_empty() {
             out.push_str(&format!(
                 "recent_colors = \"{}\"\n",
@@ -1053,6 +1061,7 @@ impl AppConfig {
                 "hotkey_delayed_capture" => cfg.hotkey_delayed_capture = unescape_toml(val),
                 "hotkey_pin" => cfg.hotkey_pin = unescape_toml(val),
                 "hotkey_toggle_pins" => cfg.hotkey_toggle_pins = unescape_toml(val),
+                "hotkey_record_stop" => cfg.hotkey_record_stop = unescape_toml(val),
                 "recent_colors" => {
                     let s = unescape_toml(val);
                     cfg.recent_colors = s
@@ -1706,6 +1715,7 @@ mod tests {
             hotkey_delayed_capture: "Ctrl+Shift+F8".into(),
             hotkey_pin: "Ctrl+Alt+P".into(),
             hotkey_toggle_pins: "Ctrl+Shift+H".into(),
+            hotkey_record_stop: "Ctrl+Alt+F12".into(),
             recent_colors: vec!["#2589FF".into(), "rgb(255, 71, 87)".into()],
             theme_button_color: "#123456".into(),
             theme_button_hover_color: "#234567".into(),
@@ -2194,5 +2204,36 @@ mod c112_config_tests {
             "file_prefix = \"KEEP\"\n"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod record_stop_hotkey_tests {
+    use super::{AppConfig, DEFAULT_RECORD_STOP_HOTKEY};
+
+    #[test]
+    fn record_stop_hotkey_defaults_and_roundtrips() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.hotkey_record_stop, "Ctrl+Alt+R");
+        assert_eq!(DEFAULT_RECORD_STOP_HOTKEY, "Ctrl+Alt+R");
+
+        let legacy = AppConfig::from_toml_str("hotkey_pin = \"F3\"\n");
+        assert_eq!(legacy.hotkey_record_stop, "Ctrl+Alt+R");
+
+        let custom = AppConfig {
+            hotkey_record_stop: "Ctrl+Shift+F9".to_string(),
+            ..Default::default()
+        };
+        let parsed = AppConfig::from_toml_str(&custom.to_toml_string());
+        assert_eq!(parsed.hotkey_record_stop, "Ctrl+Shift+F9");
+
+        let cleared = AppConfig {
+            hotkey_record_stop: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            AppConfig::from_toml_str(&cleared.to_toml_string()).hotkey_record_stop,
+            ""
+        );
     }
 }

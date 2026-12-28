@@ -841,6 +841,7 @@ pub(crate) struct GlobalEscGuard {
     hotkey_id: i32,
     registered: bool,
     suspended: bool,
+    phase_enabled: bool,
     was_down: bool,
 }
 
@@ -855,6 +856,19 @@ impl GlobalEscGuard {
             hotkey_id,
             registered,
             suspended: false,
+            phase_enabled: true,
+            was_down,
+        }
+    }
+
+    pub(crate) fn new_inactive(hwnd: HWND, hotkey_id: i32) -> Self {
+        let was_down = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 };
+        Self {
+            hwnd,
+            hotkey_id,
+            registered: false,
+            suspended: false,
+            phase_enabled: false,
             was_down,
         }
     }
@@ -863,21 +877,24 @@ impl GlobalEscGuard {
         self.registered
     }
 
-    /// 蒙层打开时临时让出全局 Esc 热键（暂停热键与兜底轮询），蒙层关闭后恢复。
-    pub(crate) fn set_suspended(&mut self, suspended: bool) {
-        if suspended == self.suspended {
+    /// 按当前业务阶段决定是否允许注册全局 Esc（例如录屏开始后释放 Esc）。
+    pub(crate) fn set_phase_enabled(&mut self, enabled: bool) {
+        if self.phase_enabled == enabled {
             return;
         }
-        self.suspended = suspended;
+        self.phase_enabled = enabled;
         self.was_down = true;
-        if suspended {
-            if self.registered {
-                unsafe {
-                    let _ = UnregisterHotKey(self.hwnd, self.hotkey_id);
-                }
-                self.registered = false;
+        self.apply_registration();
+    }
+
+    fn apply_registration(&mut self) {
+        let want = self.phase_enabled && !self.suspended;
+        if !want && self.registered {
+            unsafe {
+                let _ = UnregisterHotKey(self.hwnd, self.hotkey_id);
             }
-        } else {
+            self.registered = false;
+        } else if want && !self.registered {
             let ok = unsafe {
                 RegisterHotKey(
                     self.hwnd,
@@ -890,9 +907,19 @@ impl GlobalEscGuard {
         }
     }
 
-    /// 仅在系统热键注册失败时作为兜底检测 Esc 按下边沿。
+    /// 蒙层打开时临时让出全局 Esc 热键（暂停热键与兜底轮询），蒙层关闭后按当前阶段恢复。
+    pub(crate) fn set_suspended(&mut self, suspended: bool) {
+        if suspended == self.suspended {
+            return;
+        }
+        self.suspended = suspended;
+        self.was_down = true;
+        self.apply_registration();
+    }
+
+    /// 仅在阶段允许且系统热键注册失败时作为兜底检测 Esc 按下边沿。
     pub(crate) fn poll_fallback_pressed(&mut self) -> bool {
-        if self.registered || self.suspended {
+        if !self.phase_enabled || self.registered || self.suspended {
             return false;
         }
         let down = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 };
@@ -1049,8 +1076,8 @@ unsafe extern "system" fn hollow_frame_wnd_proc(
 }
 
 struct TooltipRenderState {
-    label: &'static str,
-    keys: &'static [&'static str],
+    label: String,
+    keys: Vec<String>,
     scale: f32,
     width: i32,
     height: i32,
@@ -1065,7 +1092,7 @@ pub(crate) struct FloatingTooltip {
     hwnd: HWND,
     scale: f32,
     visible: bool,
-    last_label: Option<&'static str>,
+    last_label: Option<String>,
 }
 
 impl FloatingTooltip {
@@ -1113,8 +1140,8 @@ impl FloatingTooltip {
         &mut self,
         bar_hwnd: HWND,
         btn_rect: PhysicalRect,
-        label: &'static str,
-        keys: &'static [&'static str],
+        label: &str,
+        keys: &[&str],
     ) {
         self.show_for_button_avoiding(bar_hwnd, btn_rect, None, label, keys);
     }
@@ -1125,8 +1152,8 @@ impl FloatingTooltip {
         bar_hwnd: HWND,
         btn_rect: PhysicalRect,
         avoid_rect: Option<PhysicalRect>,
-        label: &'static str,
-        keys: &'static [&'static str],
+        label: &str,
+        keys: &[&str],
     ) {
         let mut bar_rc = RECT::default();
         unsafe {
@@ -1177,8 +1204,8 @@ impl FloatingTooltip {
 
         ACTIVE_TOOLTIP.with(|slot| {
             *slot.borrow_mut() = Some(TooltipRenderState {
-                label,
-                keys,
+                label: label.to_owned(),
+                keys: keys.iter().map(|k| (*k).to_string()).collect(),
                 scale: s,
                 width: tip_w,
                 height: tip_h,
@@ -1202,8 +1229,8 @@ impl FloatingTooltip {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 self.visible = true;
             }
-            if self.last_label != Some(label) || self.visible {
-                self.last_label = Some(label);
+            if self.last_label.as_deref() != Some(label) || self.visible {
+                self.last_label = Some(label.to_owned());
                 let _ = InvalidateRect(self.hwnd, None, false);
             }
         }
@@ -1253,11 +1280,12 @@ unsafe extern "system" fn tooltip_wnd_proc(
                     {
                         let mut surface = Surface::new(w as usize, h as usize, &mut bgra);
                         surface.fill_rect(0, 0, w, h, WHITE);
+                        let key_refs: Vec<&str> = tip.keys.iter().map(String::as_str).collect();
                         draw_tooltip_card(
                             &mut surface,
                             PhysicalRect::new(0, 0, w as u32, h as u32),
-                            tip.label,
-                            tip.keys,
+                            &tip.label,
+                            &key_refs,
                             s,
                             false,
                             &mut texts,
