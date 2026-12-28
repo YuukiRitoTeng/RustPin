@@ -8,10 +8,16 @@
 //!   异步通知主控制器弹出非阻塞完成卡片。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+
+static ACTIVE_WORKER_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn pending_worker_threads() -> usize {
+    ACTIVE_WORKER_THREADS.load(Ordering::Acquire)
+}
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustpin_capture::RecordingCapturer;
@@ -48,6 +54,7 @@ pub struct RecordFinishNotice {
     pub dropped: u32,
     /// 首帧缩略图（BGRA，`width x height`），供完成卡片直接显示。
     pub thumbnail: Option<(u32, u32, Vec<u8>)>,
+    pub gif_limit_reached: bool,
 }
 
 pub(super) struct WorkerParams {
@@ -88,16 +95,15 @@ impl ActiveEncoder {
         }
     }
 
-    fn push_frame(&mut self, frame: &CapturedFrame, delay_ms: u32) {
+    fn push_frame(&mut self, frame: &CapturedFrame, delay_ms: u32) -> bool {
         match self {
             Self::Mp4 { recorder, .. } => {
                 if let Err(err) = recorder.push_frame(frame, delay_ms) {
                     error!("MP4 push_frame error: {err}");
                 }
+                true
             }
-            Self::Gif { recorder, .. } => {
-                recorder.push_frame(frame, delay_ms);
-            }
+            Self::Gif { recorder, .. } => recorder.push_frame(frame, delay_ms),
         }
     }
 }
@@ -120,10 +126,17 @@ impl RecorderWorker {
         let save_t = Arc::clone(&save_on_stop);
         let paused_t = Arc::clone(&paused);
 
+        ACTIVE_WORKER_THREADS.fetch_add(1, Ordering::AcqRel);
         let join = thread::Builder::new()
             .name("rustpin-recorder".into())
-            .spawn(move || run_worker_loop(params, stop_t, save_t, paused_t))
+            .spawn(move || {
+                run_worker_loop(params, stop_t, save_t, paused_t);
+                ACTIVE_WORKER_THREADS.fetch_sub(1, Ordering::AcqRel);
+            })
             .ok();
+        if join.is_none() {
+            ACTIVE_WORKER_THREADS.fetch_sub(1, Ordering::AcqRel);
+        }
 
         Self {
             stop,
@@ -138,10 +151,15 @@ impl RecorderWorker {
     }
 
     /// 请求停止并在后台保存成品；立刻返回不阻塞 UI，保存完成后由 `WM_RECORD_FINISHED` 通知主线程。
-    pub(super) fn stop_and_save(mut self) {
+    pub(super) fn stop_and_save(self) {
+        let _ = self.stop_and_save_join_handle();
+    }
+
+    /// 请求保存并交出线程句柄，供退出流程限时等待收尾（Drop 不会取消已置位的 save_on_stop）。
+    pub(super) fn stop_and_save_join_handle(mut self) -> Option<JoinHandle<()>> {
         self.save_on_stop.store(true, Ordering::Release);
         self.stop.store(true, Ordering::Release);
-        let _ = self.join.take();
+        self.join.take()
     }
 }
 
@@ -210,7 +228,11 @@ struct EncodeParams {
     controller_hwnd: isize,
 }
 
-fn build_encoder(params: &EncodeParams) -> ActiveEncoder {
+pub(crate) fn gif_max_frame_count(gif_fps: u32) -> usize {
+    (gif_fps.clamp(5, GIF_MAX_FPS) as usize) * 60
+}
+
+fn build_encoder(params: &EncodeParams, fallback_gif: &Arc<AtomicBool>) -> ActiveEncoder {
     match params.format {
         RecordFormat::Mp4 => {
             let path = build_record_save_path(RecordFormat::Mp4);
@@ -224,11 +246,12 @@ fn build_encoder(params: &EncodeParams) -> ActiveEncoder {
                 Ok(recorder) => ActiveEncoder::Mp4 { recorder, path },
                 Err(err) => {
                     error!("MP4 recorder init failed, falling back to GIF: {err}");
-                    let gif_fps = params.fps.min(GIF_MAX_FPS);
+                    fallback_gif.store(true, Ordering::Release);
+                    let gif_fps = params.fps.clamp(5, GIF_MAX_FPS);
                     let config = RecordConfig {
                         fps: gif_fps,
                         delay_secs: params.delay_secs,
-                        max_frames: (gif_fps as usize) * 60,
+                        max_frames: gif_max_frame_count(gif_fps),
                     };
                     ActiveEncoder::Gif {
                         recorder: GifRecorder::new(params.rect.width, params.rect.height, config),
@@ -238,10 +261,11 @@ fn build_encoder(params: &EncodeParams) -> ActiveEncoder {
             }
         }
         RecordFormat::Gif => {
+            let gif_fps = params.fps.clamp(5, GIF_MAX_FPS);
             let config = RecordConfig {
-                fps: params.fps,
+                fps: gif_fps,
                 delay_secs: params.delay_secs,
-                max_frames: (params.fps as usize) * 60,
+                max_frames: gif_max_frame_count(gif_fps),
             };
             ActiveEncoder::Gif {
                 recorder: GifRecorder::new(params.rect.width, params.rect.height, config),
@@ -254,26 +278,35 @@ fn build_encoder(params: &EncodeParams) -> ActiveEncoder {
 /// 编码线程：消费采集线程投递的帧，完成 HUD 烧录、色彩转换与封装。
 ///
 /// 停顿只影响本线程，不会拖慢采集节奏；队列满时采集侧丢帧并计数（见 `run_worker_loop`）。
+struct EncodeSignals {
+    save_on_stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    dropped: Arc<AtomicU32>,
+    stop_capture: Arc<AtomicBool>,
+    fallback_gif: Arc<AtomicBool>,
+}
+
 fn run_encode_loop(
     params: EncodeParams,
     job_rx: Receiver<CaptureJob>,
     free_tx: Sender<Vec<u8>>,
     ready_tx: Sender<()>,
-    save_on_stop: Arc<AtomicBool>,
-    paused: Arc<AtomicBool>,
-    dropped: Arc<AtomicU32>,
+    sig: EncodeSignals,
 ) {
-    let mut encoder = build_encoder(&params);
+    let mut encoder = build_encoder(&params, &sig.fallback_gif);
     let _ = ready_tx.send(());
 
+    let nominal_ms = (1000u32 / params.fps.max(1)).max(10);
     let mut last_pts = 0u32;
     let mut frames = 0u32;
+    let mut gif_limit_hit = false;
+    let mut pending_frame: Option<(CapturedFrame, u32)> = None;
     let mut thumbnail: Option<(u32, u32, Vec<u8>)> = None;
-    let mut was_paused = paused.load(Ordering::Acquire);
+    let mut was_paused = sig.paused.load(Ordering::Acquire);
     encoder.set_paused(was_paused);
 
     loop {
-        let now_paused = paused.load(Ordering::Acquire);
+        let now_paused = sig.paused.load(Ordering::Acquire);
         if now_paused != was_paused {
             encoder.set_paused(now_paused);
             was_paused = now_paused;
@@ -281,8 +314,7 @@ fn run_encode_loop(
 
         match job_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(job) => {
-                let duration_ms = job.pts_ms.saturating_sub(last_pts).max(10);
-                last_pts = job.pts_ms;
+                let job_pts = job.pts_ms;
                 let mut frame = CapturedFrame {
                     bounds: params.rect,
                     bgra: job.bgra,
@@ -310,25 +342,67 @@ fn run_encode_loop(
                         ),
                     ));
                 }
-                encoder.push_frame(&frame, duration_ms);
-                frames += 1;
-                // 归还像素缓冲给采集线程复用；接收端已关闭说明录制结束，忽略即可。
-                let _ = free_tx.send(frame.bgra);
+                // 下一帧到来时才确定上一帧的真实墙钟时长（静态间隔由上一帧覆盖）。
+                if let Some((prev_frame, prev_pts)) = pending_frame.take() {
+                    let duration_ms = job_pts.saturating_sub(prev_pts).max(10);
+                    let accepted = encoder.push_frame(&prev_frame, duration_ms);
+                    frames += 1;
+                    last_pts = job_pts;
+                    let _ = free_tx.send(prev_frame.bgra);
+                    if !accepted {
+                        gif_limit_hit = true;
+                        sig.save_on_stop.store(true, Ordering::Release);
+                        sig.stop_capture.store(true, Ordering::Release);
+                        let _ = free_tx.send(frame.bgra);
+                        break;
+                    }
+                }
+                pending_frame = Some((frame, job_pts));
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 
+    if let Some((last_frame, _last_frame_pts)) = pending_frame.take() {
+        if !gif_limit_hit {
+            if encoder.push_frame(&last_frame, nominal_ms) {
+                frames += 1;
+                last_pts = last_pts.saturating_add(nominal_ms);
+            } else {
+                gif_limit_hit = true;
+                sig.save_on_stop.store(true, Ordering::Release);
+            }
+        }
+        let _ = free_tx.send(last_frame.bgra);
+    }
+
     warn!(frames, "encoder thread drained");
     finalize_encoder(
         encoder,
-        save_on_stop.load(Ordering::Acquire),
+        sig.save_on_stop.load(Ordering::Acquire),
         params.controller_hwnd,
         last_pts as u64,
-        dropped.load(Ordering::Relaxed),
+        sig.dropped.load(Ordering::Relaxed),
         thumbnail,
+        gif_limit_hit,
     );
+}
+
+/// 测试辅助：由帧时间戳序列推导每帧时长（最后一帧使用标称帧间隔），用于验证时长累加与墙钟一致。
+#[cfg(test)]
+fn frame_durations_from_pts(pts_ms: &[u32], nominal_last_ms: u32) -> Vec<u32> {
+    pts_ms
+        .iter()
+        .enumerate()
+        .map(|(i, &pts)| {
+            if i + 1 < pts_ms.len() {
+                pts_ms[i + 1].saturating_sub(pts).max(10)
+            } else {
+                nominal_last_ms.max(10)
+            }
+        })
+        .collect()
 }
 
 /// 完成卡片缩略图尺寸（16:9），与卡片顶部的显示区域同比例。
@@ -406,6 +480,9 @@ fn run_worker_loop(
     let encoder_save = Arc::clone(&save_on_stop);
     let encoder_paused = Arc::clone(&paused);
     let encoder_dropped = Arc::clone(&dropped_frames);
+    let encoder_stop_flag = Arc::clone(&stop);
+    let fallback_gif = Arc::new(AtomicBool::new(false));
+    let encoder_fallback_gif = Arc::clone(&fallback_gif);
     let encoder_thread = thread::Builder::new()
         .name("rustpin-encoder".into())
         .spawn(move || {
@@ -414,9 +491,13 @@ fn run_worker_loop(
                 job_rx,
                 free_tx,
                 ready_tx,
-                encoder_save,
-                encoder_paused,
-                encoder_dropped,
+                EncodeSignals {
+                    save_on_stop: encoder_save,
+                    paused: encoder_paused,
+                    dropped: encoder_dropped,
+                    stop_capture: encoder_stop_flag,
+                    fallback_gif: encoder_fallback_gif,
+                },
             );
         })
         .ok();
@@ -425,10 +506,12 @@ fn run_worker_loop(
     let _ = ready_rx.recv_timeout(Duration::from_secs(3));
 
     // GIF 没有帧间压缩：采集节拍按格式压上限，MP4 仍用用户选的帧率。
-    let effective_fps = match params.format {
-        RecordFormat::Gif => params.fps.clamp(5, GIF_MAX_FPS),
-        RecordFormat::Mp4 => params.fps.clamp(5, 60),
-    };
+    let effective_fps =
+        if params.format == RecordFormat::Gif || fallback_gif.load(Ordering::Acquire) {
+            params.fps.clamp(5, GIF_MAX_FPS)
+        } else {
+            params.fps.clamp(5, 60)
+        };
     let frame_interval = Duration::from_secs_f64(1.0 / effective_fps as f64);
     let mut frame = CapturedFrame {
         bounds: params.rect,
@@ -534,6 +617,7 @@ fn finalize_encoder(
     duration_ms: u64,
     dropped: u32,
     thumbnail: Option<(u32, u32, Vec<u8>)>,
+    gif_limit_reached: bool,
 ) {
     let frames = encoder.frame_count();
     if !should_save || frames == 0 {
@@ -567,6 +651,7 @@ fn finalize_encoder(
                             frames: frames as u32,
                             dropped,
                             thumbnail,
+                            gif_limit_reached,
                         },
                     );
                 }
@@ -595,7 +680,14 @@ fn finalize_encoder(
                 post_notice(
                     controller_hwnd,
                     RecordFinishNotice {
-                        title: "GIF 录屏已保存".into(),
+                        title: if gif_limit_reached {
+                            format!(
+                                "GIF 已达上限（约 {} 秒），已自动保存",
+                                (duration_ms / 1000).max(1)
+                            )
+                        } else {
+                            "GIF 录屏已保存".into()
+                        },
                         subtitle: format!("共 {frames} 帧 · 点击查看 {file_name}"),
                         saved_path: Some(path),
                         duration_ms,
@@ -603,6 +695,7 @@ fn finalize_encoder(
                         frames: frames as u32,
                         dropped,
                         thumbnail,
+                        gif_limit_reached,
                     },
                 );
             }
@@ -634,5 +727,36 @@ fn post_notice(controller_hwnd: isize, notice: RecordFinishNotice) {
             WPARAM(0),
             LPARAM(payload as isize),
         );
+    }
+}
+
+#[cfg(test)]
+mod c3_duration_tests {
+    use super::{frame_durations_from_pts, gif_max_frame_count};
+
+    #[test]
+    fn frame_durations_sum_matches_wall_clock() {
+        // 前 5s 每 100ms 一帧，随后静止 10s，再恢复每 33ms 采集；时间戳为自录制开始的墙钟 ms。
+        let mut pts = Vec::new();
+        for i in 0..50u32 {
+            pts.push(i * 100);
+        }
+        let resume_t = 5_000 + 10_000;
+        for i in 0..30u32 {
+            pts.push(resume_t + i * 33);
+        }
+        let nominal = 33u32;
+        let durs = frame_durations_from_pts(&pts, nominal);
+        let sum_ms: u32 = durs.iter().sum();
+        let wall_ms = (pts.last().unwrap() - pts[0]) + nominal;
+        assert!(
+            sum_ms.abs_diff(wall_ms) < nominal,
+            "sum={sum_ms} wall={wall_ms}"
+        );
+    }
+
+    #[test]
+    fn gif_max_frames_is_bounded() {
+        assert_eq!(gif_max_frame_count(15), 900);
     }
 }

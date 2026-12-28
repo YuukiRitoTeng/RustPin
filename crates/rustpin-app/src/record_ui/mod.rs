@@ -63,6 +63,7 @@ const HOTKEY_ESC_RECORD: i32 = 0x5102;
 const HUD_REFRESH_MS: u32 = 16;
 
 static CONTROLLER_HWND: AtomicIsize = AtomicIsize::new(0);
+pub const WM_RECORD_PREFS_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 216;
 
 /// 绑定主控制器窗口句柄，供后台录屏保存完成后通过 `WM_RECORD_FINISHED` 推送非阻塞通知。
 pub fn set_controller_hwnd(hwnd: HWND) {
@@ -137,7 +138,16 @@ pub fn is_active() -> bool {
 
 /// 启动区域录屏悬浮框、实时键鼠提示浮窗与自绘白底圆角工具栏。
 pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
-    close_active_record();
+    let old_recording = ACTIVE_RECORD.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|st| matches!(st.phase, RecordPhase::Recording | RecordPhase::Paused))
+    });
+    if old_recording {
+        stop_or_close_active_record();
+    } else {
+        close_active_record();
+    }
 
     let frame = HollowFrameWindow::new(rect, ACCENT)?;
     let scale = window_scale_factor(frame.hwnd());
@@ -312,11 +322,22 @@ fn save_record_prefs(state: &RecordSessionState) {
         "mp4"
     };
     let fps = FPS_PRESETS[state.fps_idx];
-    let mut cfg = crate::config::AppConfig::load();
-    if cfg.record_format != format || cfg.record_fps != fps {
-        cfg.record_format = format.to_string();
-        cfg.record_fps = fps;
-        let _ = cfg.save();
+    let raw = CONTROLLER_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let payload = Box::into_raw(Box::new((format.to_string(), fps)));
+    unsafe {
+        if windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            HWND(raw as *mut _),
+            WM_RECORD_PREFS_CHANGED,
+            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(payload as isize),
+        )
+        .is_err()
+        {
+            drop(Box::from_raw(payload));
+        }
     }
 }
 
@@ -357,6 +378,71 @@ fn stop_or_close_active_record() {
             worker.stop_and_save();
         }
     }
+}
+
+/// 暂停或恢复录屏工具栏注册的全局 Esc 热键。
+pub fn set_esc_suspended(suspended: bool) {
+    ACTIVE_RECORD.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(state) = guard.as_mut() {
+                state.esc_guard.set_suspended(suspended);
+            }
+        }
+    });
+}
+
+/// 当前是否有正在录制或已暂停的录屏会话（区别于仅打开未开始的工具栏）。
+pub fn is_recording_or_paused() -> bool {
+    ACTIVE_RECORD.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|st| matches!(st.phase, RecordPhase::Recording | RecordPhase::Paused))
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// 退出/关机前收尾：对录制中或暂停中的会话走保存路径，限时等待编码线程结束（最多 `max_wait`）。
+pub fn finish_active_record_for_exit(max_wait: std::time::Duration) -> bool {
+    let worker = ACTIVE_RECORD.with(|slot| {
+        slot.try_borrow_mut().ok().and_then(|mut g| {
+            g.as_mut().and_then(|st| {
+                if matches!(st.phase, RecordPhase::Recording | RecordPhase::Paused) {
+                    st.worker.take()
+                } else {
+                    None
+                }
+            })
+        })
+    });
+    let has_work = worker.is_some() || worker::pending_worker_threads() > 0;
+    close_active_record();
+    if !has_work {
+        return false;
+    }
+    crate::toast::show_pill_toast_ms("正在保存录屏…".into(), 12_000);
+    if let Some(w) = worker {
+        if let Some(join) = w.stop_and_save_join_handle() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = join.join();
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(max_wait);
+        }
+    }
+    let deadline = std::time::Instant::now() + max_wait;
+    while worker::pending_worker_threads() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    true
+}
+
+/// GIF 达到帧数上限自动保存后，关闭残留的工具栏窗口（编码线程已自行结束）。
+pub fn close_for_auto_stop() {
+    close_active_record();
 }
 
 fn close_active_record() {

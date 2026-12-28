@@ -52,6 +52,20 @@ pub fn cached_available_update() -> Option<AvailableUpdate> {
     CACHED_UPDATE.lock().ok().and_then(|g| g.clone())
 }
 
+/// 启动或收到 304 时，从配置里持久化的新版本信息恢复“有新版本”缓存提示。
+pub fn restore_cached_from_config(config: &crate::config::AppConfig) {
+    if config.cached_update_tag.trim().is_empty() {
+        return;
+    }
+    if cached_available_update().is_none() {
+        set_cached_available_update(Some(AvailableUpdate {
+            latest: config.cached_update_tag.clone(),
+            url: config.cached_update_url.clone(),
+            source: UpdateSource::GitHub,
+        }));
+    }
+}
+
 pub fn set_cached_available_update(update: Option<AvailableUpdate>) {
     if let Ok(mut guard) = CACHED_UPDATE.lock() {
         *guard = update;

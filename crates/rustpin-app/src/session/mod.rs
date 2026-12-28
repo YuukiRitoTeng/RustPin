@@ -1600,8 +1600,8 @@ impl CaptureSession {
                     if self.canvas.is_drawing_polyline() {
                         let clamp = self.selection.unwrap_or(bounds);
                         let clamped = PhysicalPoint::new(
-                            pt.x.clamp(clamp.x, clamp.right() - 1),
-                            pt.y.clamp(clamp.y, clamp.bottom() - 1),
+                            crate::floating_ui::safe_clamp(pt.x, clamp.x, clamp.right() - 1),
+                            crate::floating_ui::safe_clamp(pt.y, clamp.y, clamp.bottom() - 1),
                         );
                         self.canvas
                             .update_polyline_preview(clamped, self.shift_down);
@@ -1627,8 +1627,8 @@ impl CaptureSession {
                 if self.canvas.active_tool == Some(ToolKind::Polyline) {
                     let clamp = self.selection.unwrap_or(bounds);
                     let clamped = PhysicalPoint::new(
-                        pt.x.clamp(clamp.x, clamp.right() - 1),
-                        pt.y.clamp(clamp.y, clamp.bottom() - 1),
+                        crate::floating_ui::safe_clamp(pt.x, clamp.x, clamp.right() - 1),
+                        crate::floating_ui::safe_clamp(pt.y, clamp.y, clamp.bottom() - 1),
                     );
                     self.canvas
                         .update_polyline_preview(clamped, self.shift_down);
@@ -1637,8 +1637,8 @@ impl CaptureSession {
                         self.selection.filter(|_| self.pin_image_bounds.is_some())
                     {
                         PhysicalPoint::new(
-                            pt.x.clamp(view.x, view.right() - 1),
-                            pt.y.clamp(view.y, view.bottom() - 1),
+                            crate::floating_ui::safe_clamp(pt.x, view.x, view.right() - 1),
+                            crate::floating_ui::safe_clamp(pt.y, view.y, view.bottom() - 1),
                         )
                     } else {
                         pt
@@ -1691,10 +1691,16 @@ impl CaptureSession {
                 let max_x = origin_start.x.max(origin_end.x);
                 let min_y = origin_start.y.min(origin_end.y);
                 let max_y = origin_start.y.max(origin_end.y);
-                let dx = (pt.x - grab.x)
-                    .clamp(clamp_bounds.x - min_x, (clamp_bounds.right() - 1) - max_x);
-                let dy = (pt.y - grab.y)
-                    .clamp(clamp_bounds.y - min_y, (clamp_bounds.bottom() - 1) - max_y);
+                let dx = crate::floating_ui::safe_clamp(
+                    pt.x - grab.x,
+                    clamp_bounds.x - min_x,
+                    (clamp_bounds.right() - 1) - max_x,
+                );
+                let dy = crate::floating_ui::safe_clamp(
+                    pt.y - grab.y,
+                    clamp_bounds.y - min_y,
+                    (clamp_bounds.bottom() - 1) - max_y,
+                );
                 let next_start = PhysicalPoint::new(origin_start.x + dx, origin_start.y + dy);
                 let next_end = PhysicalPoint::new(origin_end.x + dx, origin_end.y + dy);
                 let next_ctrl = origin_control.map(|c| PhysicalPoint::new(c.x + dx, c.y + dy));
@@ -1709,15 +1715,23 @@ impl CaptureSession {
             } => {
                 let clamp_bounds = self.pin_image_bounds.or(self.selection).unwrap_or(bounds);
                 let mut target = PhysicalPoint::new(
-                    pt.x.clamp(clamp_bounds.x, clamp_bounds.right() - 1),
-                    pt.y.clamp(clamp_bounds.y, clamp_bounds.bottom() - 1),
+                    crate::floating_ui::safe_clamp(pt.x, clamp_bounds.x, clamp_bounds.right() - 1),
+                    crate::floating_ui::safe_clamp(pt.y, clamp_bounds.y, clamp_bounds.bottom() - 1),
                 );
                 let fixed = if is_end { origin_start } else { origin_end };
                 if self.shift_down {
                     let snapped = crate::canvas::snap_45_degrees(fixed, target);
                     target = PhysicalPoint::new(
-                        snapped.x.clamp(clamp_bounds.x, clamp_bounds.right() - 1),
-                        snapped.y.clamp(clamp_bounds.y, clamp_bounds.bottom() - 1),
+                        crate::floating_ui::safe_clamp(
+                            snapped.x,
+                            clamp_bounds.x,
+                            clamp_bounds.right() - 1,
+                        ),
+                        crate::floating_ui::safe_clamp(
+                            snapped.y,
+                            clamp_bounds.y,
+                            clamp_bounds.bottom() - 1,
+                        ),
                     );
                 }
                 let (next_start, next_end, dx, dy) = if is_end {
@@ -1744,8 +1758,16 @@ impl CaptureSession {
                 if let Some((start, end, _)) = self.canvas.active_arrow() {
                     let clamp_bounds = self.pin_image_bounds.or(self.selection).unwrap_or(bounds);
                     let target = PhysicalPoint::new(
-                        pt.x.clamp(clamp_bounds.x, clamp_bounds.right() - 1),
-                        pt.y.clamp(clamp_bounds.y, clamp_bounds.bottom() - 1),
+                        crate::floating_ui::safe_clamp(
+                            pt.x,
+                            clamp_bounds.x,
+                            clamp_bounds.right() - 1,
+                        ),
+                        crate::floating_ui::safe_clamp(
+                            pt.y,
+                            clamp_bounds.y,
+                            clamp_bounds.bottom() - 1,
+                        ),
                     );
                     let next_ctrl = crate::canvas::quad_control_from_midpoint(start, target, end);
                     self.canvas.update_active_arrow(start, end, next_ctrl);
@@ -1754,8 +1776,8 @@ impl CaptureSession {
             DragMode::MovingPolylineVertex { index } => {
                 let clamp = self.selection.unwrap_or(bounds);
                 let mut target = PhysicalPoint::new(
-                    pt.x.clamp(clamp.x, clamp.right() - 1),
-                    pt.y.clamp(clamp.y, clamp.bottom() - 1),
+                    crate::floating_ui::safe_clamp(pt.x, clamp.x, clamp.right() - 1),
+                    crate::floating_ui::safe_clamp(pt.y, clamp.y, clamp.bottom() - 1),
                 );
                 if self.shift_down {
                     if let Some(pts) = self.canvas.active_polyline() {
@@ -1767,8 +1789,16 @@ impl CaptureSession {
                         if let Some(anchor) = neighbor {
                             let snapped = crate::canvas::snap_45_degrees(anchor, target);
                             target = PhysicalPoint::new(
-                                snapped.x.clamp(clamp.x, clamp.right() - 1),
-                                snapped.y.clamp(clamp.y, clamp.bottom() - 1),
+                                crate::floating_ui::safe_clamp(
+                                    snapped.x,
+                                    clamp.x,
+                                    clamp.right() - 1,
+                                ),
+                                crate::floating_ui::safe_clamp(
+                                    snapped.y,
+                                    clamp.y,
+                                    clamp.bottom() - 1,
+                                ),
                             );
                         }
                     }
@@ -1781,8 +1811,16 @@ impl CaptureSession {
                         let clamp_bounds =
                             self.pin_image_bounds.or(self.selection).unwrap_or(bounds);
                         let target = PhysicalPoint::new(
-                            pt.x.clamp(clamp_bounds.x, clamp_bounds.right() - 1),
-                            pt.y.clamp(clamp_bounds.y, clamp_bounds.bottom() - 1),
+                            crate::floating_ui::safe_clamp(
+                                pt.x,
+                                clamp_bounds.x,
+                                clamp_bounds.right() - 1,
+                            ),
+                            crate::floating_ui::safe_clamp(
+                                pt.y,
+                                clamp_bounds.y,
+                                clamp_bounds.bottom() - 1,
+                            ),
                         );
                         let next_ctrl = crate::canvas::quad_control_from_midpoint(a, target, b);
                         self.canvas
@@ -1810,7 +1848,8 @@ impl CaptureSession {
             DragMode::AdjustingCornerRadius => {
                 if let Some((ShapeKind::Rect, rect, _)) = self.canvas.active_shape() {
                     let max_r = (rect.width.min(rect.height) / 2).min(200) as i32;
-                    let new_r = (rect.right() - pt.x).clamp(0, max_r) as u32;
+                    let new_r =
+                        crate::floating_ui::safe_clamp(rect.right() - pt.x, 0, max_r) as u32;
                     self.canvas.set_corner_radius(new_r);
                 }
             }
@@ -1883,8 +1922,8 @@ impl CaptureSession {
             if self.canvas.active_tool == Some(ToolKind::Polyline) {
                 let clamp = self.selection.unwrap_or_else(|| self.desktop_bounds());
                 let clamped = PhysicalPoint::new(
-                    pt.x.clamp(clamp.x, clamp.right() - 1),
-                    pt.y.clamp(clamp.y, clamp.bottom() - 1),
+                    crate::floating_ui::safe_clamp(pt.x, clamp.x, clamp.right() - 1),
+                    crate::floating_ui::safe_clamp(pt.y, clamp.y, clamp.bottom() - 1),
                 );
                 self.canvas.release_polyline_drag(clamped, self.shift_down);
             } else {
@@ -2058,8 +2097,12 @@ impl CaptureSession {
         let bounds = self.desktop_bounds();
         let max_w = (bounds.right() - sel.x).max(MIN_SELECTION_PX as i32);
         let max_h = (bounds.bottom() - sel.y).max(MIN_SELECTION_PX as i32);
-        let new_w = (sel.width as i32 + dw).clamp(MIN_SELECTION_PX as i32, max_w) as u32;
-        let new_h = (sel.height as i32 + dh).clamp(MIN_SELECTION_PX as i32, max_h) as u32;
+        let new_w =
+            crate::floating_ui::safe_clamp(sel.width as i32 + dw, MIN_SELECTION_PX as i32, max_w)
+                as u32;
+        let new_h =
+            crate::floating_ui::safe_clamp(sel.height as i32 + dh, MIN_SELECTION_PX as i32, max_h)
+                as u32;
         self.clear_qr();
         self.selection = Some(PhysicalRect::new(sel.x, sel.y, new_w, new_h));
     }

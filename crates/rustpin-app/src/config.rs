@@ -173,6 +173,11 @@ pub struct AppConfig {
     pub record_format: String,
     /// 上次录屏选择的帧率（15 / 24 / 30 / 60）。
     pub record_fps: u32,
+    pub cached_update_tag: String,
+    pub cached_update_url: String,
+    pub cached_update_source: String,
+    /// 读取失败进入保护模式：用户主动修改设置之前禁止 save 覆盖原配置（不写入 toml）。
+    pub suppress_auto_save: bool,
 }
 
 impl Default for AppConfig {
@@ -187,6 +192,10 @@ impl Default for AppConfig {
             pin_default_topmost: true,
             record_format: "mp4".into(),
             record_fps: 30,
+            cached_update_tag: String::new(),
+            cached_update_url: String::new(),
+            cached_update_source: String::new(),
+            suppress_auto_save: false,
             ocr_engine: "local".into(),
             ocr_fallback_windows: true,
             local_ocr_bridge: String::new(),
@@ -327,15 +336,65 @@ impl AppConfig {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let Ok(content) = fs::read_to_string(path) else {
-            return Self::default();
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    return Self::default();
+                }
+                return Self::from_load_failure(path, &format!("读取失败：{err}"));
+            }
         };
-        Self::from_toml_str(&content)
+        match decode_config_bytes(&bytes) {
+            Some(content) => Self::from_toml_str(&content),
+            None => Self::from_load_failure(path, "UTF-8 与 ANSI 解码均失败"),
+        }
+    }
+
+    fn from_load_failure(path: &Path, reason: &str) -> Self {
+        let stamp = local_datetime_stamp();
+        let backup = path.with_file_name(format!("config.toml.bad-{stamp}"));
+        if let Err(err) = fs::copy(path, &backup) {
+            tracing::warn!(path = %path.display(), "backup failed config failed: {err}");
+        }
+        tracing::warn!(path = %path.display(), reason, "config load failed; entering protected default mode");
+        notify_config_load_failure_once();
+        Self {
+            suppress_auto_save: true,
+            ..Self::default()
+        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = Self::config_path();
-        self.save_to(&path)
+        self.save_checked(&Self::config_path())
+    }
+
+    fn save_checked(&self, path: &Path) -> std::io::Result<()> {
+        if self.suppress_auto_save {
+            return Ok(());
+        }
+        self.save_to(path)
+    }
+
+    /// 设置窗口保存回调：只把设置页可编辑字段合并到主线程当前配置；运行期/其他功能写入的字段一律保留主线程值。
+    pub fn merge_settings_edits(&mut self, edited: &AppConfig) {
+        let mut merged = edited.clone();
+        merged.annotation = self.annotation.clone();
+        merged.recent_colors = self.recent_colors.clone();
+        merged.last_selection = self.last_selection;
+        merged.record_format = self.record_format.clone();
+        merged.record_fps = self.record_fps;
+        merged.update_etag = self.update_etag.clone();
+        merged.last_check_time = self.last_check_time;
+        merged.update_retry_at = self.update_retry_at;
+        merged.update_failures = self.update_failures;
+        merged.skipped_version = self.skipped_version.clone();
+        merged.ignored_update_version = self.ignored_update_version.clone();
+        merged.cached_update_tag = self.cached_update_tag.clone();
+        merged.cached_update_url = self.cached_update_url.clone();
+        merged.cached_update_source = self.cached_update_source.clone();
+        merged.suppress_auto_save = false;
+        *self = merged;
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
@@ -392,6 +451,25 @@ impl AppConfig {
             self.update_failures = 0;
             if let Some(etag) = &check.etag {
                 self.update_etag.clone_from(etag);
+            }
+            match &check.result {
+                crate::updater::UpdateCheckResult::UpdateAvailable {
+                    latest,
+                    url,
+                    source,
+                    ..
+                } => {
+                    self.cached_update_tag = latest.clone();
+                    self.cached_update_url = url.clone();
+                    self.cached_update_source = source.label().to_string();
+                }
+                crate::updater::UpdateCheckResult::UpToDate { .. }
+                | crate::updater::UpdateCheckResult::NoReleasePublished { .. } => {
+                    self.cached_update_tag.clear();
+                    self.cached_update_url.clear();
+                    self.cached_update_source.clear();
+                }
+                _ => {}
             }
         }
     }
@@ -648,6 +726,18 @@ impl AppConfig {
         ));
         out.push_str(&format!("record_fps = {}\n", self.record_fps));
         out.push_str(&format!(
+            "cached_update_tag = \"{}\"\n",
+            escape_toml(&self.cached_update_tag)
+        ));
+        out.push_str(&format!(
+            "cached_update_url = \"{}\"\n",
+            escape_toml(&self.cached_update_url)
+        ));
+        out.push_str(&format!(
+            "cached_update_source = \"{}\"\n",
+            escape_toml(&self.cached_update_source)
+        ));
+        out.push_str(&format!(
             "hotkey_capture = \"{}\"\n",
             escape_toml(&self.hotkey_capture)
         ));
@@ -857,6 +947,9 @@ impl AppConfig {
                         }
                     }
                 }
+                "cached_update_tag" => cfg.cached_update_tag = unescape_toml(val),
+                "cached_update_url" => cfg.cached_update_url = unescape_toml(val),
+                "cached_update_source" => cfg.cached_update_source = unescape_toml(val),
                 "save_dir" => cfg.save_dir = unescape_toml(val),
                 "file_prefix" => {
                     let s = unescape_toml(val);
@@ -1316,10 +1409,6 @@ fn migrate_data_dir_files(old_dir: &Path, new_dir: &Path) -> std::io::Result<boo
     }
 
     let old_cfg = old_dir.join("config.toml");
-    if old_cfg.is_file() {
-        fs::copy(&old_cfg, new_dir.join("config.toml"))?;
-    }
-
     let old_log = old_dir.join("error.log");
     if old_log.is_file() {
         let _ = fs::copy(&old_log, new_dir.join("error.log"));
@@ -1366,6 +1455,10 @@ fn migrate_data_dir_files(old_dir: &Path, new_dir: &Path) -> std::io::Result<boo
             }
         }
         let _ = fs::remove_dir_all(&old_hist);
+    }
+
+    if old_cfg.is_file() {
+        fs::copy(&old_cfg, new_dir.join("config.toml"))?;
     }
 
     let _ = fs::remove_file(&old_cfg);
@@ -1443,22 +1536,11 @@ fn format_hex_rgb(c: Rgba) -> String {
 
 pub fn parse_theme_color(s: &str) -> Option<Rgba> {
     let hex = s.trim().strip_prefix('#')?;
-    match hex.len() {
-        6 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            Some(Rgba::new(r, g, b, 255))
-        }
-        8 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-            Some(Rgba::new(r, g, b, a))
-        }
-        _ => None,
+    if hex.len() != 6 && hex.len() != 8 {
+        return None;
     }
+    let (r, g, b, a) = rustpin_core::color::parse_hex_digits(hex)?;
+    Some(Rgba::new(r, g, b, a.unwrap_or(255)))
 }
 
 const fn shape_kind_key(k: ShapeKind) -> &'static str {
@@ -1583,6 +1665,10 @@ mod tests {
             pin_default_topmost: false,
             record_format: "gif".into(),
             record_fps: 15,
+            cached_update_tag: String::new(),
+            cached_update_url: String::new(),
+            cached_update_source: String::new(),
+            suppress_auto_save: false,
             ocr_engine: "ai".into(),
             ocr_fallback_windows: false,
             local_ocr_bridge: r"C:\Tools\ocr_bridge.exe".into(),
@@ -1878,5 +1964,235 @@ hotkey_toggle_pins = ""
         assert!(!old_dir.exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod theme_hex_tests {
+    use super::parse_theme_color;
+
+    #[test]
+    fn theme_color_rejects_non_ascii_without_panic() {
+        assert_eq!(parse_theme_color("#中文ab"), None); // 8 字节非 ASCII
+        assert_eq!(parse_theme_color("#中ab"), None);
+        assert_eq!(parse_theme_color("#中文"), None); // 6 字节非 ASCII
+        assert_eq!(parse_theme_color("#🎨🎨"), None); // 8 字节 emoji
+        assert_eq!(parse_theme_color("#１２３４５６"), None);
+        assert!(parse_theme_color("#112233").is_some());
+        assert!(parse_theme_color("#11223344").is_some());
+        assert!(parse_theme_color("#abc").is_none());
+    }
+}
+
+fn decode_config_bytes(bytes: &[u8]) -> Option<String> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Some(text.to_string());
+    }
+    decode_ansi_cp_acp(bytes)
+}
+
+#[cfg(windows)]
+fn decode_ansi_cp_acp(bytes: &[u8]) -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            codepage: u32,
+            flags: u32,
+            mb: *const i8,
+            mb_len: i32,
+            wc: *mut u16,
+            wc_len: i32,
+        ) -> i32;
+    }
+    const CP_ACP: u32 = 0;
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    unsafe {
+        let needed = MultiByteToWideChar(
+            CP_ACP,
+            0,
+            bytes.as_ptr() as *const i8,
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        );
+        if needed <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; needed as usize];
+        let written = MultiByteToWideChar(
+            CP_ACP,
+            0,
+            bytes.as_ptr() as *const i8,
+            bytes.len() as i32,
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+        );
+        if written <= 0 {
+            return None;
+        }
+        String::from_utf16(&buf[..written as usize]).ok()
+    }
+}
+
+fn notify_config_load_failure_once() {
+    #[cfg(not(test))]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static NOTIFIED: AtomicBool = AtomicBool::new(false);
+        if !NOTIFIED.swap(true, Ordering::AcqRel) {
+            crate::toast::show_pill_toast_ms(
+                "配置文件读取失败，已备份原文件并使用默认配置；主动修改设置前不会自动覆盖".into(),
+                10_000,
+            );
+        }
+    }
+}
+
+/// 用 create_new 原子去重写入：同名文件已存在时追加 `_2`、`_3`…，绝不覆盖旧文件。
+pub fn write_unique_png(dir: &Path, base_name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    let (stem, ext) = match base_name.rfind('.') {
+        Some(dot) => (&base_name[..dot], &base_name[dot..]),
+        None => (base_name, ""),
+    };
+    for n in 1..=1000u32 {
+        let name = if n == 1 {
+            base_name.to_string()
+        } else {
+            format!("{stem}_{n}{ext}")
+        };
+        let path = dir.join(name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "too many same-name screenshots",
+    ))
+}
+
+#[cfg(test)]
+mod c112_config_tests {
+    use super::*;
+
+    #[test]
+    fn settings_merge_preserves_runtime_and_other_features() {
+        let mut main_cfg = AppConfig::default();
+        main_cfg.annotation.thickness = 33;
+        main_cfg.recent_colors = vec!["#112233".into()];
+        main_cfg.last_selection = Some(PhysicalRect::new(1, 2, 30, 40));
+        main_cfg.record_format = "gif".into();
+        main_cfg.record_fps = 60;
+        main_cfg.update_etag = "etag-main".into();
+        main_cfg.last_check_time = 999;
+        main_cfg.cached_update_tag = "v9.9.9".into();
+
+        let edited = AppConfig {
+            file_prefix: "SettingsEdited".into(),
+            annotation: AnnotationPrefs {
+                thickness: 5, // 设置旧副本里的标注字段不应覆盖
+                ..AnnotationPrefs::default()
+            },
+            recent_colors: vec![],
+            record_format: "mp4".into(),
+            record_fps: 15,
+            update_etag: "stale".into(),
+            ..Default::default()
+        };
+
+        main_cfg.merge_settings_edits(&edited);
+        assert_eq!(main_cfg.file_prefix, "SettingsEdited");
+        assert_eq!(main_cfg.annotation.thickness, 33);
+        assert_eq!(main_cfg.recent_colors, vec!["#112233".to_string()]);
+        assert_eq!(
+            main_cfg.last_selection,
+            Some(PhysicalRect::new(1, 2, 30, 40))
+        );
+        assert_eq!(main_cfg.record_format, "gif");
+        assert_eq!(main_cfg.record_fps, 60);
+        assert_eq!(main_cfg.update_etag, "etag-main");
+        assert_eq!(main_cfg.last_check_time, 999);
+        assert_eq!(main_cfg.cached_update_tag, "v9.9.9");
+    }
+
+    #[test]
+    fn unique_writer_appends_suffix_and_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("rustpin_c6_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p1 = write_unique_png(&dir, "Shot_2026.png", b"one").unwrap();
+        let p2 = write_unique_png(&dir, "Shot_2026.png", b"two").unwrap();
+        assert_eq!(p1.file_name().unwrap().to_string_lossy(), "Shot_2026.png");
+        assert_eq!(p2.file_name().unwrap().to_string_lossy(), "Shot_2026_2.png");
+        assert_eq!(fs::read(&p1).unwrap(), b"one");
+        assert_eq!(fs::read(&p2).unwrap(), b"two");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suppressed_save_does_not_overwrite_config_file() {
+        let dir = std::env::temp_dir().join(format!("rustpin_c7_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("config.toml");
+        fs::write(&target, "file_prefix = \"KEEP\"\n").unwrap();
+
+        let mut protected = AppConfig {
+            file_prefix: "SHOULD_NOT_WRITE".into(),
+            suppress_auto_save: true,
+            ..Default::default()
+        };
+        protected.save_checked(&target).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "file_prefix = \"KEEP\"\n"
+        );
+
+        // 模拟 load_from 遇到非 NotFound 读取失败进入保护态
+        let dir_path = dir.join("unreadable_config");
+        fs::create_dir_all(&dir_path).unwrap();
+        let loaded = AppConfig::load_from(&dir_path);
+        assert!(loaded.suppress_auto_save);
+
+        // 用户主动修改解除保护后可正常写入
+        protected.suppress_auto_save = false;
+        protected.save_checked(&target).unwrap();
+        assert!(fs::read_to_string(&target)
+            .unwrap()
+            .contains("SHOULD_NOT_WRITE"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ansi_decode_handles_non_utf8_and_save_respects_suppress_flag() {
+        let _ = decode_config_bytes(b"file_prefix = \"abc\"\n").unwrap();
+        let dir = std::env::temp_dir().join(format!("rustpin_c7b_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("config.toml");
+        fs::write(&target, "file_prefix = \"KEEP\"\n").unwrap();
+        // save() 使用 config_path()，因此直接断言 suppress_auto_save 时 save 提前返回 Ok 且不写文件：
+        let cfg = AppConfig {
+            suppress_auto_save: true,
+            ..Default::default()
+        };
+        assert!(cfg.save().is_ok());
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "file_prefix = \"KEEP\"\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

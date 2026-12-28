@@ -840,6 +840,7 @@ pub(crate) struct GlobalEscGuard {
     hwnd: HWND,
     hotkey_id: i32,
     registered: bool,
+    suspended: bool,
     was_down: bool,
 }
 
@@ -853,6 +854,7 @@ impl GlobalEscGuard {
             hwnd,
             hotkey_id,
             registered,
+            suspended: false,
             was_down,
         }
     }
@@ -861,9 +863,36 @@ impl GlobalEscGuard {
         self.registered
     }
 
+    /// 蒙层打开时临时让出全局 Esc 热键（暂停热键与兜底轮询），蒙层关闭后恢复。
+    pub(crate) fn set_suspended(&mut self, suspended: bool) {
+        if suspended == self.suspended {
+            return;
+        }
+        self.suspended = suspended;
+        self.was_down = true;
+        if suspended {
+            if self.registered {
+                unsafe {
+                    let _ = UnregisterHotKey(self.hwnd, self.hotkey_id);
+                }
+                self.registered = false;
+            }
+        } else {
+            let ok = unsafe {
+                RegisterHotKey(
+                    self.hwnd,
+                    self.hotkey_id,
+                    HOT_KEY_MODIFIERS(0),
+                    VK_ESCAPE.0 as u32,
+                )
+            };
+            self.registered = ok.is_ok();
+        }
+    }
+
     /// 仅在系统热键注册失败时作为兜底检测 Esc 按下边沿。
     pub(crate) fn poll_fallback_pressed(&mut self) -> bool {
-        if self.registered {
+        if self.registered || self.suspended {
             return false;
         }
         let down = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 };

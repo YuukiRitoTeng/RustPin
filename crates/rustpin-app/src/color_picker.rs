@@ -743,29 +743,9 @@ pub fn hsv_to_rgba(h_deg: f32, s: f32, v: f32, alpha: u8) -> Rgba {
 }
 
 fn parse_hex_color(raw: &str) -> Option<(u8, u8, u8, Option<u8>)> {
-    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
-    match hex.len() {
-        3 => {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-            Some((r, g, b, None))
-        }
-        6 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            Some((r, g, b, None))
-        }
-        8 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-            Some((r, g, b, Some(a)))
-        }
-        _ => None,
-    }
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    rustpin_core::color::parse_hex_digits(hex)
 }
 
 fn parse_rgb_triplet(raw: &str) -> Option<(u8, u8, u8)> {

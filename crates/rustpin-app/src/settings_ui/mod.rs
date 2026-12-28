@@ -52,18 +52,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsZoomed, KillTimer, MoveWindow,
-    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
-    EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR,
-    WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WNDCLASSW, WNDPROC,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsZoomed, KillTimer, MessageBoxW,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    EN_CHANGE, EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, GWL_STYLE, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, IDYES, MB_ICONWARNING, MB_YESNO, MINMAXINFO, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
+    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WNDCLASSW, WNDPROC, WS_CAPTION,
+    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::canvas::COLOR_PALETTE;
@@ -89,6 +90,7 @@ const SETTINGS_CLASS: windows::core::PCWSTR = w!("RustPin.SettingsWindow");
 const WM_AI_TEST_DONE: u32 = WM_USER + 61;
 /// 设置页内检查更新导致新版本状态变化时，通知主控制器刷新托盘提示。
 pub const WM_UPDATE_STATE_CHANGED: u32 = WM_USER + 142;
+pub const WM_SETTINGS_UPDATE_CHECKED: u32 = WM_USER + 218;
 const TIMER_UPDATE: usize = 103;
 const EM_SETSEL: u32 = 0x00B1;
 const EM_SETCUEBANNER: u32 = WM_USER + 1;
@@ -373,6 +375,9 @@ fn path_field_mut(cfg: &mut AppConfig, field: PathField) -> &mut String {
 }
 
 enum ModalDialogAction {
+    CheckOrInstallUpdate {
+        installing: bool,
+    },
     BrowseFolder {
         field: PathField,
         title: &'static str,
@@ -923,9 +928,11 @@ pub fn sync_external_update_prefs(auto_check_update: bool, ignored_version: &str
 /// 由主线程同步后台检查元数据，避免设置页的旧副本覆盖新时间戳。
 pub fn sync_update_metadata(config: &AppConfig) {
     SETTINGS_WIN.with(|slot| {
-        if let Some(st) = slot.borrow_mut().as_mut() {
-            if st.config.update_source == config.update_source {
-                st.config.copy_update_metadata(config);
+        if let Ok(mut g) = slot.try_borrow_mut() {
+            if let Some(st) = g.as_mut() {
+                if st.config.update_source == config.update_source {
+                    st.config.copy_update_metadata(config);
+                }
             }
         }
     });
@@ -1317,16 +1324,7 @@ fn clear_reset_confirm(st: &mut SettingsState) {
 }
 
 fn persist_config(st: &mut SettingsState, notice: &str, sync_autostart: bool) {
-    if let Err(err) = st.config.save() {
-        error!("failed to save config: {err}");
-        set_notice(
-            st,
-            NoticeKind::Warning,
-            format!("保存配置失败：{err}"),
-            true,
-        );
-        return;
-    }
+    // 不在这里直接 config.save()：统一交给主线程把可编辑字段合并到最新配置后落盘。
     if sync_autostart {
         if let Err(err) = apply_auto_start(st.config.auto_start) {
             error!("failed to sync auto-start registry: {err}");
@@ -2195,9 +2193,13 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_NCCALCSIZE if wparam.0 != 0 => LRESULT(0),
         WM_NCACTIVATE => LRESULT(1),
-        WM_NCLBUTTONDOWN if wparam.0 == HTMAXBUTTON as usize => {
+        WM_NCLBUTTONDOWN
+            if wparam.0 == HTMAXBUTTON as usize || wparam.0 == HTMINBUTTON as usize =>
+        {
             unsafe {
-                if IsZoomed(hwnd).as_bool() {
+                if wparam.0 == HTMINBUTTON as usize {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                } else if IsZoomed(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 } else {
                     let _ = ShowWindow(hwnd, SW_MAXIMIZE);
@@ -2283,6 +2285,9 @@ unsafe extern "system" fn settings_wnd_proc(
                     if left_ok && right_ok && in_y {
                         if id == ControlId::WinMax {
                             return LRESULT(HTMAXBUTTON as isize);
+                        }
+                        if id == ControlId::WinMin {
+                            return LRESULT(HTMINBUTTON as isize);
                         }
                         return LRESULT(HTCLIENT as isize);
                     }
@@ -2747,6 +2752,9 @@ unsafe extern "system" fn settings_wnd_proc(
             let mut hide_edit: Option<HWND> = None;
             let mut modal_action: Option<ModalDialogAction> = None;
             let mut start_sb_capture = false;
+            let mut win_minimize = false;
+            let mut win_maximize = false;
+            let mut refocus_search_edit = false;
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     let hit = st.hits.iter().rev().find(|h| h.rect.contains(pt)).copied();
@@ -2826,25 +2834,17 @@ unsafe extern "system" fn settings_wnd_proc(
                                 st.tab = tab;
                                 st.scroll_y = 0;
                                 st.search_query.clear();
-                                st.syncing_edit = true;
-                                let _ = SetWindowTextW(st.search_edit, &HSTRING::from(""));
-                                st.syncing_edit = false;
                                 st.highlight_row = Some((ctrl, Instant::now()));
                                 st.pending_scroll_to = Some(ctrl);
-                                let _ = SetTimer(hwnd, TIMER_SEARCH_HIGHLIGHT, 1000, None);
-                                let _ = SetFocus(hwnd);
+                                refocus_search_edit = true;
                             }
                         }
                         Some((ControlId::WinMin, _)) => {
-                            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+                            win_minimize = true;
                         }
-                        Some((ControlId::WinMax, _)) => unsafe {
-                            if IsZoomed(hwnd).as_bool() {
-                                let _ = ShowWindow(hwnd, SW_RESTORE);
-                            } else {
-                                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-                            }
-                        },
+                        Some((ControlId::WinMax, _)) => {
+                            win_maximize = true;
+                        }
                         Some((ControlId::WinClose, _)) => {
                             let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
                         }
@@ -3096,7 +3096,11 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         Some((ControlId::CheckUpdate, _)) => {
                             st.open_dropdown = None;
-                            start_check_or_install_update(hwnd, st);
+                            let installing = st.update_available.is_some()
+                                && !st.update_checking
+                                && !st.update_installing;
+                            modal_action =
+                                Some(ModalDialogAction::CheckOrInstallUpdate { installing });
                         }
                         Some((ControlId::OpenConfigDir, _)) => {
                             st.open_dropdown = None;
@@ -3256,6 +3260,36 @@ unsafe extern "system" fn settings_wnd_proc(
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             });
+            if win_minimize {
+                let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+            }
+            if win_maximize {
+                unsafe {
+                    if IsZoomed(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    } else {
+                        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    }
+                }
+            }
+            if refocus_search_edit {
+                if let Some(sed) =
+                    SETTINGS_WIN.with(|slot| slot.borrow().as_ref().map(|st| st.search_edit))
+                {
+                    unsafe {
+                        let _ = SetWindowTextW(sed, &HSTRING::from(""));
+                        let _ = SetFocus(hwnd);
+                    }
+                    SETTINGS_WIN.with(|slot| {
+                        if let Some(st) = slot.borrow_mut().as_mut() {
+                            st.syncing_edit = false;
+                        }
+                    });
+                    unsafe {
+                        let _ = SetTimer(hwnd, TIMER_SEARCH_HIGHLIGHT, 1000, None);
+                    }
+                }
+            }
             if start_sb_capture {
                 SetCapture(hwnd);
             }
@@ -3446,8 +3480,23 @@ unsafe fn poll_update_events(hwnd: HWND) -> LRESULT {
                         UpdateEvent::Checked(check) => {
                             st.config.record_update_check(&check, false);
                             sync_cached_from_check_result(&check.result);
-                            if let Err(error) = st.config.save() {
-                                error!(%error, "failed to save manual update check");
+                            let target = CONTROLLER_HWND.with(|slot| *slot.borrow());
+                            if !target.0.is_null() {
+                                let payload =
+                                    Box::into_raw(Box::new(crate::updater::ReleaseCheck {
+                                        result: check.result.clone(),
+                                        etag: check.etag.clone(),
+                                    }));
+                                if PostMessageW(
+                                    target,
+                                    WM_SETTINGS_UPDATE_CHECKED,
+                                    WPARAM(0),
+                                    LPARAM(payload as isize),
+                                )
+                                .is_err()
+                                {
+                                    drop(Box::from_raw(payload));
+                                }
                             }
                             (st.active_hotkeys, _) = (st.on_saved)(st.config.clone());
                             let res = check.result;
@@ -3656,6 +3705,37 @@ fn apply_dropdown_choice(st: &mut SettingsState, dd_id: DropdownId, idx: usize) 
 /// 在释放 `SETTINGS_WIN` 借用后执行模态系统文件/目录对话框，彻底规避嵌套消息循环重入 panic。
 fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
     match action {
+        ModalDialogAction::CheckOrInstallUpdate { installing } => {
+            if installing
+                && (crate::record_ui::is_recording_or_paused() || crate::pin::has_open_pins())
+            {
+                let msg: Vec<u16> =
+                    "当前正在录屏或存在未保存的贴图，继续更新重启可能导致丢失。确定继续更新吗？\0"
+                        .encode_utf16()
+                        .collect();
+                let title: Vec<u16> = "确认更新\0".encode_utf16().collect();
+                let r = unsafe {
+                    MessageBoxW(
+                        hwnd,
+                        PCWSTR(msg.as_ptr()),
+                        PCWSTR(title.as_ptr()),
+                        MB_YESNO | MB_ICONWARNING,
+                    )
+                };
+                if r != IDYES {
+                    return;
+                }
+            }
+            // 在借用外只短暂借用一次更新判断（消息循环期间不能持有借用）：
+            // start_check_or_install_update 仅依赖 st 做更新状态字段读写；用 try_borrow_mut 执行即可，若期间弹出的确认框已结束、当前无嵌套消息。
+            SETTINGS_WIN.with(|slot| {
+                if let Ok(mut g) = slot.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
+                        start_check_or_install_update(hwnd, st);
+                    }
+                }
+            });
+        }
         ModalDialogAction::BrowseFolder {
             field,
             title,
@@ -3933,7 +4013,8 @@ unsafe extern "system" fn inline_edit_proc(
 ) -> LRESULT {
     if msg == WM_PAINT {
         let empty_search = SETTINGS_WIN.with(|s| {
-            s.borrow().as_ref().and_then(|st| {
+            s.try_borrow().ok().and_then(|guard| {
+                let st = guard.as_ref()?;
                 if hwnd == st.search_edit && st.search_query.is_empty() {
                     Some((
                         st.inline_edit_font,
@@ -3981,7 +4062,11 @@ unsafe extern "system" fn inline_edit_proc(
     }
     match msg {
         WM_PAINT
-            if SETTINGS_WIN.with(|s| s.borrow().as_ref().is_some_and(|st| st.acrylic_active)) =>
+            if SETTINGS_WIN.with(|s| {
+                s.try_borrow()
+                    .map(|g| g.as_ref().is_some_and(|st| st.acrylic_active))
+                    .unwrap_or(false)
+            }) =>
         {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);

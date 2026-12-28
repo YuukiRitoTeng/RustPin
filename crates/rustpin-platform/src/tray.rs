@@ -71,6 +71,20 @@ impl TrayIcon {
         Ok(Self { hwnd, id: 1, icon })
     }
 
+    /// 资源管理器重启（TaskbarCreated）后重新执行 NIM_ADD，把已有托盘图标加回通知区域。
+    pub fn readd(&self) -> bool {
+        let nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: self.id,
+            uFlags: NIF_MESSAGE | NIF_ICON,
+            uCallbackMessage: WM_TRAY_ICON,
+            hIcon: self.icon,
+            ..Default::default()
+        };
+        unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() }
+    }
+
     pub fn update_tooltip(&self, tooltip: &str) {
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,

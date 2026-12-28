@@ -1,5 +1,7 @@
 use std::mem::size_of;
 use std::ptr::copy_nonoverlapping;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::Duration;
 
 use rustpin_core::{CapturedFrame, PhysicalRect};
 use windows::core::w;
@@ -14,6 +16,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_USER};
 
 use crate::error::PlatformError;
 
@@ -28,15 +31,39 @@ pub enum ClipboardContent {
     Text(String),
 }
 
+pub const WM_CLIPBOARD_BUSY: u32 = WM_USER + 217;
+static CLIPBOARD_NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn set_clipboard_notify_hwnd(hwnd: HWND) {
+    CLIPBOARD_NOTIFY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+}
+
 struct ClipboardGuard;
 
 impl ClipboardGuard {
     fn open() -> Result<Self, PlatformError> {
-        unsafe {
-            OpenClipboard(HWND::default())
-                .map_err(|e| PlatformError::Clipboard(format!("OpenClipboard: {e}")))?;
+        for attempt in 0..10 {
+            if unsafe { OpenClipboard(HWND::default()) }.is_ok() {
+                return Ok(Self);
+            }
+            if attempt < 9 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
-        Ok(Self)
+        let raw = CLIPBOARD_NOTIFY_HWND.load(Ordering::Relaxed);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(raw as *mut _),
+                    WM_CLIPBOARD_BUSY,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+            }
+        }
+        Err(PlatformError::Clipboard(
+            "OpenClipboard failed after 10 retries".into(),
+        ))
     }
 }
 
