@@ -26,6 +26,8 @@ jobs:
       candidate_sha: ${{ steps.prepare.outputs.candidate_sha }}
       upstream_sha: ${{ steps.prepare.outputs.upstream_sha }}
       upstream_tag: ${{ steps.prepare.outputs.upstream_tag }}
+      upstream_synced: ${{ steps.prepare.outputs.upstream_synced }}
+      skip_reason: ${{ steps.prepare.outputs.skip_reason }}
       release_tag: ${{ steps.prepare.outputs.release_tag }}
     steps:
       - name: Checkout current fork integration branch
@@ -43,45 +45,65 @@ jobs:
         run: |
           set -euo pipefail
           base_sha=$(git rev-parse HEAD)
-          upstream_tag=$(gh api repos/just4pepsi/RustPin/releases/latest --jq '.tag_name')
-          if [[ ! "$upstream_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Unexpected upstream release tag: $upstream_tag"
-            exit 1
-          fi
+          upstream_tag=""
+          upstream_sha=""
+          upstream_synced="false"
+          skip_reason=""
 
-          # Use a private ref namespace: never replace fork tags with upstream tags.
-          git fetch --no-tags https://github.com/just4pepsi/RustPin.git \
-            "refs/tags/${upstream_tag}:refs/upstream/releases/${upstream_tag}"
-          upstream_sha=$(git rev-parse "refs/upstream/releases/${upstream_tag}^{commit}")
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 
-          if ! git merge-base --is-ancestor "$upstream_sha" HEAD; then
-            if ! git merge --no-ff --no-edit "$upstream_sha"; then
-              echo "::error::Upstream merge conflict. dev and the current Release are unchanged."
-              {
-                echo "### Upstream merge requires manual review"
-                echo "Upstream: $upstream_tag ($upstream_sha)"
-                echo 'Conflicting files:'
-                git diff --name-only --diff-filter=U
-              } >> "$GITHUB_STEP_SUMMARY"
-              git merge --abort || true
-              exit 1
+          if upstream_tag=$(gh api repos/just4pepsi/RustPin/releases/latest --jq '.tag_name') \
+            && [[ "$upstream_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            && git fetch --no-tags https://github.com/just4pepsi/RustPin.git \
+              "refs/tags/${upstream_tag}:refs/upstream/releases/${upstream_tag}" \
+            && upstream_sha=$(git rev-parse "refs/upstream/releases/${upstream_tag}^{commit}"); then
+            upstream_synced="true"
+            if ! git merge-base --is-ancestor "$upstream_sha" HEAD; then
+              if ! git merge --no-ff --no-edit "$upstream_sha"; then
+                echo "::warning::Upstream merge conflict ($upstream_tag). Skipping upstream sync and publishing current dev."
+                {
+                  echo "### Upstream sync skipped due to merge conflict"
+                  echo "Upstream: $upstream_tag ($upstream_sha)"
+                  echo 'Conflicting files:'
+                  git diff --name-only --diff-filter=U
+                } >> "$GITHUB_STEP_SUMMARY"
+                git merge --abort || true
+                git reset --hard "$base_sha"
+                upstream_synced="false"
+                skip_reason="conflict"
+              fi
             fi
-          fi
 
-          # Never automatically adopt changes to workflows that can execute with write permissions.
-          if ! git diff --quiet "$base_sha" HEAD -- .github/workflows; then
-            echo "::error::Upstream changed workflow files; review and merge them manually before publishing."
-            git diff --name-only "$base_sha" HEAD -- .github/workflows
-            exit 1
+            # Never automatically adopt changes to workflows that can execute with write permissions.
+            if [[ "$upstream_synced" == "true" ]] && ! git diff --quiet "$base_sha" HEAD -- .github/workflows; then
+              echo "::warning::Upstream changed workflow files ($upstream_tag). Skipping upstream sync and publishing current dev."
+              {
+                echo "### Upstream sync skipped due to workflow changes"
+                echo "Upstream: $upstream_tag ($upstream_sha)"
+                echo 'Changed workflow files:'
+                git diff --name-only "$base_sha" HEAD -- .github/workflows
+              } >> "$GITHUB_STEP_SUMMARY"
+              git reset --hard "$base_sha"
+              upstream_synced="false"
+              skip_reason="workflow-change"
+            fi
+          else
+            echo "::warning::Failed to fetch latest upstream stable release. Skipping upstream sync and publishing current dev."
+            echo "### Upstream sync skipped: failed to fetch latest upstream release" >> "$GITHUB_STEP_SUMMARY"
+            upstream_tag=""
+            upstream_sha=""
+            upstream_synced="false"
+            skip_reason="fetch-failed"
           fi
 
           candidate_sha=$(git rev-parse HEAD)
-          base_version=$(tr -d '\r' < Cargo.toml | awk '/^\[workspace\.package\]$/ { p=1; next } /^\[/ { p=0 } p && /^version = "/ { split($0,a,"\""); print a[2]; exit }')
-          if [[ "$base_version" != "${upstream_tag#v}" ]]; then
-            echo "::error::Workspace version does not match upstream stable release."
-            exit 1
+          if [[ "$upstream_synced" == "true" ]]; then
+            base_version=$(tr -d '\r' < Cargo.toml | awk '/^\[workspace\.package\]$/ { p=1; next } /^\[/ { p=0 } p && /^version = "/ { split($0,a,"\""); print a[2]; exit }')
+            if [[ "$base_version" != "${upstream_tag#v}" ]]; then
+              echo "::error::Workspace version does not match upstream stable release."
+              exit 1
+            fi
           fi
 
           latest_tag=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 \
@@ -117,6 +139,8 @@ jobs:
             echo "candidate_sha=$candidate_sha"
             echo "upstream_sha=$upstream_sha"
             echo "upstream_tag=$upstream_tag"
+            echo "upstream_synced=$upstream_synced"
+            echo "skip_reason=$skip_reason"
             echo "release_tag=v$version"
           } >> "$GITHUB_OUTPUT"
           echo "RUSTPIN_FORK_VERSION=$version" >> "$GITHUB_ENV"
@@ -203,6 +227,8 @@ jobs:
           CANDIDATE_SHA: ${{ needs.build.outputs.candidate_sha }}
           UPSTREAM_SHA: ${{ needs.build.outputs.upstream_sha }}
           UPSTREAM_TAG: ${{ needs.build.outputs.upstream_tag }}
+          UPSTREAM_SYNCED: ${{ needs.build.outputs.upstream_synced }}
+          SKIP_REASON: ${{ needs.build.outputs.skip_reason }}
           RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
         run: |
           set -euo pipefail
@@ -211,7 +237,11 @@ jobs:
           git fetch dist/candidate.bundle HEAD:refs/remotes/candidate/validated
           test "$(git rev-parse refs/remotes/candidate/validated)" = "$CANDIDATE_SHA"
           git merge-base --is-ancestor "$BASE_SHA" "$CANDIDATE_SHA"
-          git merge-base --is-ancestor "$UPSTREAM_SHA" "$CANDIDATE_SHA"
+          if [[ "$UPSTREAM_SYNCED" == "true" ]]; then
+            git merge-base --is-ancestor "$UPSTREAM_SHA" "$CANDIDATE_SHA"
+          else
+            test "$CANDIDATE_SHA" = "$BASE_SHA"
+          fi
           remote_sha=$(git ls-remote origin refs/heads/dev | cut -f1)
           if [[ "$remote_sha" != "$BASE_SHA" ]]; then
             echo "::error::dev changed since validation. Run the workflow again; no update was published."
@@ -221,8 +251,16 @@ jobs:
           # A normal, atomic push: no force update, no replacement of an existing tag.
           git push --atomic origin "$CANDIDATE_SHA:refs/heads/dev" \
             "$CANDIDATE_SHA:refs/tags/$RELEASE_TAG"
-          notes=$(printf '基于上游 RustPin %s（%s）\n\n本仓库 commit：`%s`\n\nWindows fmt、Clippy、单元测试与 Release 构建检查均已通过。' \
-            "$UPSTREAM_TAG" "${UPSTREAM_SHA:0:7}" "$CANDIDATE_SHA")
+          if [[ "$UPSTREAM_SYNCED" == "true" ]]; then
+            notes=$(printf '基于上游 RustPin %s（%s）\n\n本仓库 commit：`%s`\n\nWindows fmt、Clippy、单元测试与 Release 构建检查均已通过。' \
+              "$UPSTREAM_TAG" "${UPSTREAM_SHA:0:7}" "$CANDIDATE_SHA")
+          elif [[ -n "$UPSTREAM_TAG" ]]; then
+            notes=$(printf '基于本仓库 dev 分支发布（跳过上游 RustPin %s，原因：%s，待后续人工合并）\n\n本仓库 commit：`%s`\n\nWindows fmt、Clippy、单元测试与 Release 构建检查均已通过。' \
+              "$UPSTREAM_TAG" "$SKIP_REASON" "$CANDIDATE_SHA")
+          else
+            notes=$(printf '基于本仓库 dev 分支发布（上游检查跳过，原因：%s）\n\n本仓库 commit：`%s`\n\nWindows fmt、Clippy、单元测试与 Release 构建检查均已通过。' \
+              "$SKIP_REASON" "$CANDIDATE_SHA")
+          fi
           gh release create "$RELEASE_TAG" dist/rustpin.exe dist/rustpin.exe.sha256 \
             --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
             --title "RustPin $RELEASE_TAG" \
