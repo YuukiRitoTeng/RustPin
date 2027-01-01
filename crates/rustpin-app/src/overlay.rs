@@ -1028,6 +1028,9 @@ impl ActiveOverlay {
                 let _ = SetForegroundWindow(focus_hwnd);
                 let _ = SetFocus(focus_hwnd);
             }
+            if let Some(bh) = shared.borrow().snip_bar_hwnd {
+                raise_snip_bar_topmost(bh);
+            }
 
             // 后台异步扫描可见窗口的 UIA 控件树，完成后通知主线程刷新最小单元吸附。
             let notify_raw = focus_hwnd.0 as isize;
@@ -1125,7 +1128,21 @@ impl Drop for SnipBarVisibilityGuard {
     }
 }
 
-/// 同步外置顶栏窗口的显示状态：layout 为 None 立即 SW_HIDE，恢复 Some 时 SW_SHOWNA 并合成一帧。
+fn raise_snip_bar_topmost(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// 同步外置顶栏窗口的显示状态：layout 为 None 立即 SW_HIDE，恢复 Some 时保证显示并置于蒙层之上。
 fn sync_snip_bar_visibility(shared: &Rc<RefCell<SharedState>>) {
     let info = shared
         .try_borrow()
@@ -1135,15 +1152,18 @@ fn sync_snip_bar_visibility(shared: &Rc<RefCell<SharedState>>) {
         return;
     };
     let visible = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(bh).as_bool() };
-    if layout_some && !visible {
-        unsafe {
-            let _ = ShowWindow(bh, SW_SHOWNA);
-            let raw = GetWindowLongPtrW(bh, GWLP_USERDATA) as *mut BarWinCtx;
-            if !raw.is_null() {
-                let _ = present_snip_bar_window(bh, &mut *raw);
+    if layout_some {
+        if !visible {
+            unsafe {
+                let _ = ShowWindow(bh, SW_SHOWNA);
+                let raw = GetWindowLongPtrW(bh, GWLP_USERDATA) as *mut BarWinCtx;
+                if !raw.is_null() {
+                    let _ = present_snip_bar_window(bh, &mut *raw);
+                }
             }
         }
-    } else if !layout_some && visible {
+        raise_snip_bar_topmost(bh);
+    } else if visible {
         unsafe {
             let _ = ShowWindow(bh, SW_HIDE);
         }
@@ -2759,6 +2779,84 @@ unsafe extern "system" fn snip_bar_wnd_proc(
 mod tests {
     use super::*;
     use rustpin_core::Rgba;
+
+    struct TestTopmostWindows(Vec<HWND>);
+
+    impl Drop for TestTopmostWindows {
+        fn drop(&mut self) {
+            for &hwnd in &self.0 {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        }
+    }
+
+    fn is_above(upper: HWND, lower: HWND) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GW_HWNDNEXT};
+        let mut cur = unsafe { GetWindow(upper, GW_HWNDNEXT) };
+        for _ in 0..64 {
+            let Ok(h) = cur else {
+                return false;
+            };
+            if h.is_invalid() {
+                return false;
+            }
+            if h == lower {
+                return true;
+            }
+            cur = unsafe { GetWindow(h, GW_HWNDNEXT) };
+        }
+        false
+    }
+
+    #[test]
+    fn snip_bar_topmost_raise_keeps_bar_above_overlay() {
+        let hinstance = unsafe { GetModuleHandleW(None) }.unwrap();
+        let mut hwnds = Vec::new();
+        for _ in 0..2 {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    windows::core::w!("Static"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    64,
+                    64,
+                    None,
+                    None,
+                    hinstance,
+                    None,
+                )
+            }
+            .unwrap();
+            hwnds.push(hwnd);
+        }
+        let _guard = TestTopmostWindows(hwnds.clone());
+        let overlay = hwnds[0];
+        let bar = hwnds[1];
+        unsafe {
+            let _ = ShowWindow(bar, SW_SHOWNA);
+            let _ = ShowWindow(overlay, SW_SHOWNA);
+            // 模拟 SetForegroundWindow(overlay) 后主屏蒙层被抬到顶栏上方。
+            let _ = SetWindowPos(
+                bar,
+                overlay,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        assert!(is_above(overlay, bar));
+
+        raise_snip_bar_topmost(bar);
+        assert!(is_above(bar, overlay));
+        assert!(!is_above(overlay, bar));
+    }
 
     #[test]
     fn annotates_the_last_pixels_of_a_scrolled_pin_without_cropping() {
